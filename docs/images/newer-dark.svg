@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1279 548" width="1279" height="548" role="img" aria-label="Speed measured on December 23, 2026, and calculated, not measured, for the newest versions, in tokens per second. Prose: Gufo 0.46.0 61.4 to 84, faf 3.0.0 63.5 to 83, Crucible 0.63.0 71.4 to 76 to 81, MoE 0.3.1 67.8 to 73, Loom 0.3.0 67.1, same version, libosmos 0.39.3 48.0 to 63. Code: Crucible 0.63.0 79.7 to 101 to 107, Gufo 0.46.0 69.6 to 95, faf 3.0.0 68.9 to 90, MoE 0.3.1 73.0 to 79, Loom 0.3.0 77.4, same version, libosmos 0.39.3 50.9 to 67. Reading 18k tokens: Crucible 0.63.0 1,958 to 2,450 to 2,490, Loom 0.3.0 2,396, same version, faf 3.0.0 1,645 to 2,230, Gufo 0.46.0 1,776 to 2,200, MoE 0.3.1 1,424 to 1,660." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,sans-serif">
+<rect x="1" y="1" width="1277" height="546" rx="18" fill="#0f151d" stroke="#26303c" stroke-width="2"/>
+<text x="48.0" y="52.0" font-size="28" font-weight="650" fill="#f2f5f8">The others did not stand still</text>
+<text x="48.0" y="82.0" font-size="17" font-weight="400" fill="#9aa7b6">Dot: measured on December 23, 2026</text>
+<text x="48.0" y="106.0" font-size="17" font-weight="400" fill="#9aa7b6">Ring: newest version, calculated and not measured</text>
+<line x1="48" y1="128" x2="405" y2="128" stroke="#26303c"/>
+<text x="48.0" y="162.0" font-size="20" font-weight="650" fill="#f2f5f8">Prose</text>
+<text x="48.0" y="198.0" font-size="16" font-weight="400" fill="#f2f5f8">Gufo 0.46.0</text>
+<text x="405.0" y="198.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">61.4 → 84</text>
+<line x1="48" y1="215" x2="405" y2="215" stroke="#26303c"/>
+<line x1="301.3" y1="215" x2="394.6" y2="215" stroke="#435264" stroke-width="2" stroke-dasharray="3 3"/>
+<circle cx="394.6" cy="215" r="6.5" fill="#0f151d" stroke="#435264" stroke-width="3"/>
+<circle cx="301.3" cy="215" r="5.5" fill="#435264"/>
+<text x="48.0" y="254.0" font-size="16" font-weight="400" fill="#f2f5f8">faf 3.0.0</text>
+<text x="405.0" y="254.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">63.5 → 83</text>
+<line x1="48" y1="271" x2="405" y2="271" stroke="#26303c"/>
+<line x1="310.0" y1="271" x2="390.5" y2="271" stroke="#435264" stroke-width="2" stroke-dasharray="3 3"/>
+<circle cx="390.5" cy="271" r="6.5" fill="#0f151d" stroke="#435264" stroke-width="3"/>
+<circle cx="310.0" cy="271" r="5.5" fill="#435264"/>
+<text x="48.0" y="310.0" font-size="16" font-weight="400" fill="#f2f5f8">Crucible 0.63.0</text>
+<text x="405.0" y="310.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">71.4 → 76 to 81</text>
+<line x1="48" y1="327" x2="405" y2="327" stroke="#26303c"/>
+<line x1="342.6" y1="327" x2="371.9" y2="327" stroke="#435264" stroke-width="2" stroke-dasharray="3 3"/>
+<circle cx="371.9" cy="327" r="6.5" fill="#0f151d" stroke="#435264" stroke-width="3"/>
+<circle cx="342.6" cy="327" r="5.5" fill="#435264"/>
+<text x="48.0" y="366.0" font-size="16" font-weight="650" fill="#ff9a57">MoE 0.3.1</text>
+<text x="405.0" y="366.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">67.8 → 73</text>
+<line x1="48" y1="383" x2="405" y2="383" stroke="#26303c"/>
+<line x1="327.8" y1="383" x2="349.2" y2="383" stroke="#ff8a3d" stroke-width="2" stroke-dasharray="3 3"/>
+<circle cx="349.2" cy="383" r="6.5" fill="#0f151d" stroke="#ff8a3d" stroke-width="3"/>
+<circle cx="327.8" cy="383" r="5.5" fill="#ff8a3d"/>
+<text x="48.0" y="422.0" font-size="16" font-weight="400" fill="#f2f5f8">Loom 0.3.0</text>
+<text x="405.0" y="422.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">67.1, same version</text>
+<line x1="48" y1="439" x2="405" y2="439" stroke="#26303c"/>
+<circle cx="324.9" cy="439" r="5.5" fill="#435264"/>
+<text x="48.0" y="478.0" font-size="16" font-weight="400" fill="#f2f5f8">libosmos 0.39.3</text>
+<text x="405.0" y="478.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">48.0 → 63</text>
+<line x1="48" y1="495" x2="405" y2="495" stroke="#26303c"/>
+<line x1="246.1" y1="495" x2="308.0" y2="495" stroke="#435264" stroke-width="2" stroke-dasharray="3 3"/>
+<circle cx="308.0" cy="495" r="6.5" fill="#0f151d" stroke="#435264" stroke-width="3"/>
+<circle cx="246.1" cy="495" r="5.5" fill="#435264"/>
+<line x1="461" y1="128" x2="818" y2="128" stroke="#26303c"/>
+<text x="461.0" y="162.0" font-size="20" font-weight="650" fill="#f2f5f8">Code</text>
+<text x="461.0" y="198.0" font-size="16" font-weight="400" fill="#f2f5f8">Crucible 0.63.0</text>
+<text x="818.0" y="198.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">79.7 → 101 to 107</text>
+<line x1="461" y1="215" x2="818" y2="215" stroke="#26303c"/>
+<line x1="719.2" y1="215" x2="797.9" y2="215" stroke="#435264" stroke-width="2" stroke-dasharray="3 3"/>
+<circle cx="797.9" cy="215" r="6.5" fill="#0f151d" stroke="#435264" stroke-width="3"/>
+<circle cx="719.2" cy="215" r="5.5" fill="#435264"/>
+<text x="461.0" y="254.0" font-size="16" font-weight="400" fill="#f2f5f8">Gufo 0.46.0</text>
+<text x="818.0" y="254.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">69.6 → 95</text>
+<line x1="461" y1="271" x2="818" y2="271" stroke="#26303c"/>
+<line x1="686.5" y1="271" x2="768.7" y2="271" stroke="#435264" stroke-width="2" stroke-dasharray="3 3"/>
+<circle cx="768.7" cy="271" r="6.5" fill="#0f151d" stroke="#435264" stroke-width="3"/>
+<circle cx="686.5" cy="271" r="5.5" fill="#435264"/>
+<text x="461.0" y="310.0" font-size="16" font-weight="400" fill="#f2f5f8">faf 3.0.0</text>
+<text x="818.0" y="310.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">68.9 → 90</text>
+<line x1="461" y1="327" x2="818" y2="327" stroke="#26303c"/>
+<line x1="684.2" y1="327" x2="752.5" y2="327" stroke="#435264" stroke-width="2" stroke-dasharray="3 3"/>
+<circle cx="752.5" cy="327" r="6.5" fill="#0f151d" stroke="#435264" stroke-width="3"/>
+<circle cx="684.2" cy="327" r="5.5" fill="#435264"/>
+<text x="461.0" y="366.0" font-size="16" font-weight="650" fill="#ff9a57">MoE 0.3.1</text>
+<text x="818.0" y="366.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">73.0 → 79</text>
+<line x1="461" y1="383" x2="818" y2="383" stroke="#26303c"/>
+<line x1="697.5" y1="383" x2="716.9" y2="383" stroke="#ff8a3d" stroke-width="2" stroke-dasharray="3 3"/>
+<circle cx="716.9" cy="383" r="6.5" fill="#0f151d" stroke="#ff8a3d" stroke-width="3"/>
+<circle cx="697.5" cy="383" r="5.5" fill="#ff8a3d"/>
+<text x="461.0" y="422.0" font-size="16" font-weight="400" fill="#f2f5f8">Loom 0.3.0</text>
+<text x="818.0" y="422.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">77.4, same version</text>
+<line x1="461" y1="439" x2="818" y2="439" stroke="#26303c"/>
+<circle cx="711.7" cy="439" r="5.5" fill="#435264"/>
+<text x="461.0" y="478.0" font-size="16" font-weight="400" fill="#f2f5f8">libosmos 0.39.3</text>
+<text x="818.0" y="478.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">50.9 → 67</text>
+<line x1="461" y1="495" x2="818" y2="495" stroke="#26303c"/>
+<line x1="625.9" y1="495" x2="678.0" y2="495" stroke="#435264" stroke-width="2" stroke-dasharray="3 3"/>
+<circle cx="678.0" cy="495" r="6.5" fill="#0f151d" stroke="#435264" stroke-width="3"/>
+<circle cx="625.9" cy="495" r="5.5" fill="#435264"/>
+<line x1="874" y1="128" x2="1231" y2="128" stroke="#26303c"/>
+<text x="874.0" y="162.0" font-size="20" font-weight="650" fill="#f2f5f8">Reading 18k tokens</text>
+<text x="874.0" y="198.0" font-size="16" font-weight="400" fill="#f2f5f8">Crucible 0.63.0</text>
+<text x="1231.0" y="198.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">1,958 → 2,450 to 2,490</text>
+<line x1="874" y1="215" x2="1231" y2="215" stroke="#26303c"/>
+<line x1="1146.5" y1="215" x2="1217.8" y2="215" stroke="#435264" stroke-width="2" stroke-dasharray="3 3"/>
+<circle cx="1217.8" cy="215" r="6.5" fill="#0f151d" stroke="#435264" stroke-width="3"/>
+<circle cx="1146.5" cy="215" r="5.5" fill="#435264"/>
+<text x="874.0" y="254.0" font-size="16" font-weight="400" fill="#f2f5f8">Loom 0.3.0</text>
+<text x="1231.0" y="254.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">2,396, same version</text>
+<line x1="874" y1="271" x2="1231" y2="271" stroke="#26303c"/>
+<circle cx="1207.5" cy="271" r="5.5" fill="#435264"/>
+<text x="874.0" y="310.0" font-size="16" font-weight="400" fill="#f2f5f8">faf 3.0.0</text>
+<text x="1231.0" y="310.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">1,645 → 2,230</text>
+<line x1="874" y1="327" x2="1231" y2="327" stroke="#26303c"/>
+<line x1="1103.0" y1="327" x2="1184.4" y2="327" stroke="#435264" stroke-width="2" stroke-dasharray="3 3"/>
+<circle cx="1184.4" cy="327" r="6.5" fill="#0f151d" stroke="#435264" stroke-width="3"/>
+<circle cx="1103.0" cy="327" r="5.5" fill="#435264"/>
+<text x="874.0" y="366.0" font-size="16" font-weight="400" fill="#f2f5f8">Gufo 0.46.0</text>
+<text x="1231.0" y="366.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">1,776 → 2,200</text>
+<line x1="874" y1="383" x2="1231" y2="383" stroke="#26303c"/>
+<line x1="1121.2" y1="383" x2="1180.2" y2="383" stroke="#435264" stroke-width="2" stroke-dasharray="3 3"/>
+<circle cx="1180.2" cy="383" r="6.5" fill="#0f151d" stroke="#435264" stroke-width="3"/>
+<circle cx="1121.2" cy="383" r="5.5" fill="#435264"/>
+<text x="874.0" y="422.0" font-size="16" font-weight="650" fill="#ff9a57">MoE 0.3.1</text>
+<text x="1231.0" y="422.0" font-size="15" font-weight="400" fill="#9aa7b6" text-anchor="end">1,424 → 1,660</text>
+<line x1="874" y1="439" x2="1231" y2="439" stroke="#26303c"/>
+<line x1="1072.2" y1="439" x2="1105.1" y2="439" stroke="#ff8a3d" stroke-width="2" stroke-dasharray="3 3"/>
+<circle cx="1105.1" cy="439" r="6.5" fill="#0f151d" stroke="#ff8a3d" stroke-width="3"/>
+<circle cx="1072.2" cy="439" r="5.5" fill="#ff8a3d"/>
+</svg>

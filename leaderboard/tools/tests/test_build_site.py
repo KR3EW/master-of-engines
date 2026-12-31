@@ -33,6 +33,7 @@ for entry in (TOOLS, HERE):
 import build_site  # noqa: E402
 import examples  # noqa: E402
 import front  # noqa: E402
+import show  # noqa: E402
 import validate  # noqa: E402
 
 NOW_TEXT = "2026-12-21T12:00:00Z"
@@ -788,13 +789,13 @@ class Charts(SiteCase):
         found.feed(self.page())
         return found
 
-    def test_readme_table_has_the_six_chart_rows(self):
+    def test_readme_table_has_the_eight_chart_rows(self):
         table = source("README.md").split("The same numbers as a table", 1)[1].split("</details>", 1)[0]
         rows = [line for line in table.splitlines() if line.startswith("|")]
-        self.assertEqual(len(rows), 8)  # headings, separator, six tasks
+        self.assertEqual(len(rows), 10)  # headings, separator, eight tasks
         speed = self.texts["docs/comparison.md"].split("## Speed\n", 1)[1]
         actual = speed.split("\n## ", 1)[0].splitlines()
-        for prefix in ("| | MoE", "| Writing, one user", "| Editing a file", "| Reading 8k tokens",
+        for prefix in ("| | MoE", "| Writing, one user", "| Writing prose after", "| Writing code after", "| Editing a file", "| Reading 8k tokens",
                        "| 4 users, together", "| 8 users, together", "| First word of a chat"):
             # The charts omit Super Roc, the last column in the full comparison.
             row, = (line for line in actual if line.startswith(prefix))
@@ -814,9 +815,9 @@ class Charts(SiteCase):
         lines = self.texts["docs/comparison.md"].split("\n")
         table = lines[lines.index(next(line for line in lines if line.startswith("| | MoE"))) :]
         columns = [cell.strip().replace("\\*", "*") for cell in table[0].split("|")[2:-1]]
-        rows = {line.split("|")[1].strip(): [cell.strip() for cell in line.split("|")[2:-1]] for line in table[2:18]}
+        rows = {line.split("|")[1].strip(): [cell.strip() for cell in line.split("|")[2:-1]] for line in table[2:20]}
         charts = self.bars().charts
-        self.assertEqual(len(charts), 5)
+        self.assertEqual(len(charts), 7)
         for label, title, _ in front.SPEED_CHARTS:
             chart = {item["name"]: item for item in charts[title]}
             self.assertEqual(len(chart), len(columns), title)
@@ -899,10 +900,10 @@ class Charts(SiteCase):
 
     def test_values_with_markup_stay_text(self):
         self.texts["docs/accuracy.md"] = self.texts["docs/accuracy.md"].replace("| Gufo 0.44.0 |", "| <script>x</script> |")
-        self.texts["docs/comparison.md"] = self.texts["docs/comparison.md"].replace("| Gufo |", "| <img src=x> |", 1)
+        self.texts["docs/comparison.md"] = self.texts["docs/comparison.md"].replace("| Gufo |", "| <img src=x> |", 1).replace("| Gufo 0.46.0 |", "| <img src=x> 1 |")
         page = parse(self.page())
         self.assertEqual(page.errors, [])
-        self.assertNotIn("script", page.tags)
+        self.assertEqual(page.tags.count("script"), 2)
         self.assertNotIn("img", page.tags)
         self.assertIn("<script>x</script>", " ".join(page.text))
 
@@ -1004,8 +1005,8 @@ class Checks(Charts):
         self.assertEqual(len(checks), 9)  # two headings, three starts, four simulations
         self.assertEqual(html_rows(page_section(page_text, "checks")), checks)
         forecast = markdown_rows(readme.split("### Expected speed of ", 1)[1].split("\n## ", 1)[0])
-        self.assertEqual(len(forecast), 14)
-        self.assertEqual(html_rows(page_section(page_text, "expected"))[:14], forecast)
+        self.assertEqual(len(forecast), 15)
+        self.assertEqual(html_rows(page_section(page_text, "expected"))[:15], forecast)
 
     def test_they_stand_apart_with_their_warning(self):
         page_text = self.page()
@@ -1047,6 +1048,70 @@ class Checks(Charts):
     def test_without_a_readme_nothing_points_to_them(self):
         del self.texts["README.md"]
         self.assertNotIn("#checks", self.page())
+
+
+class Show(Charts):
+    """The race, the newer versions, the feel of a speed and the pictures say what the files say."""
+
+    def setUp(self):
+        Charts.setUp(self)
+        for name in ("README.md", "docs/expected-speed.md"):
+            self.texts[name] = source(name)
+
+    def data(self):
+        return json.loads(self.page().split('id="page-data">', 1)[1].split("</script>", 1)[0])
+
+    def rows(self, heading):
+        table = [line for line in self.texts["docs/comparison.md"].split(heading + "\n", 1)[1].split("\n## ", 1)[0].split("\n") if line.startswith("|")]
+        cells = [[cell.strip() for cell in line.strip("|").split("|")] for line in table]
+        return cells[0][1:], {row[0]: row[1:] for row in cells[2:]}
+
+    def test_the_race_has_the_values_of_the_tables(self):
+        names, measured = self.rows("## Speed")
+        later_names, later = self.rows("## Newer versions: calculated, not measured")
+        races = self.data()["races"]
+        self.assertEqual(len(races), 6)
+        for race in races:
+            row = dict(zip((name.replace("\\*", "*").rstrip(" *") for name in names), measured[race["row"]]))
+            row.pop("MoE 0.2.0 †")
+            expected = {name: re.sub(r"[*‡ ]", "", cell) for name, cell in row.items() if cell != "–"}
+            self.assertEqual({lane["name"]: lane["text"] for lane in race["measured"]}, expected, race["row"])
+            for lane in race["measured"]:
+                self.assertEqual(lane["low"], float(lane["text"].replace(",", "")))
+                self.assertEqual(bool(lane["mark"]), "‡" in row[lane["name"]] or lane["name"] == "Super Roc", lane["name"])
+            expected = {name: cell for name, cell in zip(later_names, later.get(race["row"], [])) if cell != "–"}
+            self.assertEqual({lane["name"]: lane["text"] for lane in race["newer"]}, expected, race["row"])
+            # Loom has the same version as in December, so its value is no estimate.
+            self.assertEqual({lane["name"] for lane in race["newer"] if not lane["about"]}, {"Loom 0.3.0"} & set(expected), race["row"])
+
+    def test_our_own_engine_is_in_every_chart_of_newer_versions(self):
+        section = page_section(self.page(), "newer")
+        self.assertIn("<strong>Calculated, not measured.</strong>", section)
+        self.assertEqual(section.count('class="own"'), 3)
+        self.assertEqual(section.count("<h3>"), 3)
+
+    def test_newer_versions_start_from_a_measured_value(self):
+        self.refused("docs/comparison.md", "| 67.8 | **71.4** | 63.5 ‡ | 67.1 | 61.4 |", "| 67.8 | **71.4** | 63.5 ‡ | 67.1 | – |", "no measured one")
+        self.refused("docs/comparison.md", "| 73 | 76 to 81 |", "| 73 | 81 to 76 |", "runs backwards")
+        self.refused("docs/comparison.md", "| 73 | 76 to 81 |", "| 73 | much |", "is no value")
+
+    def test_the_feel_has_the_rates_of_the_forecast(self):
+        feel = self.data()["feel"]
+        self.assertEqual([entry["name"] for entry in feel], ["English prose", "German prose", "Code", "Editing a file"])
+        for entry, (label, _, _, _) in zip(feel, show.FEEL):
+            row, = (line for line in self.texts["docs/expected-speed.md"].split("\n") if line.startswith("| %s |" % label))
+            cells = [cell.strip() for cell in row.strip("|").split("|")][1:]
+            self.assertEqual([rate["text"] for rate in entry["rates"]], [cell for cell in cells if cell != "no value"])
+        self.assertIn("Calculated, not", page_section(self.page(), "feel"))
+
+    def test_the_picture_of_the_memory_is_the_plan(self):
+        _, rows = front.only_table(self.texts["README.md"], "### Planned memory", "README.md")
+        planned = float(next(row for row in rows if row[0] == show.PLAN_ROW)[1])
+        self.assertIn("%.1f GB for MoE" % planned, page_section(self.page(), "works"))
+
+    def test_the_script_reaches_nothing_outside_the_page(self):
+        for word in ("fetch(", "XMLHttpRequest", "localStorage", "cookie", "innerHTML", "eval(", "import(", "http://", "https://", "WebSocket"):
+            self.assertNotIn(word, build_site.SCRIPT.replace("http://www.w3.org/2000/svg", ""))
 
 
 class CurrentVersion(unittest.TestCase):
@@ -1096,9 +1161,9 @@ class FrontPage(SiteCase):
     def test_it_has_the_charts_and_no_foreign_parts(self):
         found = Bars()
         found.feed(self.text)
-        self.assertEqual((len(found.charts), len(found.dots) > 5), (5, True))
+        self.assertEqual((len(found.charts), len(found.dots) > 5), (7, True))
         self.assertEqual((self.parsed.errors, self.parsed.stack), ([], []))
-        for tag in ("script", "iframe", "img", "link", "object", "embed", "form", "input", "base", "image", "foreignobject"):
+        for tag in ("iframe", "img", "link", "object", "embed", "form", "input", "base", "image", "foreignobject"):
             self.assertNotIn(tag, self.parsed.tags)
         for tag, attrs in self.parsed.attributes:
             for name, value in attrs.items():
@@ -1112,7 +1177,11 @@ class FrontPage(SiteCase):
         style = self.text.split("<style>")[1].split("</style>")[0]
         digest = base64.b64encode(hashlib.sha256(style.encode("utf-8")).digest()).decode("ascii")
         policy = [attrs["content"] for tag, attrs in self.parsed.attributes if attrs.get("http-equiv")]
-        self.assertEqual(policy, ["default-src 'none'; style-src 'sha256-%s'; base-uri 'none'; form-action 'none'" % digest])
+        script = self.text.split("<script>")[1].split("</script>")[0]
+        allowed = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
+        self.assertEqual(policy, ["default-src 'none'; style-src 'sha256-%s'; script-src 'sha256-%s'; base-uri 'none'; form-action 'none'"
+                                  % (digest, allowed)])
+        self.assertEqual(self.parsed.tags.count("script"), 2)  # the data and the script
 
     def test_links_inside_the_page_and_into_the_repository_lead_somewhere(self):
         ids = [attrs["id"] for _, attrs in self.parsed.attributes if "id" in attrs]

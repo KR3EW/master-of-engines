@@ -26,6 +26,8 @@ winner.
 | Writing, one user (mean of five tasks) | – | 77.6 | **79.7** | 76.9 ‡ | 76.3 | 68.6 | 53.8 | 78.0 |
 | Writing a short answer | – | **91.0** | 83.1 | 108.8 ‡ | 80.7 | 73.4 | 59.5 | 83.8 |
 | Writing a long answer | **≈ 82 (+8 %)** | 75.9 | 80.9 | 73.4 ‡ | 74.8 | 68.8 | 56.2 | 78.8 |
+| Writing prose after 18k tokens | – | 67.8 | **71.4** | 63.5 ‡ | 67.1 | 61.4 | 48.0 | 71.3 |
+| Writing code after 18k tokens | – | 73.0 | **79.7** | 68.9 ‡ | 77.4 | 69.6 | 50.9 | 77.3 |
 | Copying a text | – | 111.0 | 96.5 | 98.6 | **114.9** | 101.6 | 68.4 | 86.6 |
 | Editing a file | ≈ 140 (+10 %) | 126.7 | 107.0 | 128.7 | **159.8** | 141.9 | 76.5 | 95.6 |
 | Reading 512 tokens | – | 831 | 816 | 863 | **1,586** | 1,150 | 915 | 1,010 |
@@ -60,6 +62,46 @@ Start times include loading the model and waiting for the first text (for faf, t
 text). The MoE range excludes a separate diagnostic run under CPU load that took 465 seconds.
 
 Loom was measured with up to four users.
+
+The rows "after 18k tokens" ask for prose or code at the end of a long prompt. The answers were cut at 600 tokens, so most of what
+was written is reasoning, for every engine.
+
+## Newer versions: calculated, not measured
+
+**None of this ran on our machine.** The other engines have moved on since December 23, most of them a lot. For a rough idea of
+today we multiply our own measurement by the gain that was reported since. State of December 31, 2026, tokens per second:
+
+| | MoE 0.3.1 | Crucible 0.63.0 | faf 3.0.0 | Loom 0.3.0 | Gufo 0.46.0 | libosmos 0.39.3 |
+|---|---:|---:|---:|---:|---:|---:|
+| Writing prose after 18k tokens | 73 | 76 to 81 | 83 | 67.1 | 84 | 63 |
+| Writing code after 18k tokens | 79 | 101 to 107 | 90 | 77.4 | 95 | 67 |
+| Reading 8k tokens | 1,710 to 1,790 | 2,260 to 2,290 | – | 2,388 | 2,140 | – |
+| Reading 18k tokens | 1,660 | 2,450 to 2,490 | 2,230 | 2,396 | 2,200 | – |
+| 4 users, together | 143 | up to 199 | – | 163.6 | – | 112 to 128 |
+
+**On these numbers MoE is behind most of the others, and further behind than on December 23.** Loom is the only engine with the same
+version as then, so its values are measured.
+
+Where each gain comes from:
+
+- **MoE 0.3.1:** the gain of 0.2.0 on a long answer that we measured (7.6 %), used for prose and code alike. Reading and four users are
+  the [expected speed](expected-speed.md). Nothing new since 0.2.2 has run on a device.
+- **Crucible:** a third party, [strix.jreb.nl](https://strix.jreb.nl/), measured 0.51.2 and 0.63.0 on one machine of the same kind: prose
+  6 to 13 % faster, code 27 to 34 %, reading 30 to 35 %, four users 30 %. For writing and four users we apply that to our value of 0.52.0,
+  which already had a part of it, so those values are rather too high. For reading we use our own value of 0.51.2.
+- **faf:** its release notes of [2.2.0](https://github.com/Cheblan/faf/releases/tag/2.2.0),
+  [2.3.0](https://github.com/Cheblan/faf/releases/tag/2.3.0) and [3.0.0](https://github.com/Cheblan/faf/releases/tag/3.0.0): one user
+  31 % faster than 2.1.0, reading 16k tokens 36 % faster than 2.2.0. Our own value has the side effect marked ‡ above.
+- **Gufo:** its release notes of [0.45.0](https://github.com/gufo-org/gufo/releases/tag/v0.45.0) and
+  [0.46.0](https://github.com/gufo-org/gufo/releases/tag/v0.46.0): writing after 16k tokens 37 % faster together, reading 23 to 24 %.
+  Its value for eight users is of one shared prompt, so we do not carry it over.
+- **libosmos:** its release notes of [0.37.2](https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.2) (one user 19.5 %, four users
+  5.8 %) and [0.38.3](https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.38.3) (about 10 % for one user; 14 % for four, but with
+  other weights, hence the range). No gain for reading is named.
+- **Super Roc** is left out: it skips part of the model's work.
+
+These gains were reported on other texts, often with more power, and with settings we have not checked. A real measurement of all of
+them, on one machine, comes as soon as we have one again.
 
 ## How close are the answers to the original model?
 
