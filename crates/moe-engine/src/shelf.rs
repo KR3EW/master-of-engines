@@ -287,6 +287,14 @@ fn whole_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
+/// Whether what could not be read is lost: the file is gone, or the disk has a bad place there.
+/// Everything else, too many open files, say, may be over the next time.
+fn is_lost(e: &io::Error) -> bool {
+    /// `EIO` on every Unix.
+    const BAD_PLACE: i32 = 5;
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(BAD_PLACE)
+}
+
 #[cfg(unix)]
 fn only_owner(path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -460,8 +468,9 @@ impl Shelf {
         }
         let mut found = Vec::new();
         for (name, bytes) in heads {
-            // Of another key, or damaged: `get` removes it.
+            // Of another key, or damaged.
             let Ok((body, _)) = self.get('h', &name, bytes) else {
+                let _ = fs::remove_file(self.path('h', &name));
                 continue;
             };
             let head = Head::parse(name, &body);
@@ -485,6 +494,7 @@ impl Shelf {
                 continue;
             }
             let Ok((body, seal)) = self.get('s', &name, bytes) else {
+                let _ = fs::remove_file(self.path('s', &name));
                 continue;
             };
             let Some((point, rest)) = split_state(name, &body) else {
@@ -976,7 +986,7 @@ impl Shelf {
     }
 
     /// Reads and opens a record: what is in it, and its last bytes. One that does not open is
-    /// removed.
+    /// removed; one that cannot be read now stays ([`is_lost`]).
     fn get(&mut self, kind: char, name: &Name, bytes: u64) -> Result<(Vec<u8>, [u8; TAG])> {
         let begun = Instant::now();
         let read = (|| {
@@ -1009,7 +1019,12 @@ impl Shelf {
             Ok((body, tag))
         });
         self.traffic.open_s += begun.elapsed().as_secs_f64();
-        if opened.is_err() {
+        let useless = match &opened {
+            Ok(_) => false,
+            Err(ShelfError::Io(e)) => is_lost(e),
+            Err(_) => true,
+        };
+        if useless {
             match kind {
                 'p' => self.remove_page(name),
                 's' if self.points.contains_key(name) => self.remove_state(name),

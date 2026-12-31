@@ -729,6 +729,30 @@ fn pages_cut_short_by_a_power_cut_leave_the_state_before() {
     }
 }
 
+/// A file that cannot be read now, because the process has too many open, say, is not a damaged
+/// one: it stays for the next time.
+#[test]
+fn what_cannot_be_read_now_is_not_thrown_away() {
+    let dir = Dir::new("not-now");
+    let mut s = Shelf::open(config(&dir.0, Keep::Run)).unwrap();
+    let long = text(1, 100);
+    put(&mut s, &long).unwrap();
+    for file in records(&dir.0) {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("h-") {
+            continue;
+        }
+        // Something that opens and does not read.
+        let away = dir.0.join("away");
+        fs::rename(&file, &away).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(take(&mut s, &long).unwrap().is_err(), "{name}");
+        fs::remove_dir(&file).unwrap();
+        fs::rename(&away, &file).unwrap();
+        assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100, "{name}");
+    }
+}
+
 /// Its user went on while a conversation was written. The pages that are there already stay for the
 /// next time, also when another conversation is written in between.
 #[test]

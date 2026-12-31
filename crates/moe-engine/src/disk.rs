@@ -204,9 +204,9 @@ pub(crate) enum Answer {
     State(Vec<u32>, Traffic),
     /// A record is damaged or gone.
     Failed,
-    /// The states of these conversations are not on disk any more: others needed the space, or a
-    /// longer conversation with the same beginning replaced them. Comes before the answer to the
-    /// order that did it.
+    /// The states of these conversations are not on disk any more: others needed the space, a
+    /// longer conversation with the same beginning replaced them, or a page was damaged. Comes
+    /// before the answer to the order that did it.
     Gone(Vec<u64>),
 }
 
@@ -780,7 +780,11 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answe
                 }
             }
         };
-        if matches!(answer, Answer::Wrote { .. } | Answer::Kept { .. }) {
+        // A damaged page may have been a part of others too.
+        if matches!(
+            answer,
+            Answer::Wrote { .. } | Answer::Kept { .. } | Answer::Failed
+        ) {
             let there = |point: &Point| shelf.has_point(&point.name);
             let gone: Vec<u64> = (known.iter())
                 .filter(|(_, point)| !there(point))
@@ -950,6 +954,59 @@ mod tests {
         assert!(matches!(next(), Some(Answer::State(..))));
         // Nothing was found for this one: that has to be said, for somebody waits.
         orders.send(vec![Order::Fetch { conv: 2 }]).unwrap();
+        assert!(matches!(next(), Some(Answer::Failed)));
+        drop(orders);
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A page two conversations share turns out to be damaged when one of them comes back. The other
+    /// one is in memory and believed to be on disk: its memory would be given away for nothing.
+    #[test]
+    fn a_damaged_page_is_told_of_all_that_need_it() {
+        let dir = std::env::temp_dir().join(format!("moe-disk-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut shelf = Shelf::open(ShelfConfig {
+            dir: dir.clone(),
+            keep: crate::shelf::Keep::Run,
+            max_bytes: 1 << 24,
+            max_bytes_per_day: 1 << 24,
+            page: 2,
+            origin: "x".into(),
+        })
+        .unwrap();
+        for tokens in [[1, 2, 3], [1, 2, 4]] {
+            let p = shelf.point(&tokens);
+            shelf.hold(&p);
+            shelf.put_page(&p.pages[0], &[7, 8]).unwrap();
+            shelf.put_point(&p, &[11]).unwrap();
+            shelf.release(&p.name);
+        }
+        let (orders, inbox) = channel();
+        let (outbox, answers) = channel();
+        let thread = std::thread::spawn(move || serve(shelf, &inbox, &outbox, &Gate::new(AHEAD)));
+        let next = || answers.recv_timeout(Duration::from_secs(5)).ok();
+        let plan = Order::Plan {
+            conv: 1,
+            tokens: vec![1, 2, 3],
+            alive: vec![1],
+        };
+        orders.send(vec![plan]).unwrap();
+        assert!(matches!(next(), Some(Answer::Plan { there: true, .. })));
+        orders.send(vec![Order::Leave]).unwrap();
+        for file in std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap()) {
+            if file.file_name().to_string_lossy().starts_with("p-") {
+                std::fs::write(file.path(), "damaged").unwrap();
+            }
+        }
+        let find = Order::Find {
+            prompt: vec![1, 2, 4, 5],
+            limit: 3,
+            above: 0,
+        };
+        orders.send(vec![find, Order::Fetch { conv: 2 }]).unwrap();
+        assert!(matches!(next(), Some(Answer::Found(3))));
+        assert!(matches!(next(), Some(Answer::Gone(convs)) if convs == [1]));
         assert!(matches!(next(), Some(Answer::Failed)));
         drop(orders);
         thread.join().unwrap();
