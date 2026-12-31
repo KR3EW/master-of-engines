@@ -474,6 +474,23 @@ done
 call 0 --disk "$M" --disk-keep=restarts
 grep -qF "whoever can read your files can read the conversations" <<<"$err" || fail "no word about the key: $err"
 if grep -qF "only in memory" <<<"$err"; then fail "the key is said to be only in memory: $err"; fi
+# Up to 0.3.1 a saved conversation goes on although the files of the model were exchanged. So --disk never
+# keeps them over a restart by itself, and who asks for it is told.
+swapped="exchange the files of the model"
+for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.10; do
+  use "$version"
+  for mode in --print --unit start; do
+    if [ "$mode" = start ]; then call 0 --disk "$M"; else call 0 --disk "$mode" "$M"; fi
+    if grep -q -e '--disk-keep[^-]' -e restarts <<<"$out"; then fail "$version keeps conversations over a restart, $mode: $out"; fi
+    if grep -qF "$swapped" <<<"$err"; then fail "a warning nobody needs, $version $mode: $err"; fi
+    if [ "$mode" = start ]; then call 0 --disk "$M" --disk-keep restarts; else call 0 --disk "$mode" "$M" --disk-keep=restarts; fi
+    want=1
+    [ "$version" != 0.3.10 ] || want=0
+    [ "$(grep -cF "$swapped" <<<"$err")" = "$want" ] || fail "not $want warnings about other weights, $version $mode: $err"
+  done
+done
+rmdir "$kept" # of the services
+use 0.3.1
 call 0 "$M" --grow-context
 [ "$(grep -cF -- "scripts/serve.sh --disk" <<<"$err")" = 1 ] || fail "no word about --disk: $err"
 for quiet in "--grow-context --disk-dir $W/my/disk" "--grow-context --plan-only" "--users 4"; do

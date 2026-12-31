@@ -29,7 +29,8 @@ services:
       # Most bytes written per day (UTC), to spare an SSD. A hard disk can take more.
       - --disk-bytes-per-day=${DISK_BYTES_PER_DAY:-200G}
       # To go on after a restart of the container. The key then lies beside the files: whoever can read
-      # DISK_DIR, or a backup of it, can read the conversations.
+      # DISK_DIR, or a backup of it, can read the conversations. Up to 0.3.1, delete DISK_DIR/moe before you
+      # exchange the files of the model: the server does not notice, and the answers would be wrong.
       # - --disk-keep=restarts
     volumes:
       - type: bind

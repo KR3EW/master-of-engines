@@ -55,7 +55,9 @@ It adds --grow-context, --max-context 262144 and these options:
   - --disk-keep-free, if this version of moe has it: up to 20 GB stay free, whoever fills the disk.
 The key is only in memory: after a stop nobody can read the files, and the next start removes them.
 With --disk-keep restarts, which you add yourself, conversations outlive a restart. The key then lies
-beside them, and whoever can read your files, or a backup of them, can read the conversations.
+beside them, and whoever can read your files, or a backup of them, can read the conversations. Up to
+0.3.1 call --clear-disk before you exchange the files of the model: the server does not notice, and
+the answers would be wrong.
 
 Everything after MODEL_DIR goes to moe serve as it is, for example:
 
@@ -287,6 +289,13 @@ if [ "$DISK" = 1 ]; then
   if [ -n "$free" ]; then disk_says="$disk_says $(gb "$free") GB are free there now."; fi
   value_of --disk-keep "$@" || true
   if [ "$value" = restarts ]; then
+    case "$version" in
+    "moe 0.2."* | "moe 0.3."[01])
+      echo "warning  $version does not notice if you exchange the files of the model for others of the same names and sizes," \
+        "and goes on with saved conversations that do not fit them: wrong answers. Before you do that, stop the server and" \
+        "call scripts/serve.sh --clear-disk $disk_dir" >&2
+      ;;
+    esac
     disk_says="$disk_says They outlive a restart. The key lies beside them: whoever can read your files can read the conversations."
   else
     disk_says="$disk_says The key is only in memory: after a stop nobody can read them, and the next start removes them."

@@ -76,7 +76,8 @@ docker compose -f container/compose.yaml -f container/disk.yaml up
 - **`DISK_DIR` has to be there** and writable for user 1000, or for the one in `MOE_UID`. If the disk is not mounted, the container
   does not start.
 - **To go on after a restart,** take the `#` away from `--disk-keep=restarts` in the file. The key then lies beside the files, so
-  whoever can read `DISK_DIR`, or a backup of it, can read the conversations.
+  whoever can read `DISK_DIR`, or a backup of it, can read the conversations. Up to 0.3.1, delete `DISK_DIR/moe` before you
+  exchange the files of the model: the server does not notice, and the answers would be wrong.
 - **To remove everything,** stop the container and delete `DISK_DIR/moe`.
 - **The file brings its own list of options.** What you changed in `command` of compose.yaml, change there too. It starts the same
   server as `scripts/serve.sh --disk`.
