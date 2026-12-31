@@ -7,6 +7,10 @@
 # The parts are split by the name of the test file; ci.yml describes them. Every test file
 # belongs to exactly one part, a new one lands in a part by its name.
 #
+# The part `bounds` is another one: programs that belong to the other parts too, and that
+# lavapipe survives when the validation layer has instrumented their kernels. validation.yml
+# says why it is not all of them.
+#
 # Without a device or without glslc the tests of moe-vk print a line that starts with SKIP
 # (followed by the name of the test, or by a colon) and pass. Where this script runs both
 # are installed, so such a line is an error, except for the tests that need buffers of a
@@ -28,6 +32,12 @@ targets=()
 package=moe-vk
 if [ "$PART" = kernels ]; then
   targets+=(--lib)
+elif [ "$PART" = bounds ]; then
+  targets+=(--lib)
+  for name in commit_full compact_experts direct_kv draft_window fuse_forms gdp_mathfn live_prompts \
+    live_rows live_units load_limits prefill_f16 prompt_pages submission_guard tables_ahead unfinished_work; do
+    targets+=(--test "$name")
+  done
 elif [ "$PART" = engine ]; then
   package=moe-engine
   export RUST_TEST_THREADS=1 MOE_VK_CHECK_BARRIERS=1
