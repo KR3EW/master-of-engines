@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- JPEG files whose Adobe marker names an unknown colour transform (not 0, 1 or 2) are read instead of refused, as libjpeg-turbo does.
+
 ## 0.3.2
 
 **This build has not run on a Radeon.** The [verification report](docs/verification-0.3.2.md) says what was checked without one and what
