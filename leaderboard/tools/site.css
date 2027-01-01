@@ -226,6 +226,32 @@ button:disabled { opacity: 0.45; cursor: default; }
 .own .track .fill { fill: var(--accent); }
 .calculated .track .fill { fill-opacity: 0.38; stroke: var(--bar); stroke-width: 2; }
 .calculated .own .track .fill { stroke: var(--accent); }
+.calculated .own .track .was { fill: var(--accent); }
+.calculated .own .track .full { fill: none; stroke: var(--accent); stroke-width: 2; stroke-dasharray: 4 5; stroke-opacity: 0.7; }
+.running .track .was, .running .track .full { visibility: hidden; }
+.race-choices { display: flex; flex-wrap: wrap; gap: 0.5rem 1.6rem; }
+[hidden] { display: none !important; }
+
+/* The dial */
+.dial { --share: 1; --median: 0.77; --thumb: 2rem; margin: 0 0 1.8rem; padding: clamp(1.1rem, 2.5vw, 1.8rem); background: var(--raise); border-radius: 8px; }
+.dial-top { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
+.dial label { font-size: clamp(1.1rem, 0.95rem + 0.7vw, 1.4rem); font-weight: 650; line-height: 1.25; }
+.dial-value { font-size: clamp(2rem, 1.4rem + 2vw, 3rem); font-weight: 700; line-height: 1; letter-spacing: -0.03em; font-variant-numeric: tabular-nums;
+  color: var(--accent); white-space: nowrap; }
+.rail { position: relative; padding-bottom: 1.5rem; margin: 0.6rem 0 0.8rem; }
+.rail input { -webkit-appearance: none; appearance: none; display: block; width: 100%; height: 2.75rem; margin: 0; background: transparent; cursor: pointer; }
+.rail input::-webkit-slider-runnable-track { height: 0.75rem; border-radius: 6px; background: linear-gradient(var(--accent), var(--accent)) 0 / calc(var(--thumb) / 2 + var(--share) * (100% - var(--thumb))) 100% no-repeat var(--line); }
+.rail input::-moz-range-track { height: 0.75rem; border-radius: 6px; background: var(--line); }
+.rail input::-moz-range-progress { height: 0.75rem; border-radius: 6px; background: var(--accent); }
+.rail input::-webkit-slider-thumb { -webkit-appearance: none; width: var(--thumb); height: var(--thumb); margin-top: -0.625rem; border-radius: 50%; background: var(--fg);
+  border: 0.45rem solid var(--accent); }
+.rail input::-moz-range-thumb { box-sizing: border-box; width: var(--thumb); height: var(--thumb); border-radius: 50%; background: var(--fg); border: 0.45rem solid var(--accent); }
+.rail .median { position: absolute; top: 2.15rem; left: calc(var(--thumb) / 2 + var(--median) * (100% - var(--thumb))); translate: -50% 0; padding-top: 0.75rem;
+  font-size: 0.9rem; color: var(--muted); pointer-events: none; white-space: nowrap; }
+.rail .median::before { content: ""; position: absolute; left: 50%; top: 0; height: 0.65rem; border-left: 2px solid var(--fg); }
+.dial-says { margin: 1rem 0 0; max-width: none; }
+.dial.off { opacity: 0.6; }
+.dial-echo:empty { display: none; }
 
 /* Who moved */
 .moves { display: grid; gap: 2.4rem 3.5rem; margin-top: 1.6rem; }
@@ -256,6 +282,77 @@ button:disabled { opacity: 0.45; cursor: default; }
 .rates { margin: 0; display: grid; gap: 1rem; }
 .rates dt { font-weight: 650; }
 .rates dd { margin: 0; font-variant-numeric: tabular-nums; }
+
+/* Whole rounds, and who waits */
+.ours { margin: 1rem 0 0; padding-top: 0.8rem; border-top: 1px solid var(--line); font-size: 0.95rem; color: var(--muted); }
+.ours strong { color: var(--accent); }
+.waits { margin-top: 3.5rem; display: grid; gap: 2rem 4rem; }
+.waits h3, .wait h4 { margin: 0 0 0.3rem; font-size: 1.35rem; }
+.wait h4 { font-size: 1.1rem; }
+.wait .big { margin: 0 0 1rem; }
+.span { display: grid; grid-template-columns: 10rem minmax(0, 1fr); gap: 1rem; align-items: center; font-size: 0.95rem; color: var(--muted); }
+.span svg { display: block; width: calc(100% - 1rem); height: 2rem; overflow: visible; }
+.span .base { stroke: var(--line); }
+.span .reach { stroke: var(--bar); stroke-width: 3; }
+.span circle { fill: var(--bar); stroke: var(--bar); stroke-width: 2.5; }
+.span .all { fill: var(--bg); }
+.span.calculated .reach { stroke: var(--accent); stroke-dasharray: 4 4; }
+.span.calculated circle { stroke: var(--accent); }
+.span.calculated .one { fill: var(--accent); }
+#steps { min-width: 100%; }
+#steps .own { color: var(--accent); font-weight: 650; }
+#steps thead th:not(:first-child) { text-align: right; }
+@media (max-width: 46rem) { #steps thead th { white-space: normal; } #steps th, #steps td { padding-inline: 0.35rem; } #steps th:first-child { min-width: 0; padding-left: 0; }
+  #steps td { white-space: normal; } }
+
+/* Why others are faster */
+.big { font-size: clamp(1.15rem, 1rem + 0.7vw, 1.45rem); line-height: 1.4; max-width: 34em; }
+.split { display: grid; gap: 2rem 4rem; align-items: start; }
+.split h3, .fields h4 { margin: 0 0 0.3rem; }
+.split h3 { font-size: 1.35rem; }
+.pass { display: block; width: 100%; max-width: 30rem; margin-top: 1.4rem; }
+.pass .person { fill: var(--bar); }
+.pass .token { fill: var(--accent); }
+.pass .box { fill: var(--fg); }
+.pass path { stroke: var(--bar); stroke-width: 1.5; stroke-dasharray: 3 3; fill: none; }
+.pass text { font-size: 15px; font-weight: 650; fill: var(--bg); text-anchor: middle; }
+.pass .cap { font-size: 11px; font-weight: 400; fill: var(--muted); text-anchor: start; }
+.pass .end { text-anchor: end; }
+.times .calculated .track .fill { fill-opacity: 0.38; stroke: var(--bar); stroke-width: 2; }
+.times .calculated.own .track .fill { stroke: var(--accent); }
+.times small { color: var(--muted); font-weight: 400; margin-left: 0.4rem; }
+.reasons { list-style: none; margin: 2.5rem 0 0; padding: 0; display: grid; gap: 1.5rem 4rem; }
+.reasons li { max-width: 62ch; }
+.next { margin-top: 2rem; font-weight: 600; }
+
+/* Why believe this */
+.score { display: block; width: 100%; max-width: 32rem; margin-bottom: 0.8rem; }
+.score .above, .record .keys .above svg { fill: var(--fg); }
+.score .near, .record .keys .near svg { fill: var(--accent); }
+.score .part, .record .keys .part svg { fill: var(--dim); }
+.score .none, .record .keys .none svg { fill: none; stroke: var(--bar); stroke-width: 2; }
+.record .keys svg { width: 0.85rem; height: 0.85rem; margin-right: 0.4rem; vertical-align: -0.08rem; }
+h3.wide { font-size: 1.35rem; margin-top: 3rem; }
+.fields { display: grid; gap: 2.4rem 3.5rem; margin: 1.6rem 0; align-items: start; }
+.field { display: block; width: 100%; height: auto; fill: var(--bar); margin-bottom: 1rem; }
+.field .lit { fill: var(--accent); }
+.fields h4 { font-size: 1.35rem; }
+.fields p { margin: 0; color: var(--muted); }
+
+/* The repairs */
+.faults { list-style: none; margin: 1rem 0 0; padding: 0; }
+.faults li { display: grid; gap: 0.2rem 2.5rem; padding: 1.1rem 0; border-top: 1px solid var(--line); transition: opacity 0.2s; }
+.faults li.aside { opacity: 0.35; }
+.faults p { margin: 0; }
+.faults .who { color: var(--muted); font-size: 0.95rem; }
+.life svg { display: block; width: calc(100% - 0.8rem); margin: 0.4rem 0.4rem 0; height: 1.1rem; overflow: visible; }
+.life line { stroke: var(--accent); stroke-width: 4; }
+.life circle { fill: var(--bar); }
+.life .had { fill: var(--accent); }
+.life .gone { fill: var(--bg); stroke: var(--accent); stroke-width: 3; }
+.life .since { height: 1.3rem; margin-top: 0; fill: var(--muted); font-size: 0.85rem; }
+#repairs-app .race-note { margin: 0.9rem 0 1.4rem; }
+@media (prefers-reduced-motion: reduce) { .faults li { transition: none; } }
 
 /* Four pictures */
 .works { display: grid; gap: clamp(2.5rem, 5vw, 4.5rem) 4rem; }
@@ -292,7 +389,14 @@ button:disabled { opacity: 0.45; cursor: default; }
   .lanes .track { grid-column: 2; grid-row: 1; height: 2rem; }
   .lanes .rate { grid-column: 3; }
   .rates { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .works { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .waits { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .waits .opening, .waits > .small { grid-column: 1 / -1; }
+  .works, .reasons, .split { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .times li { grid-template-columns: minmax(0, 1fr) auto; }
+  .times .who { grid-column: 1; } .times .track { grid-column: 1 / -1; grid-row: 2; height: 1.5rem; } .times .rate { grid-column: 2; }
+  .faults li { grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); }
+  .faults .fault, .faults .who { grid-column: 1; }
+  .life { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
   .works h2, .work.wide { grid-column: 1 / -1; }
   .work.wide { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 4rem; align-items: center; }
   .work.memory > svg { order: 2; }
@@ -312,6 +416,6 @@ button:disabled { opacity: 0.45; cursor: default; }
 @media (min-width: 64rem) {
   .top .inside { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 4rem; padding: 4.5rem 0 4.5rem; }
   .columns { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); }
-  .charts, .moves { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .charts, .moves, .fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media print { .experts, .contents, .skip { display: none; } }

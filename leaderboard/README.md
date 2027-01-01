@@ -328,6 +328,11 @@ are read from [docs/comparison.md](../docs/comparison.md) and [docs/accuracy.md]
 built. **If one of these tables gets another row name, column or mark, the build stops and says where;** then
 `tools/front.py` has to be changed with it. The same holds for the few sentences the page relies on (`FACTS`).
 
+What is calculated for the current version is never drawn as if it were measured. The page opens with a dial: value = measurement + share × (calculated −
+measurement), for MoE only. The tables it reads are compared with [docs/speed-0.3.2.json](../docs/speed-0.3.2.json) first (`tools/figures.py`), the numbers of the
+checks with [the verification report](../docs/verification-0.3.2.md). **A number that differs stops the build.** `tools/story.py` draws the reasons, the checks and
+the repairs.
+
 Two sections stand apart from the charts: the forecast, [docs/expected-speed.md](../docs/expected-speed.md) as it is, and what was
 checked without a GPU, a section of the [README](../README.md). Each has to begin with its warning and to name the current version,
 or the page is not built.

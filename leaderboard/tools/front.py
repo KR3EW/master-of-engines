@@ -5,7 +5,8 @@ docs/accuracy.md while the page is built, so every number exists once. What the 
 words of its own is tied to a sentence of those files (see FACTS). If a table, a row, a mark or
 such a sentence is not as expected, the build stops with an error: a wrong chart is worse than
 an old page. The forecast is docs/expected-speed.md as it is, in a section of its own, and never
-part of a chart. The same holds for the checks without a GPU, a section of README.md.
+part of a chart of measured values. The same holds for the checks without a GPU, a section of README.md.
+show.py adds the dial and the race, story.py the reasons, the checks as pictures and the repairs.
 
 Every text from the files is escaped before it is written into the page.
 """
@@ -26,11 +27,18 @@ README_FILE = "README.md"
 OWN_ENGINE = "MoE "
 # The current release. A test compares it with the README and with the title of the forecast.
 VERSION = "0.3.2"
+# The numbers of this version as a file, and the report on its checks; figures.py compares the tables with them.
+FIGURES_FILE = os.path.join("docs", "speed-%s.json" % VERSION)
+VERIFICATION_FILE = os.path.join("docs", "verification-%s.md" % VERSION)
 
 
 def esc(value):
     """Text for HTML content and for double-quoted attributes."""
     return html.escape(str(value), quote=True)
+
+
+def amount(text):
+    return float(text.replace(",", ""))
 
 
 def fail(source, reason):
@@ -198,12 +206,10 @@ def expert_grid():
     return out
 
 
-def head(forecast=False, checks=False):
-    expected = ('<a href="#expected">The expected speed</a> is calculated and stands apart from the measured values. '
-                if forecast else "")
-    expected += '<a href="#checks">What we checked without a GPU</a> says nothing about speed. ' if checks else ""
+def head(charts=False):
+    """What it is, and right below it what nobody should miss."""
     out = [
-        '<a class="skip" href="#start">Skip to the content</a>',
+        '<a class="skip" href="#start">Skip to the quick start</a>',
         '<header class="top"><div class="inside">',
         '<div class="intro">',
         '<h1>%s<span class="vh">MoE - </span><span class="name">Master of Engines</span></h1>' % WORDMARK,
@@ -212,7 +218,7 @@ def head(forecast=False, checks=False):
         "<p>One program with an OpenAI-compatible server, written in Rust and Vulkan. Today it runs one model, "
         "Mistral 5 Nano with 95 billion parameters, on one kind of machine, AMD Strix Halo with 128 GB, under Linux.</p>",
         '<ul class="actions">',
-        '<li><a class="first" href="%sdocs/install.md">Install</a></li>' % DOCS_URL,
+        '<li><a class="first" href="#start">Quick start</a></li>',
         '<li><a href="%s">Source on GitHub</a></li>' % REPOSITORY_URL,
         '<li><a href="%s/releases/latest">Latest release</a></li>' % REPOSITORY_URL,
         "</ul>",
@@ -227,25 +233,23 @@ def head(forecast=False, checks=False):
         "Nothing new in 0.2.2 or later has ever run on a real device,</strong> because we have no working test "
         'machine at the moment. The last version with measured speed is <a href="%s/releases/tag/v0.2.0">0.2.0</a>. '
         '%s<a href="%sdocs/help-us-test.md">You can help us test.</a></p>'
-        % (REPOSITORY_URL, VERSION, VERSION, REPOSITORY_URL, expected, DOCS_URL),
+        % (REPOSITORY_URL, VERSION, VERSION, REPOSITORY_URL,
+           "Every speed of %s below is calculated and says so. " % VERSION if charts else "", DOCS_URL),
         "</section>",
     ]
     return out
 
 
 def contents(charts, forecast=False, checks=False):
-    entries = [("race", "The race")] if charts else []
+    """The story first, then the numbers in full."""
+    entries = []
     if charts:
-        entries += [("newer", "Every engine today")] + [("feel", "Feel the speed")] * forecast + [("works", "How it works")] * checks
+        entries += [("race", "Speed"), ("round", "Several people")] + [("feel", "Feel it")] * forecast + [("behind", "Why others are faster")]
+        entries += [("proof", "Why believe this"), ("repairs", "Repairs"), ("works", "How it works")] * checks
     entries.append(("start", "Quick start"))
     if charts:
-        entries.append(("speed", "Measured in December"))
-        if forecast:
-            entries.append(("expected", "Expected speed"))
-        if checks:
-            entries.append(("checks", "Checks"))
-        entries.append(("accuracy", "Accuracy"))
-    entries += [("comparison", "Full comparison"), ("leaderboard", "Community leaderboard")]
+        entries += [("speed", "Measured")] + [("expected", "Expected")] * forecast + [("checks", "Checks")] * checks + [("accuracy", "Accuracy")]
+    entries += [("comparison", "Comparison"), ("leaderboard", "Leaderboard")]
     links = "".join('<li><a href="#%s">%s</a></li>' % entry for entry in entries)
     return ['<nav class="contents" aria-label="On this page"><ul>%s</ul></nav>' % links]
 
@@ -535,7 +539,7 @@ def forecast_section(text):
         fail(FORECAST_FILE, "a second title or a block of code has no place on the page")
     title = "Expected speed of %s: calculated, not measured" % version
     out = ['<section class="comparison" aria-labelledby="expected">', '<h2 id="expected">%s</h2>' % esc(title)]
-    out += folded(document(body, title, FORECAST_FILE), "What is new in", "Everything behind these numbers, and what was measured before")
+    out += folded(document(body, title, FORECAST_FILE), "", "All expected speeds, how they were calculated, and what was measured before")
     out.append("</section>")
     return out
 
@@ -560,8 +564,9 @@ def checks_section(readme):
     if "](%s)" % CHECKS_DETAILS not in body:
         fail(README_FILE, "the checks do not link to the page with the details")
     out = ['<section class="comparison" aria-labelledby="checks">', '<h2 id="checks">%s</h2>' % esc(CHECKS_TITLE)]
-    # In the README the tables stand one level deeper than in a file of their own.
-    out += document(re.sub(r"(?m)^### ", "## ", body), CHECKS_TITLE, README_FILE)
+    # In the README the tables stand one level deeper than in a file of their own. Its pictures and folds are HTML: the page has its own.
+    body = "\n\n".join(block for block in blocks(re.sub(r"(?m)^### ", "## ", body)) if not block.startswith("<"))
+    out += folded(document(body, CHECKS_TITLE, README_FILE), "", "The tables, and what they do not show")
     out.append("</section>")
     return out
 
@@ -685,24 +690,34 @@ def load(repo, name):
         raise validate.UsageError("%s can not be read: %s" % (name, type(error).__name__))
 
 
-def front(comparison, accuracy, forecast=None, readme=None):
+def front(comparison, accuracy, forecast=None, readme=None, numbers=None, verification=None):
     """(HTML of everything above the full comparison, text that is left for it)."""
-    import show  # it uses this module
+    import figures  # all three use this module
+    import show
+    import story
 
     # Without the charts of what is measured there are no forecast and no checks either.
     forecast = None if accuracy is None else forecast
     readme = None if accuracy is None else readme
-    out = head(forecast is not None, readme is not None)
+    out = head(accuracy is not None)
     out += contents(accuracy is not None, forecast is not None, readme is not None)
     out.append("<main>")
     if accuracy is None:
         return out + quick_start(), comparison
     check_facts({COMPARISON_FILE: comparison, ACCURACY_FILE: accuracy})
-    out += show.race_section(comparison) + show.newer_section(comparison)
+    if forecast is not None and story.PART_HEADING in forecast:
+        if numbers is None:
+            fail(FIGURES_FILE, "it is missing, and the tables of the expected speed can not be checked without it")
+        figures.check(numbers, comparison, forecast)
+    if readme is not None and verification is not None:
+        figures.check_readme(readme, verification)
+    out += show.race_section(comparison, forecast) + show.newer_section(comparison, forecast)
+    out += story.round_section(comparison, forecast)
     if forecast is not None:
         out += show.feel_section(forecast)
+    out += story.behind_section(comparison)
     if readme is not None:
-        out += show.pictures_section(readme)
+        out += story.proof_section(readme, comparison, forecast) + story.repairs_section(readme) + show.pictures_section(readme)
     out += quick_start()
     speed, rest = speed_section(comparison)
     if forecast is not None:

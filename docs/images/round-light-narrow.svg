@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 1154" width="640" height="1154" role="img" aria-label="Whole rounds measured on December 23, 2026, tokens per second of all people together. Two people: Loom 104.3, Crucible 96.3, Gufo 90.3, MoE 0.1.2 90.0, libosmos 74.3, faf 96.7 not ranked, Super Roc 76.3 not ranked. Beside it MoE 0.3.2, calculated 92 to 104, expected 98. Four people: Loom 149.8, Crucible 116.5, MoE 0.1.2 107.9, libosmos 99.5, Gufo 98.9, faf 116.5 not ranked, Super Roc 76.2 not ranked. Beside it MoE 0.3.2, calculated 112 to 127, expected 121. Eight people: Crucible 131.2, Gufo 127.9, libosmos 120.5, MoE 0.1.2 116.0, faf 133.6 not ranked, Super Roc 76.1 not ranked. Beside it MoE 0.3.2, calculated 120 to 154, expected 137." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,sans-serif">
+<rect x="1" y="1" width="638" height="1152" rx="18" fill="#ffffff" stroke="#d8dee6" stroke-width="2"/>
+<text x="30.0" y="52.0" font-size="26" font-weight="650" fill="#17202b">The whole round, when several people write</text>
+<text x="30.0" y="82.0" font-size="17" font-weight="400" fill="#55616f">Measured on December 23, 2026, versions of then. Tokens per second</text>
+<text x="30.0" y="106.0" font-size="17" font-weight="400" fill="#55616f">‡ and *: shown, not ranked</text>
+<line x1="30" y1="122" x2="610" y2="122" stroke="#d8dee6"/>
+<text x="30.0" y="156.0" font-size="20" font-weight="650" fill="#17202b">Two people</text>
+<text x="30.0" y="193.0" font-size="16" font-weight="400" fill="#17202b">Loom</text>
+<rect x="128" y="178" width="406.0" height="20" rx="4" fill="#a9b5c3"/>
+<text x="542.0" y="193.5" font-size="16" font-weight="750" fill="#17202b">104.3</text>
+<text x="30.0" y="223.0" font-size="16" font-weight="400" fill="#55616f">Crucible</text>
+<rect x="128" y="208" width="374.9" height="20" rx="4" fill="#a9b5c3"/>
+<text x="510.9" y="223.5" font-size="16" font-weight="400" fill="#55616f">96.3</text>
+<text x="30.0" y="253.0" font-size="16" font-weight="400" fill="#55616f">Gufo</text>
+<rect x="128" y="238" width="351.5" height="20" rx="4" fill="#a9b5c3"/>
+<text x="487.5" y="253.5" font-size="16" font-weight="400" fill="#55616f">90.3</text>
+<text x="30.0" y="283.0" font-size="16" font-weight="650" fill="#a8480a">MoE 0.1.2</text>
+<rect x="128" y="268" width="350.3" height="20" rx="4" fill="#f0761f"/>
+<text x="486.3" y="283.5" font-size="16" font-weight="400" fill="#17202b">90.0</text>
+<text x="30.0" y="313.0" font-size="16" font-weight="400" fill="#55616f">libosmos</text>
+<rect x="128" y="298" width="289.2" height="20" rx="4" fill="#a9b5c3"/>
+<text x="425.2" y="313.5" font-size="16" font-weight="400" fill="#55616f">74.3</text>
+<text x="30.0" y="343.0" font-size="16" font-weight="400" fill="#55616f">faf</text>
+<rect x="128" y="328" width="376.4" height="20" rx="4" fill="#a9b5c3" opacity=".55"/>
+<text x="512.4" y="343.5" font-size="16" font-weight="400" fill="#55616f">96.7 ‡</text>
+<text x="30.0" y="373.0" font-size="16" font-weight="400" fill="#55616f">Super Roc</text>
+<rect x="128" y="358" width="297.0" height="20" rx="4" fill="#a9b5c3" opacity=".55"/>
+<text x="433.0" y="373.5" font-size="16" font-weight="400" fill="#55616f">76.3 *</text>
+<text x="30.0" y="408.0" font-size="16" font-weight="650" fill="#a8480a">MoE 0.3.2, calculated: 92 to 104</text>
+<text x="30.0" y="430.0" font-size="15" font-weight="400" fill="#55616f">expected 98 with serve.sh, not in the order above</text>
+<line x1="30" y1="464" x2="610" y2="464" stroke="#d8dee6"/>
+<text x="30.0" y="498.0" font-size="20" font-weight="650" fill="#17202b">Four people</text>
+<text x="30.0" y="535.0" font-size="16" font-weight="400" fill="#17202b">Loom</text>
+<rect x="128" y="520" width="406.0" height="20" rx="4" fill="#a9b5c3"/>
+<text x="542.0" y="535.5" font-size="16" font-weight="750" fill="#17202b">149.8</text>
+<text x="30.0" y="565.0" font-size="16" font-weight="400" fill="#55616f">Crucible</text>
+<rect x="128" y="550" width="315.7" height="20" rx="4" fill="#a9b5c3"/>
+<text x="451.7" y="565.5" font-size="16" font-weight="400" fill="#55616f">116.5</text>
+<text x="30.0" y="595.0" font-size="16" font-weight="650" fill="#a8480a">MoE 0.1.2</text>
+<rect x="128" y="580" width="292.4" height="20" rx="4" fill="#f0761f"/>
+<text x="428.4" y="595.5" font-size="16" font-weight="400" fill="#17202b">107.9</text>
+<text x="30.0" y="625.0" font-size="16" font-weight="400" fill="#55616f">libosmos</text>
+<rect x="128" y="610" width="269.7" height="20" rx="4" fill="#a9b5c3"/>
+<text x="405.7" y="625.5" font-size="16" font-weight="400" fill="#55616f">99.5</text>
+<text x="30.0" y="655.0" font-size="16" font-weight="400" fill="#55616f">Gufo</text>
+<rect x="128" y="640" width="268.0" height="20" rx="4" fill="#a9b5c3"/>
+<text x="404.0" y="655.5" font-size="16" font-weight="400" fill="#55616f">98.9</text>
+<text x="30.0" y="685.0" font-size="16" font-weight="400" fill="#55616f">faf</text>
+<rect x="128" y="670" width="315.7" height="20" rx="4" fill="#a9b5c3" opacity=".55"/>
+<text x="451.7" y="685.5" font-size="16" font-weight="400" fill="#55616f">116.5 ‡</text>
+<text x="30.0" y="715.0" font-size="16" font-weight="400" fill="#55616f">Super Roc</text>
+<rect x="128" y="700" width="206.5" height="20" rx="4" fill="#a9b5c3" opacity=".55"/>
+<text x="342.5" y="715.5" font-size="16" font-weight="400" fill="#55616f">76.2 *</text>
+<text x="30.0" y="750.0" font-size="16" font-weight="650" fill="#a8480a">MoE 0.3.2, calculated: 112 to 127</text>
+<text x="30.0" y="772.0" font-size="15" font-weight="400" fill="#55616f">expected 121 with serve.sh, not in the order above</text>
+<line x1="30" y1="806" x2="610" y2="806" stroke="#d8dee6"/>
+<text x="30.0" y="840.0" font-size="20" font-weight="650" fill="#17202b">Eight people</text>
+<text x="30.0" y="877.0" font-size="16" font-weight="400" fill="#17202b">Crucible</text>
+<rect x="128" y="862" width="398.7" height="20" rx="4" fill="#a9b5c3"/>
+<text x="534.7" y="877.5" font-size="16" font-weight="750" fill="#17202b">131.2</text>
+<text x="30.0" y="907.0" font-size="16" font-weight="400" fill="#55616f">Gufo</text>
+<rect x="128" y="892" width="388.7" height="20" rx="4" fill="#a9b5c3"/>
+<text x="524.7" y="907.5" font-size="16" font-weight="400" fill="#55616f">127.9</text>
+<text x="30.0" y="937.0" font-size="16" font-weight="400" fill="#55616f">libosmos</text>
+<rect x="128" y="922" width="366.2" height="20" rx="4" fill="#a9b5c3"/>
+<text x="502.2" y="937.5" font-size="16" font-weight="400" fill="#55616f">120.5</text>
+<text x="30.0" y="967.0" font-size="16" font-weight="650" fill="#a8480a">MoE 0.1.2</text>
+<rect x="128" y="952" width="352.5" height="20" rx="4" fill="#f0761f"/>
+<text x="488.5" y="967.5" font-size="16" font-weight="400" fill="#17202b">116.0</text>
+<text x="30.0" y="997.0" font-size="16" font-weight="400" fill="#55616f">faf</text>
+<rect x="128" y="982" width="406.0" height="20" rx="4" fill="#a9b5c3" opacity=".55"/>
+<text x="542.0" y="997.5" font-size="16" font-weight="400" fill="#55616f">133.6 ‡</text>
+<text x="30.0" y="1027.0" font-size="16" font-weight="400" fill="#55616f">Super Roc</text>
+<rect x="128" y="1012" width="231.3" height="20" rx="4" fill="#a9b5c3" opacity=".55"/>
+<text x="367.3" y="1027.5" font-size="16" font-weight="400" fill="#55616f">76.1 *</text>
+<text x="30.0" y="1057.0" font-size="16" font-weight="400" fill="#55616f">Loom</text>
+<text x="128.0" y="1057.0" font-size="15" font-weight="400" fill="#55616f">not measured</text>
+<text x="30.0" y="1092.0" font-size="16" font-weight="650" fill="#a8480a">MoE 0.3.2, calculated: 120 to 154</text>
+<text x="30.0" y="1114.0" font-size="15" font-weight="400" fill="#55616f">expected 137 with serve.sh, not in the order above</text>
+</svg>

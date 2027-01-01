@@ -19,8 +19,9 @@ What it does:
    start it, and the comparison of engines from that file. With docs/accuracy.md too there
    are charts of both (front.py), and below the measured speed the forecast of
    docs/expected-speed.md and the checks without a GPU from README.md, each in a section of its own.
+   show.py (the dial and the race) and story.py (reasons, checks, repairs) draw the upper part from the same files.
    The page takes text and values from the files, so they exist once, and is not built if a table is
-   not as the page expects.
+   not as the page expects. figures.py compares those tables with docs/speed-0.3.2.json.
    The comparison is our own measurement and never part of the community tables.
 
 Rankings and every speed column use the English series only. Series in other languages
@@ -810,14 +811,15 @@ def comparison_section(text):
     """docs/comparison.md as one section: headings, paragraphs, lists and tables."""
     text = text.split("\n" + COMPARISON_END + "\n")[0]
     out = ['<section class="comparison" id="comparison">']
-    out += front.folded(front.document(text, "comparison", COMPARISON_FILE), "Newer versions",
-                        "Newer versions, closeness to the original, 0.2.0 and how it was tested")
+    out += front.folded(front.document(text, "comparison", COMPARISON_FILE), "",
+                        "All rows, whole rounds, newer versions, closeness to the original, and how it was tested")
     out.append('<p><a href="%s">Steps to repeat this measurement</a></p>' % esc(COMPARISON_URL))
     out.append("</section>")
     return out
 
 
-def render(documents, cards=None, comparison=None, accuracy=None, forecast=None, readme=None):
+def render(documents, cards=None, comparison=None, accuracy=None, forecast=None, readme=None, numbers=None,
+           verification=None):
     if accuracy is not None and comparison is None:
         raise validate.UsageError("%s is missing, but the charts of the page need it" % COMPARISON_FILE)
     cards = cards or {}
@@ -846,7 +848,7 @@ def render(documents, cards=None, comparison=None, accuracy=None, forecast=None,
     if comparison is None:
         out += ["<header>", "<h1>MoE leaderboard</h1>", "</header>", "<main>", '<div class="board">']
     else:
-        above, rest = front.front(comparison, accuracy, forecast, readme)
+        above, rest = front.front(comparison, accuracy, forecast, readme, numbers, verification)
         out += above
         out += comparison_section(rest)
         out += ['<div class="board">', '<h2 id="leaderboard">Community leaderboard</h2>']
@@ -891,7 +893,7 @@ def render(documents, cards=None, comparison=None, accuracy=None, forecast=None,
                 out.append(table(category, rows, single_classes, best, cards))
             out.append("</section>")
         out.append("</section>")
-    out += [LEGEND.strip(), "</div>", "</main>"]
+    out += ['<details class="more"><summary>How to read the tables</summary>', LEGEND.strip(), "</details>", "</div>", "</main>"]
     counts = "%d result file%s shown" % (shown, "" if shown == 1 else "s")
     if withdrawn:
         counts += ", %d withdrawn (kept in the repository, not shown)" % withdrawn
@@ -958,7 +960,8 @@ def main(argv=None):
             return 1
         page = render(
             documents, cards, front.load(options.repo, COMPARISON_FILE), front.load(options.repo, front.ACCURACY_FILE),
-            front.load(options.repo, front.FORECAST_FILE), front.load(options.repo, front.README_FILE))
+            front.load(options.repo, front.FORECAST_FILE), front.load(options.repo, front.README_FILE),
+            front.load(options.repo, front.FIGURES_FILE), front.load(options.repo, front.VERIFICATION_FILE))
         try:
             os.makedirs(options.out, exist_ok=True)
             target = os.path.join(options.out, "index.html")

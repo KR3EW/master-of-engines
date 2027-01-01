@@ -1,34 +1,39 @@
 """The parts of the page a visitor can play with: the race, the newer versions, the feel of a speed, the pictures.
 
 Standard library only. Every number is read from the tables of docs/comparison.md, docs/expected-speed.md and README.md.
-The page is complete without scripts: each part is a chart or a picture first, and site.js makes it move. Measured and
-calculated values never share a chart: the race has a switch, and what is calculated is hatched and says so.
+The page is complete without scripts: each part is a chart or a picture first, and site.js makes it move. The race has a switch
+between measured and calculated values, and what is calculated is hatched and says so. Calculated values keep the order of the
+table: they are no ranking. The dial changes only our own engine, between what we measured and what we calculated.
 """
 
 import json
 import re
 
 import front
-from front import COMPARISON_FILE, FORECAST_FILE, OWN_ENGINE, README_FILE, esc, fail
+import story
+from front import COMPARISON_FILE, FORECAST_FILE, OWN_ENGINE, README_FILE, amount, esc, fail
 
 NEWER_HEADING = "## Newer versions: calculated, not measured"
-RANGE = re.compile(r"(?:(up to) )?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?: to (\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?))?(?: \([^()]*\))?")
+RANGE = re.compile(r"(?:(at least) )?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?: to (\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?))?(?: \([^()]*\))?")
 # (row of the speed table, short name, amount of work in one race, what is counted)
 RACE = (
     ("Reasoning before prose, after 18k tokens", "Prose task", 500, "tokens written"),
     ("Reasoning before code, after 18k tokens", "Code task", 500, "tokens written"),
     ("Editing a file", "Edit a file", 500, "tokens written"),
     ("Reading 8k tokens", "Read a long prompt", 8192, "tokens read"),
+    ("2 users, together", "Two people", 1000, "tokens written, both together"),
     ("4 users, together", "Four people", 2000, "tokens written, all four together"),
     ("8 users, together", "Eight people", 4000, "tokens written, all eight together"),
 )
 # (row of the first table of the forecast, name, language of the sample, characters in a token)
 FEEL = (
-    ("Writing free English prose, one user", "English prose", "prose-en", 4.6),
-    ("Writing free German prose, one user", "German prose", "prose-de", 3.2),
-    ("Writing code, one user", "Code", "code", 3.6),
-    ("Editing a file, one user", "Editing a file", "edit", 3.6),
+    ("Writing free English prose", "English prose", "prose-en", 4.6),
+    ("Writing free German prose", "German prose", "prose-de", 3.2),
+    ("Writing code", "Code", "code", 3.6),
+    ("Editing a file", "Editing a file", "edit", 3.6),
 )
+# The columns of that table which are calculated speeds of a way to start.
+STARTS = ("Out of the box", "`serve.sh`, same tokens only", "`serve.sh` as it is")
 SAMPLES = {
     "prose-en": "The harbour wakes before the town does. A single lamp swings above the ice house, and under it the first crates "
                 "are counted twice, once aloud and once by hand. Nobody hurries. The boats that came in at night are already "
@@ -48,10 +53,6 @@ SAMPLES = {
 SAMPLES["edit"] = SAMPLES["code"].replace("ranges", "spans").replace("out", "joined")
 
 
-def amount(text):
-    return float(text.replace(",", ""))
-
-
 def span(content, source, label):
     """(low, high, text) of a calculated cell, None for no value."""
     if content in ("–", "no value", "not calculated"):
@@ -61,9 +62,14 @@ def span(content, source, label):
         fail(source, "row [%s]: [%s] is no value the page knows" % (label, content))
     low = amount(match.group(2))
     high = amount(match.group(3)) if match.group(3) else low
-    if high < low:
+    if high < low or (match.group(1) and match.group(3)):
         fail(source, "row [%s]: the range [%s] runs backwards" % (label, content))
     return low, high, content
+
+
+def limit(text):
+    """A lower limit: the engine may be faster by any amount, so nobody can be said to beat it."""
+    return text.startswith("at least ")
 
 
 OLDER = " §"
@@ -95,66 +101,125 @@ def feel(forecast):
     if table is None:
         fail(FORECAST_FILE, "there is no table")
     head, body = front.table_cells(table, FORECAST_FILE)
+    if any(title not in head for title in STARTS) and any(row[0] == FEEL[0][0] for row in body):
+        fail(FORECAST_FILE, "the first table does not name the ways to start the page knows")
     out = []
     for label, name, sample, size in FEEL:
         rows = [row for row in body if row[0] == label]
         if len(rows) != 1:
             return []
-        cells = [(title, span(cell, FORECAST_FILE, label)) for title, cell in zip(head[1:], rows[0][1:])]
+        cells = [(title.replace("`", ""), span(cell, FORECAST_FILE, label)) for title, cell in zip(head[1:], rows[0][1:]) if title in STARTS]
         out.append((name, sample, size, [(title,) + value for title, value in cells if value]))
     return out
+
+
+def own_base(rows, label):
+    """What we measured of our own engine in this row: (value, text)."""
+    found = [(entry["value"], entry["text"]) for entry in rows[label] if entry["own"] and entry["kind"] == "ranked"]
+    if len(found) != 1:
+        fail(COMPARISON_FILE, "row [%s]: expected one measured value of our own engine, found %d" % (label, len(found)))
+    return found[0]
+
+
+def dial(comparison, forecast):
+    """({row: {base, baseText, low, high, text, expected}}, track record) of our own engine.
+
+    high is the full calculation with serve.sh, low the program out of the box where the comparison names it. base is None for a row that was
+    never measured. Without the table in the forecast only the rows of the comparison are known.
+    """
+    rows, (_, now) = measured(comparison), newer(comparison)
+    with_table = forecast is not None and story.PART_HEADING in forecast
+    record = story.track_record(comparison, forecast if with_table else None)
+    table = story.steps(forecast, record["median"]) if with_table else {}
+    out = {}
+    for label, (base, full, expected) in table.items():
+        out[label] = {"base": None, "baseText": story.NEVER, "text": full, "expected": None}
+        if base is not None:
+            out[label].update(base=amount(base), baseText=base, low=amount(full), high=amount(full), expected=expected)
+    for label, values in now.items():
+        if values[0] is None or label not in rows:
+            fail(COMPARISON_FILE, "row [%s]: the dial needs a measured and a calculated value of our own engine" % label)
+        (value, text), (low, high, _) = own_base(rows, label), values[0]
+        full = story.rounded(high)
+        if with_table and (label not in out or (out[label]["baseText"], out[label]["text"]) != (text, full)):
+            fail(FORECAST_FILE, "row [%s] says something else than the comparison" % label)
+        out.setdefault(label, {"expected": None}).update(base=value, baseText=text, low=low, high=high, text=full)
+    return out, record
+
+
+def measured_lanes(entries):
+    return [{"name": entry["name"], "own": entry["own"], "low": entry["value"], "high": entry["value"], "text": entry["text"],
+             "mark": entry["mark"]} for entry in entries if entry["value"] is not None and entry["kind"] != "calculated"]
 
 
 def data(comparison, forecast):
     """What site.js needs, as one JSON text that cannot close its element."""
     rows, (names, now), old_ones = measured(comparison), newer(comparison), older(comparison)
+    rounds, (own, record) = story.whole_rounds(comparison), dial(comparison, forecast)
     races = []
     for label, short, work, unit in RACE:
         if label not in rows:
             fail(COMPARISON_FILE, "the race needs the row [%s]" % label)
-        lanes = [{"name": entry["name"], "own": entry["own"], "low": entry["value"], "high": entry["value"], "text": entry["text"],
-                  "mark": entry["mark"]} for entry in rows[label] if entry["value"] is not None and entry["kind"] != "calculated"]
+        lanes = measured_lanes(rows[label])
         later = [{"name": name, "own": name.startswith(OWN_ENGINE), "low": value[0], "high": value[1], "text": value[2],
-                  "mark": OLDER.strip() if (label, name) in old_ones else "",
+                  "mark": OLDER.strip() if (label, name) in old_ones else "", "limit": limit(value[2]),
                   "about": not any(old["name"] == name.rsplit(" ", 1)[0] and old["low"] == value[0] == value[1] for old in lanes)}
                  for name, value in zip(names, now.get(label, [])) if value]
         races.append({"task": short, "row": label, "work": work, "unit": unit, "measured": lanes, "newer": later})
+        if label in rounds:
+            races[-1].update(round=measured_lanes(rounds[label]), roundWork=story.ROUNDS[label][1])
     speeds = [{"name": name, "sample": SAMPLES[sample], "code": sample in ("code", "edit"), "size": size,
                "rates": [{"label": title, "low": low, "high": high, "text": text} for title, low, high, text in rates]}
               for name, sample, size, rates in feel(forecast or "")] if forecast else []
-    text = json.dumps({"races": races, "feel": speeds, "version": front.VERSION}, ensure_ascii=False, separators=(",", ":"))
+    ranges = story.own_rounds(forecast) if story.ROUND_ROWS[0] in own else {}
+    texts = {speed: {"range": ranges[label], "expected": own[label]["expected"]} for speed, (label, _) in story.ROUNDS.items() if label in ranges}
+    text = json.dumps({"rounds": texts, "races": races, "feel": speeds, "version": front.VERSION, "own": own, "charts": [label for label, _ in NEWER_CHARTS],
+                       "median": record["median"], "count": record["count"], "concerns": [name for name, _ in story.CONCERNS]},
+                      ensure_ascii=False, separators=(",", ":"))
     return text.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
 
 
-def race_section(comparison):
-    """Without a script this shows the first race as a finished chart: the newest versions, calculated."""
+def race_section(comparison, forecast=None):
+    """Without a script this shows the first task as a finished chart: the newest versions, calculated."""
     label, _, _, _ = RACE[0]
     (names, now), old_ones = newer(comparison), older(comparison)
-    lanes = sorted(((name, value, (label, name) in old_ones) for name, value in zip(names, now[label]) if value),
-                   key=lambda lane: -(lane[1][0] + lane[1][1]))
+    own_steps, record = dial(comparison, forecast)
+    lanes = [(name, value, (label, name) in old_ones) for name, value in zip(names, now[label]) if value]
+    # Our own lane stands at the full calculation with serve.sh, the others in the middle of their range.
+    lanes = [(name, (value[1], value[1], own_steps[label]["text"]) if name.startswith(OWN_ENGINE) else value, old) for name, value, old in lanes]
     longest = max(value[0] + value[1] for _, value, _ in lanes)
     out = [
         '<section class="race" aria-labelledby="race"><div class="inside">',
-        '<div class="say"><h2 id="race">Watch them write</h2>',
-        "<p>Every lane runs in real time, with the newest version of each engine on the same mini PC. <strong>Calculated, not "
-        "measured.</strong> Pick a task and start it.</p></div>",
+        '<div class="say"><h2 id="race">How fast should it be?</h2>',
+        "<p><strong>Calculated, not measured.</strong> The newest version of every engine on the same mini PC. Our own calculations have often been too "
+        "friendly: in the median of %d, %d %% of the gain arrived. So turn it down and see what is left.</p></div>"
+        % (record["count"], record["median"]),
         '<div id="race-app">',
         '<p class="race-note">%s: newest versions, calculated and not measured, tokens per second.</p>' % esc(label),
         '<ol class="lanes calculated">',
     ]
     for name, value, old in lanes:
+        own = name.startswith(OWN_ENGINE)
+        was = '<rect class="was" width="%s" height="100%%"/>' % front.percent(2 * own_steps[label]["base"], longest) if own else ""
         out.append(
             '<li%s><span class="who">%s%s</span><svg class="track" aria-hidden="true" focusable="false"><rect class="fill" width="%s" '
-            'height="100%%"/></svg><span class="rate">%s</span></li>'
-            % (' class="own"' if name.startswith(OWN_ENGINE) else "", esc(name), " <i>§</i>" if old else "",
-               front.percent(value[0] + value[1], longest), esc(value[2])))
+            'height="100%%"/>%s</svg><span class="rate">%s</span></li>'
+            % (' class="own"' if own else "", esc(name), " <i>§</i>" if old else "",
+               front.percent(value[0] + value[1], longest), was, esc(value[2])))
     out += [
         "</ol></div>",
-        '<p class="small">A range runs at its middle. § is an older version, measured on December 23, and not ranked: nobody reported a gain '
-        'for that task. ‡ and * are not ranked either. <a href="#newer-versions">Where the numbers come from</a></p>',
+        '<p class="small">Full orange is what we measured, MoE 0.1.2 on December 23. MoE runs with <code>scripts/serve.sh</code>, '
+        "the others at the middle of their range. The order is that of the table, not a ranking. § is an older version, measured on December 23: nobody reported a gain for that task. ‡ and * are not ranked. "
+        '<a href="#newer-versions">Where the numbers come from</a></p>',
         "</div></section>",
     ]
     return out
+
+
+def gain(now, label, base):
+    """The gain over what we measured, in percent: '8' or '16 to 51'."""
+    texts = ["%.0f" % (100.0 * end / base - 100) for end in now[label][0][:2]]
+    return texts[0] if texts[0] == texts[1] else " to ".join(texts)
 
 
 NEWER_CHARTS = (
@@ -163,17 +228,20 @@ NEWER_CHARTS = (
 )
 
 
-def newer_section(comparison):
+def newer_section(comparison, forecast=None):
     """From the measurement of December to the calculation of today, one line for each engine."""
     (names, now), old_ones = newer(comparison), older(comparison)
     then = measured(comparison)
+    gains = {label: gain(now, label, own_base(then, label)[0]) for label in ("Editing a file", "8 users, together")}
     out = [
         '<section class="newer" aria-labelledby="newer">',
-        '<h2 id="newer">Where every engine stands today</h2>',
+        '<h2 id="newer">The same for every task</h2>',
         '<div class="opening"><p><strong>Calculated, not measured.</strong> A full dot is what we measured on December 23. The ring is what the '
-        "newest version may reach. MoE should edit files 16 to 51 % faster than the version we measured and serve eight people 38 to 46 % "
-        "faster. Of 54 such calculations, the device later gave 77 % of the gain in the median.</p><p>MoE is not the fastest engine: with one user most of the others write faster. We have no machine to check it at the "
-        'moment. <a href="#newer-versions">Where each gain comes from</a></p></div>',
+        "newest version may reach; for MoE with <code>scripts/serve.sh</code>, and the pale band goes down to the program out of the box. If all of it arrives, MoE "
+        "edits files %s %% faster than the version we measured and serves eight people %s %% faster.</p><p>MoE is still not the fastest engine: with one user most of the others write faster. Only the rings of MoE follow the dial; "
+        'the gains of the others are what was reported for them. <a href="#newer-versions">Where each gain comes from</a></p></div>'
+        % (gains["Editing a file"], gains["8 users, together"]),
+        '<p class="dial-echo" id="dial-echo"></p>',
         '<div class="moves">',
     ]
     for label, title in NEWER_CHARTS:
@@ -194,21 +262,39 @@ def newer_section(comparison):
         if not any(line[1] for line in lines):
             fail(COMPARISON_FILE, "row [%s]: our own engine is missing" % label)
         longest = max(value[1] for _, _, _, _, value in lines) * 1.04
-        lines.sort(key=lambda line: -(line[4][0] + line[4][1]))
         out += ['<div class="move"><h3>%s</h3><p class="what">Tokens per second, from zero</p><ol>' % esc(title)]
         for name, own, old, old_text, (low, high, text) in lines:
             at = lambda value: front.percent(value, longest)  # noqa: E731
             same = low == high == old
-            ring = "" if same else '<line class="way" x1="%s" x2="%s" y1="50%%" y2="50%%"/>' % (at(old), at((low + high) / 2)) + (
+            point = high if own else (low + high) / 2
+            text = story.rounded(high) if own else text
+            ring = "" if same else '<line class="way" x1="%s" x2="%s" y1="50%%" y2="50%%"/>' % (at(old), at(point)) + (
                 '<line class="reach" x1="%s" x2="%s" y1="50%%" y2="50%%"/>' % (at(low), at(high)) if high > low else "") + (
-                '<circle class="ring" cx="%s" cy="50%%" r="6"/>' % at((low + high) / 2))
+                '<circle class="ring" cx="%s" cy="50%%" r="6"/>' % at(point))
             out.append(
-                '<li%s><span class="who">%s</span><svg class="slide" aria-hidden="true" focusable="false"><line class="base" x1="0" x2="100%%" '
+                '<li%s%s><span class="who">%s</span><svg class="slide" aria-hidden="true" focusable="false"><line class="base" x1="0" x2="100%%" '
                 'y1="50%%" y2="50%%"/>%s<circle class="dot" cx="%s" cy="50%%" r="5"/></svg><span class="rate">%s</span></li>'
-                % (' class="own"' if own else "", esc(name), ring, at(old),
+                % (' class="own"' if own else "", ' data-scale="%.4f"' % longest if own else "", esc(name), ring, at(old),
                    "%s, %s" % (esc(old_text), "older version" if (label, name) in old_ones else "measured, same version") if same else "%s → %s" % (esc(old_text), esc(text))))
         out.append("</ol></div>")
-    return out + ["</div>", "</section>"]
+    return out + ["</div>"] + rows_table(comparison, forecast) + ["</section>"]
+
+
+def rows_table(comparison, forecast):
+    """Every row of MoE with what we expect of it; the dial moves the middle column. What was never measured does not move."""
+    if forecast is None or story.PART_HEADING not in forecast:
+        return []
+    own, _ = dial(comparison, forecast)
+    out = ['<h3 class="wide">MoE %s, row by row</h3>' % esc(front.VERSION),
+           "<p>The column in the middle follows the dial. The last one is our own guess: new kernels brought only about a quarter of what we had calculated, so the share "
+           "that arrives differs from row to row. Costs count in full.</p>",
+           front.scroll_box("MoE %s, row by row" % front.VERSION), '<table id="steps"><thead><tr><th scope="col">Tokens per second</th>'
+           '<th scope="col">Measured, 0.1.2</th><th scope="col" class="own"><span id="steps-share">100 %</span> of the gain, calculated</th>'
+           '<th scope="col">Expected</th></tr></thead><tbody>']
+    for label, entry in own.items():
+        out.append('<tr><th scope="row">%s</th><td class="num">%s</td><td class="num own">%s</td><td class="num">%s</td></tr>'
+                   % (esc(label), esc(entry["baseText"]), esc(entry["text"]), esc(entry["expected"] or front.NOT_MEASURED)))
+    return out + ["</tbody></table></div>"]
 
 
 def feel_section(forecast):

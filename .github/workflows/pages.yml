@@ -22,6 +22,8 @@ on:
       - "docs/comparison.md"
       - "docs/accuracy.md"
       - "docs/expected-speed.md"
+      - "docs/speed-*.json"
+      - "docs/verification-*.md"
       - "README.md"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
