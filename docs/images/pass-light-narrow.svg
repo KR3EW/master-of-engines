@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 686" width="640" height="686" role="img" aria-label="How long one pass with eight users takes, MoE 0.1.2 as 100. MoE 0.1.2 100 measured. Crucible 0.52.0 85 measured. MoE 0.3.2, best switches, same tokens 88 calculated. MoE 0.3.2, plus a switch that can change single tokens 84 calculated." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,sans-serif">
+<rect x="1" y="1" width="638" height="684" rx="18" fill="#ffffff" stroke="#d8dee6" stroke-width="2"/>
+<text x="30.0" y="52.0" font-size="28" font-weight="650" fill="#17202b">One pass with eight users takes too long</text>
+<text x="30.0" y="82.0" font-size="17" font-weight="400" fill="#55616f">Time, MoE 0.1.2 = 100. Shorter is better</text>
+<rect x="30" y="128" width="44" height="20" rx="4" fill="#a9b5c3"/>
+<path d="M84 138H208 M348 138H460" stroke="#a9b5c3" stroke-width="2" stroke-dasharray="3 4"/>
+<rect x="470" y="128" width="44" height="20" rx="4" fill="#f0761f"/>
+<rect x="30" y="155" width="44" height="20" rx="4" fill="#a9b5c3"/>
+<path d="M84 165H208 M348 165H460" stroke="#a9b5c3" stroke-width="2" stroke-dasharray="3 4"/>
+<rect x="470" y="155" width="44" height="20" rx="4" fill="#f0761f"/>
+<rect x="30" y="182" width="44" height="20" rx="4" fill="#a9b5c3"/>
+<path d="M84 192H208 M348 192H460" stroke="#a9b5c3" stroke-width="2" stroke-dasharray="3 4"/>
+<rect x="470" y="182" width="44" height="20" rx="4" fill="#f0761f"/>
+<rect x="30" y="209" width="44" height="20" rx="4" fill="#a9b5c3"/>
+<path d="M84 219H208 M348 219H460" stroke="#a9b5c3" stroke-width="2" stroke-dasharray="3 4"/>
+<rect x="470" y="209" width="44" height="20" rx="4" fill="#f0761f"/>
+<rect x="30" y="236" width="44" height="20" rx="4" fill="#a9b5c3"/>
+<path d="M84 246H208 M348 246H460" stroke="#a9b5c3" stroke-width="2" stroke-dasharray="3 4"/>
+<rect x="470" y="236" width="44" height="20" rx="4" fill="#f0761f"/>
+<rect x="30" y="263" width="44" height="20" rx="4" fill="#a9b5c3"/>
+<path d="M84 273H208 M348 273H460" stroke="#a9b5c3" stroke-width="2" stroke-dasharray="3 4"/>
+<rect x="470" y="263" width="44" height="20" rx="4" fill="#f0761f"/>
+<rect x="30" y="290" width="44" height="20" rx="4" fill="#a9b5c3"/>
+<path d="M84 300H208 M348 300H460" stroke="#a9b5c3" stroke-width="2" stroke-dasharray="3 4"/>
+<rect x="470" y="290" width="44" height="20" rx="4" fill="#f0761f"/>
+<rect x="30" y="317" width="44" height="20" rx="4" fill="#a9b5c3"/>
+<path d="M84 327H208 M348 327H460" stroke="#a9b5c3" stroke-width="2" stroke-dasharray="3 4"/>
+<rect x="470" y="317" width="44" height="20" rx="4" fill="#f0761f"/>
+<rect x="213" y="122" width="130" height="221" rx="10" fill="#17202b"/>
+<text x="278.0" y="239.0" font-size="22" font-weight="650" fill="#ffffff" text-anchor="middle">one pass</text>
+<text x="30.0" y="374.0" font-size="16" font-weight="400" fill="#55616f">eight people</text>
+<text x="514.0" y="374.0" font-size="16" font-weight="400" fill="#55616f" text-anchor="end">a token each</text>
+<text x="30.0" y="432.0" font-size="16" font-weight="650" fill="#a8480a">MoE 0.1.2</text>
+<text x="610.0" y="432.0" font-size="16" font-weight="400" fill="#17202b" text-anchor="end">100 measured</text>
+<rect x="31" y="441" width="578.0" height="18" rx="4" fill="#f0761f"/>
+<text x="30.0" y="494.0" font-size="16" font-weight="400" fill="#17202b">Crucible 0.52.0</text>
+<text x="610.0" y="494.0" font-size="16" font-weight="400" fill="#17202b" text-anchor="end">85 measured</text>
+<rect x="31" y="503" width="491.0" height="18" rx="4" fill="#a9b5c3"/>
+<text x="30.0" y="556.0" font-size="16" font-weight="650" fill="#a8480a">MoE 0.3.2, best switches, same tokens</text>
+<text x="610.0" y="556.0" font-size="16" font-weight="400" fill="#17202b" text-anchor="end">88 calculated</text>
+<rect x="31" y="565" width="508.4" height="18" rx="4" fill="#f0761f" fill-opacity=".25" stroke="#f0761f" stroke-width="2" stroke-dasharray="5 4"/>
+<text x="30.0" y="618.0" font-size="16" font-weight="650" fill="#a8480a">MoE 0.3.2, plus a switch that can change single tokens</text>
+<text x="610.0" y="618.0" font-size="16" font-weight="400" fill="#17202b" text-anchor="end">84 calculated</text>
+<rect x="31" y="627" width="485.2" height="18" rx="4" fill="#f0761f" fill-opacity=".25" stroke="#f0761f" stroke-width="2" stroke-dasharray="5 4"/>
+</svg>

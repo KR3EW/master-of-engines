@@ -1,0 +1,1581 @@
+{
+ "version": "0.3.2",
+ "state": "2027-01-01",
+ "note": "Nothing here was measured with MoE 0.3.2. \"calculated\" and \"expected\" are calculations. docs/expected-speed.md and docs/comparison.md explain every value; the page is not built if they differ from this file.",
+ "dial": {
+  "formula": "value = measured + share * (calculated with serve.sh - measured)",
+  "median_share": 0.77
+ },
+ "record": {
+  "count": 54,
+  "near": 25,
+  "more": 7,
+  "part": 11,
+  "none": 11,
+  "median": 77
+ },
+ "moe": [
+  {
+   "row": "Writing a long answer (mostly reasoning)",
+   "unit": "tokens per second",
+   "measured": 75.9,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 81.7,
+   "base_is": "0.1.2 times the gain measured with 0.2.0",
+   "out_of_the_box": {
+    "calculated": 80.9,
+    "low": 80.8,
+    "high": 81.0,
+    "expected": 80.9,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 83.2,
+    "low": 80.9,
+    "high": 83.3,
+    "expected": 82.1,
+    "share": null
+   },
+   "serve_sh": {
+    "calculated": 84.6,
+    "low": 80.9,
+    "high": 84.8,
+    "expected": 82.5,
+    "share": 0.26
+   }
+  },
+  {
+   "row": "Reasoning before prose, after 18k tokens",
+   "unit": "tokens per second",
+   "measured": 67.8,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 73.0,
+   "base_is": "0.1.2 times the gain measured with 0.2.0",
+   "out_of_the_box": {
+    "calculated": 72.3,
+    "low": 72.2,
+    "high": 72.4,
+    "expected": 72.3,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 74.3,
+    "low": 72.3,
+    "high": 74.4,
+    "expected": 73.3,
+    "share": null
+   },
+   "serve_sh": {
+    "calculated": 75.6,
+    "low": 72.3,
+    "high": 75.7,
+    "expected": 73.7,
+    "share": 0.25
+   }
+  },
+  {
+   "row": "Reasoning before code, after 18k tokens",
+   "unit": "tokens per second",
+   "measured": 73.0,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 78.5,
+   "base_is": "0.1.2 times the gain measured with 0.2.0",
+   "out_of_the_box": {
+    "calculated": 77.8,
+    "low": 77.7,
+    "high": 77.9,
+    "expected": 77.8,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 80.0,
+    "low": 77.8,
+    "high": 80.1,
+    "expected": 79.0,
+    "share": null
+   },
+   "serve_sh": {
+    "calculated": 81.4,
+    "low": 77.8,
+    "high": 81.5,
+    "expected": 79.3,
+    "share": 0.28
+   }
+  },
+  {
+   "row": "Writing free English prose",
+   "unit": "tokens per second",
+   "measured": null,
+   "measured_version": null,
+   "measured_date": null,
+   "base": null,
+   "base_is": null,
+   "out_of_the_box": {
+    "calculated": 66.9,
+    "low": 65.3,
+    "high": 68.4,
+    "expected": null,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 69.1,
+    "low": 65.3,
+    "high": 70.8,
+    "expected": null,
+    "share": null
+   },
+   "serve_sh": {
+    "calculated": 70.4,
+    "low": 65.3,
+    "high": 72.1,
+    "expected": null,
+    "share": null
+   }
+  },
+  {
+   "row": "Writing free German prose",
+   "unit": "tokens per second",
+   "measured": null,
+   "measured_version": null,
+   "measured_date": null,
+   "base": null,
+   "base_is": null,
+   "out_of_the_box": {
+    "calculated": 61.9,
+    "low": 59.3,
+    "high": 64.5,
+    "expected": null,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 64.1,
+    "low": 59.3,
+    "high": 66.8,
+    "expected": null,
+    "share": null
+   },
+   "serve_sh": {
+    "calculated": 65.4,
+    "low": 59.3,
+    "high": 68.1,
+    "expected": null,
+    "share": null
+   }
+  },
+  {
+   "row": "Writing code",
+   "unit": "tokens per second",
+   "measured": null,
+   "measured_version": null,
+   "measured_date": null,
+   "base": null,
+   "base_is": null,
+   "out_of_the_box": {
+    "calculated": 75.5,
+    "low": 75.2,
+    "high": 75.9,
+    "expected": null,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 78.0,
+    "low": 75.2,
+    "high": 78.4,
+    "expected": null,
+    "share": null
+   },
+   "serve_sh": {
+    "calculated": 79.3,
+    "low": 75.2,
+    "high": 79.7,
+    "expected": null,
+    "share": null
+   }
+  },
+  {
+   "row": "Editing a file",
+   "unit": "tokens per second",
+   "measured": 126.7,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 139.8,
+   "base_is": "0.1.2 times the gain measured with 0.2.0",
+   "out_of_the_box": {
+    "calculated": 139.7,
+    "low": 139.7,
+    "high": 139.7,
+    "expected": 139.7,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 146.6,
+    "low": 139.7,
+    "high": 149.8,
+    "expected": 141.4,
+    "share": 0.24
+   },
+   "serve_sh": {
+    "calculated": 191.2,
+    "low": 139.7,
+    "high": 196.4,
+    "expected": 176.6,
+    "share": 0.72
+   }
+  },
+  {
+   "row": "2 users, together",
+   "unit": "tokens per second",
+   "measured": 106.7,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 106.7,
+   "base_is": "0.1.2, measured",
+   "out_of_the_box": {
+    "calculated": 110.2,
+    "low": 109.8,
+    "high": 110.6,
+    "expected": 109.4,
+    "share": 0.77
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 119.2,
+    "low": 109.8,
+    "high": 120.5,
+    "expected": 113.5,
+    "share": 0.54
+   },
+   "serve_sh": {
+    "calculated": 121.3,
+    "low": 109.8,
+    "high": 128.0,
+    "expected": 114.0,
+    "share": 0.5
+   }
+  },
+  {
+   "row": "4 users, together",
+   "unit": "tokens per second",
+   "measured": 119.0,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 119.0,
+   "base_is": "0.1.2, measured",
+   "out_of_the_box": {
+    "calculated": 123.9,
+    "low": 123.4,
+    "high": 124.3,
+    "expected": 122.7,
+    "share": 0.77
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 143.4,
+    "low": 123.4,
+    "high": 144.9,
+    "expected": 137.5,
+    "share": 0.76
+   },
+   "serve_sh": {
+    "calculated": 146.0,
+    "low": 123.4,
+    "high": 154.4,
+    "expected": 138.2,
+    "share": 0.71
+   }
+  },
+  {
+   "row": "8 users, together",
+   "unit": "tokens per second",
+   "measured": 122.1,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 122.1,
+   "base_is": "0.1.2, measured",
+   "out_of_the_box": {
+    "calculated": 126.1,
+    "low": 126.1,
+    "high": 126.1,
+    "expected": 125.2,
+    "share": 0.77
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 169.3,
+    "low": 126.1,
+    "high": 175.0,
+    "expected": 152.3,
+    "share": 0.64
+   },
+   "serve_sh": {
+    "calculated": 178.2,
+    "low": 126.1,
+    "high": 190.5,
+    "expected": 154.5,
+    "share": 0.58
+   }
+  },
+  {
+   "row": "2 users, whole round",
+   "unit": "tokens per second",
+   "measured": 90.0,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 90.0,
+   "base_is": "0.1.2, measured",
+   "out_of_the_box": {
+    "calculated": 92.5,
+    "low": 92.2,
+    "high": 92.8,
+    "expected": 91.9,
+    "share": 0.77
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 102.4,
+    "low": 92.2,
+    "high": 103.4,
+    "expected": 97.4,
+    "share": 0.6
+   },
+   "serve_sh": {
+    "calculated": 103.9,
+    "low": 92.2,
+    "high": 108.9,
+    "expected": 97.8,
+    "share": 0.56
+   }
+  },
+  {
+   "row": "4 users, whole round",
+   "unit": "tokens per second",
+   "measured": 107.9,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 107.9,
+   "base_is": "0.1.2, measured",
+   "out_of_the_box": {
+    "calculated": 111.9,
+    "low": 111.5,
+    "high": 112.3,
+    "expected": 111.0,
+    "share": 0.77
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 125.0,
+    "low": 111.5,
+    "high": 126.3,
+    "expected": 120.9,
+    "share": 0.76
+   },
+   "serve_sh": {
+    "calculated": 127.0,
+    "low": 111.5,
+    "high": 133.4,
+    "expected": 121.4,
+    "share": 0.71
+   }
+  },
+  {
+   "row": "8 users, whole round",
+   "unit": "tokens per second",
+   "measured": 116.0,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 116.0,
+   "base_is": "0.1.2, measured",
+   "out_of_the_box": {
+    "calculated": 119.7,
+    "low": 119.7,
+    "high": 119.7,
+    "expected": 118.8,
+    "share": 0.77
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 147.2,
+    "low": 119.7,
+    "high": 151.5,
+    "expected": 135.3,
+    "share": 0.62
+   },
+   "serve_sh": {
+    "calculated": 153.8,
+    "low": 119.7,
+    "high": 163.0,
+    "expected": 136.9,
+    "share": 0.55
+   }
+  },
+  {
+   "row": "Reading 8k tokens",
+   "unit": "tokens per second",
+   "measured": 1454,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 1712,
+   "base_is": "0.1.2 times the gain measured with 0.2.0",
+   "out_of_the_box": {
+    "calculated": 1712.3,
+    "low": 1650,
+    "high": 1760,
+    "expected": 1712.3,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 1733.1,
+    "low": 1618.1,
+    "high": 1990.4,
+    "expected": 1680.7,
+    "share": null
+   },
+   "serve_sh": {
+    "calculated": 1798.6,
+    "low": 1618.1,
+    "high": 2121.3,
+    "expected": 1695.6,
+    "share": null
+   }
+  },
+  {
+   "row": "Reading 18k tokens",
+   "unit": "tokens per second",
+   "measured": 1424,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 1660,
+   "base_is": "0.1.2 times the gain measured with 0.2.0",
+   "out_of_the_box": {
+    "calculated": 1660,
+    "low": 1660,
+    "high": 1660,
+    "expected": 1660,
+    "share": null
+   }
+  },
+  {
+   "row": "One user, prompt of about 530 tokens",
+   "unit": "ms",
+   "measured": 664,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 597,
+   "base_is": "0.2.0, paired prompts",
+   "out_of_the_box": {
+    "calculated": 597,
+    "low": 597,
+    "high": 597,
+    "expected": 597,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 562.5,
+    "low": 538.5,
+    "high": 597,
+    "expected": 588.4,
+    "share": 0.25
+   }
+  },
+  {
+   "row": "One user, prompt of about 1,050 tokens",
+   "unit": "ms",
+   "measured": 990,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 916,
+   "base_is": "0.2.0, paired prompts",
+   "out_of_the_box": {
+    "calculated": 916,
+    "low": 916,
+    "high": 916,
+    "expected": 916,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 880.4,
+    "low": 832.4,
+    "high": 916,
+    "expected": 907.1,
+    "share": 0.25
+   }
+  },
+  {
+   "row": "4 users, the first user",
+   "unit": "ms",
+   "measured": 890,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 890,
+   "base_is": "0.1.2, measured",
+   "out_of_the_box": {
+    "calculated": 889.0,
+    "low": 889.0,
+    "high": 889.0,
+    "expected": 889.2,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 1102.8,
+    "low": 889.0,
+    "high": 1364.9,
+    "expected": 1102.8,
+    "share": 1.0
+   }
+  },
+  {
+   "row": "4 users, 95th percentile",
+   "unit": "ms",
+   "measured": 2092,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 2092,
+   "base_is": "0.1.2, measured",
+   "out_of_the_box": {
+    "calculated": 2081.0,
+    "low": 2081.0,
+    "high": 2081.0,
+    "expected": 2083.6,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 1102.8,
+    "low": 1102.8,
+    "high": 2081.0,
+    "expected": 1330.6,
+    "share": 0.77
+   }
+  },
+  {
+   "row": "8 users, the first user",
+   "unit": "ms",
+   "measured": 900,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 900,
+   "base_is": "0.1.2, measured",
+   "out_of_the_box": {
+    "calculated": 899.0,
+    "low": 899.0,
+    "high": 899.0,
+    "expected": 899.2,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 1805.2,
+    "low": 899.0,
+    "high": 2239.8,
+    "expected": 1805.2,
+    "share": 1.0
+   }
+  },
+  {
+   "row": "8 users, 95th percentile",
+   "unit": "ms",
+   "measured": 4450,
+   "measured_version": "0.1.2",
+   "measured_date": "2026-12-23",
+   "base": 4450,
+   "base_is": "0.1.2, measured",
+   "out_of_the_box": {
+    "calculated": 4414.6,
+    "low": 4414.6,
+    "high": 4414.6,
+    "expected": 4422.7,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 1805.2,
+    "low": 1805.2,
+    "high": 4414.6,
+    "expected": 2416.9,
+    "share": 0.77
+   }
+  },
+  {
+   "row": "Writing in a conversation of 250,000 tokens",
+   "unit": "tokens per second",
+   "measured": null,
+   "measured_version": null,
+   "measured_date": null,
+   "base": null,
+   "base_is": null,
+   "out_of_the_box": {
+    "calculated": 58,
+    "low": 58,
+    "high": 58,
+    "expected": null,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 63,
+    "low": 58,
+    "high": 63,
+    "expected": null,
+    "share": null
+   }
+  },
+  {
+   "row": "Writing in a conversation of 533,000 tokens",
+   "unit": "tokens per second",
+   "measured": null,
+   "measured_version": null,
+   "measured_date": null,
+   "base": null,
+   "base_is": null,
+   "out_of_the_box": {
+    "calculated": 47,
+    "low": 47,
+    "high": 47,
+    "expected": null,
+    "share": null
+   },
+   "serve_sh_same_tokens": {
+    "calculated": 52,
+    "low": 50,
+    "high": 54,
+    "expected": null,
+    "share": null
+   }
+  }
+ ],
+ "whole_round_measured": {
+  "date": "2026-12-23",
+  "rows": [
+   {
+    "row": "2 users, whole round",
+    "values": {
+     "MoE 0.1.2": 90.0,
+     "Gufo": 90.3,
+     "faf": 96.7,
+     "libosmos": 74.3,
+     "Crucible": 96.3,
+     "Loom": 104.3,
+     "Super Roc": 76.3
+    }
+   },
+   {
+    "row": "4 users, whole round",
+    "values": {
+     "MoE 0.1.2": 107.9,
+     "Gufo": 98.9,
+     "faf": 116.5,
+     "libosmos": 99.5,
+     "Crucible": 116.5,
+     "Loom": 149.8,
+     "Super Roc": 76.2
+    }
+   },
+   {
+    "row": "8 users, whole round",
+    "values": {
+     "MoE 0.1.2": 116.0,
+     "Gufo": 127.9,
+     "faf": 133.6,
+     "libosmos": 120.5,
+     "Crucible": 131.2,
+     "Super Roc": 76.1
+    }
+   }
+  ]
+ },
+ "pass_with_eight_users": [
+  [
+   "MoE 0.1.2",
+   100,
+   "measured"
+  ],
+  [
+   "Crucible 0.52.0",
+   85,
+   "measured"
+  ],
+  [
+   "MoE 0.3.2, best switches, same tokens",
+   88,
+   "calculated"
+  ],
+  [
+   "MoE 0.3.2, plus a switch that can change single tokens",
+   84,
+   "calculated"
+  ]
+ ],
+ "other_engines": {
+  "cells": [
+   {
+    "engine": "Crucible 0.63.0",
+    "row": "Reasoning before prose, after 18k tokens",
+    "cell": "81 to 84",
+    "from": [
+     {
+      "measured": 71.4,
+      "gains": [
+       "cr_1_sampled"
+      ],
+      "value": 81.0
+     },
+     {
+      "measured": 71.4,
+      "gains": [
+       "cr_1_greedy",
+       "cr_trunk"
+      ],
+      "value": 84.5
+     }
+    ]
+   },
+   {
+    "engine": "Crucible 0.63.0",
+    "row": "Reasoning before code, after 18k tokens",
+    "cell": "90 to 94",
+    "from": [
+     {
+      "measured": 79.7,
+      "gains": [
+       "cr_1_sampled"
+      ],
+      "value": 90.4
+     },
+     {
+      "measured": 79.7,
+      "gains": [
+       "cr_1_greedy",
+       "cr_trunk"
+      ],
+      "value": 94.4
+     }
+    ]
+   },
+   {
+    "engine": "Crucible 0.63.0",
+    "row": "Reading 8k tokens",
+    "cell": "2,260 to 2,290",
+    "from": [
+     {
+      "measured": 1738,
+      "gains": [
+       "cr_r4_code"
+      ],
+      "value": 2260.2
+     },
+     {
+      "measured": 1738,
+      "gains": [
+       "cr_r4_prose"
+      ],
+      "value": 2291.6
+     }
+    ]
+   },
+   {
+    "engine": "Crucible 0.63.0",
+    "row": "Reading 18k tokens",
+    "cell": "2,450 to 2,490",
+    "from": [
+     {
+      "measured": 1843,
+      "gains": [
+       "cr_r32_prose"
+      ],
+      "value": 2457.6
+     },
+     {
+      "measured": 1843,
+      "gains": [
+       "cr_r32_code"
+      ],
+      "value": 2489.2
+     }
+    ]
+   },
+   {
+    "engine": "Crucible 0.63.0",
+    "row": "4 users, together",
+    "cell": "187 to 188",
+    "from": [
+     {
+      "measured": 152.8,
+      "gains": [
+       "cr_4_sampled"
+      ],
+      "value": 186.9
+     },
+     {
+      "measured": 152.8,
+      "gains": [
+       "cr_4_greedy"
+      ],
+      "value": 187.8
+     }
+    ]
+   },
+   {
+    "engine": "Crucible 0.63.0",
+    "row": "8 users, together",
+    "cell": "218 to 226",
+    "from": [
+     {
+      "measured": 178.2,
+      "gains": [
+       "cr_8_alt"
+      ],
+      "value": 218.1
+     },
+     {
+      "measured": 178.2,
+      "gains": [
+       "cr_8_greedy"
+      ],
+      "value": 226.4
+     }
+    ]
+   },
+   {
+    "engine": "faf 3.0.0",
+    "row": "Reasoning before prose, after 18k tokens",
+    "cell": "72 to 83",
+    "from": [
+     {
+      "measured": 58.21,
+      "gains": [
+       "fa_1_same"
+      ],
+      "value": 71.7
+     },
+     {
+      "measured": 63.5,
+      "gains": [
+       "fa_1_all"
+      ],
+      "value": 83.0
+     }
+    ]
+   },
+   {
+    "engine": "faf 3.0.0",
+    "row": "Reasoning before code, after 18k tokens",
+    "cell": "82 to 90",
+    "from": [
+     {
+      "measured": 66.49,
+      "gains": [
+       "fa_1_same"
+      ],
+      "value": 81.9
+     },
+     {
+      "measured": 68.9,
+      "gains": [
+       "fa_1_all"
+      ],
+      "value": 90.1
+     }
+    ]
+   },
+   {
+    "engine": "faf 3.0.0",
+    "row": "Reading 8k tokens",
+    "cell": "2,040 to 2,210",
+    "from": [
+     {
+      "measured": 1630,
+      "gains": [
+       "fa_r4"
+      ],
+      "value": 2037.0
+     },
+     {
+      "measured": 1630,
+      "gains": [
+       "fa_r16"
+      ],
+      "value": 2214.2
+     }
+    ]
+   },
+   {
+    "engine": "faf 3.0.0",
+    "row": "Reading 18k tokens",
+    "cell": "2,230",
+    "from": [
+     {
+      "measured": 1645,
+      "gains": [
+       "fa_r16"
+      ],
+      "value": 2234.6
+     }
+    ]
+   },
+   {
+    "engine": "faf 3.0.0",
+    "row": "4 users, together",
+    "cell": "154 to 180",
+    "from": [
+     {
+      "measured": 110.4,
+      "gains": [
+       "fa_4"
+      ],
+      "value": 154.3
+     },
+     {
+      "measured": 128.9,
+      "gains": [
+       "fa_4"
+      ],
+      "value": 180.2
+     }
+    ]
+   },
+   {
+    "engine": "faf 3.0.0",
+    "row": "8 users, together",
+    "cell": "159 to 195",
+    "from": [
+     {
+      "measured": 119.6,
+      "gains": [
+       "fa_8"
+      ],
+      "value": 158.5
+     },
+     {
+      "measured": 147.2,
+      "gains": [
+       "fa_8"
+      ],
+      "value": 195.1
+     }
+    ]
+   },
+   {
+    "engine": "Gufo 0.46.0",
+    "row": "Reasoning before prose, after 18k tokens",
+    "cell": "84",
+    "from": [
+     {
+      "measured": 61.4,
+      "gains": [
+       "gu_45",
+       "gu_2652",
+       "gu_2704"
+      ],
+      "value": 84.0
+     },
+     {
+      "measured": 61.4,
+      "gains": [
+       "gu_1_gorgon"
+      ],
+      "value": 84.8
+     }
+    ]
+   },
+   {
+    "engine": "Gufo 0.46.0",
+    "row": "Reasoning before code, after 18k tokens",
+    "cell": "95",
+    "from": [
+     {
+      "measured": 69.6,
+      "gains": [
+       "gu_45",
+       "gu_2652",
+       "gu_2704"
+      ],
+      "value": 95.2
+     },
+     {
+      "measured": 69.6,
+      "gains": [
+       "gu_1_gorgon"
+      ],
+      "value": 96.1
+     }
+    ]
+   },
+   {
+    "engine": "Gufo 0.46.0",
+    "row": "Editing a file",
+    "cell": "at least 152",
+    "from": [
+     {
+      "measured": 141.9,
+      "gains": [
+       "gu_edit"
+      ],
+      "value": 152.5
+     }
+    ]
+   },
+   {
+    "engine": "Gufo 0.46.0",
+    "row": "Reading 8k tokens",
+    "cell": "2,100 to 2,200",
+    "from": [
+     {
+      "measured": 1733,
+      "gains": [
+       "gu_r8_mtp"
+      ],
+      "value": 2096.5
+     },
+     {
+      "measured": 1733,
+      "gains": [
+       "gu_r8_ar"
+      ],
+      "value": 2204.2
+     }
+    ]
+   },
+   {
+    "engine": "Gufo 0.46.0",
+    "row": "Reading 18k tokens",
+    "cell": "2,120 to 2,180",
+    "from": [
+     {
+      "measured": 1776,
+      "gains": [
+       "gu_r16_mtp"
+      ],
+      "value": 2124.4
+     },
+     {
+      "measured": 1776,
+      "gains": [
+       "gu_r16_ar"
+      ],
+      "value": 2177.1
+     }
+    ]
+   },
+   {
+    "engine": "libosmos 0.40.0",
+    "row": "Reasoning before prose, after 18k tokens",
+    "cell": "64 to 69",
+    "from": [
+     {
+      "measured": 48.0,
+      "gains": [
+       "os_371_low",
+       "os_372_1",
+       "os_383_1"
+      ],
+      "value": 63.8
+     },
+     {
+      "measured": 48.0,
+      "gains": [
+       "os_371_prose",
+       "os_372_1",
+       "os_383_1"
+      ],
+      "value": 69.1
+     }
+    ]
+   },
+   {
+    "engine": "libosmos 0.40.0",
+    "row": "Reasoning before code, after 18k tokens",
+    "cell": "68 to 70",
+    "from": [
+     {
+      "measured": 50.9,
+      "gains": [
+       "os_371_low",
+       "os_372_1",
+       "os_383_1"
+      ],
+      "value": 67.6
+     },
+     {
+      "measured": 50.9,
+      "gains": [
+       "os_371_code",
+       "os_372_1",
+       "os_383_code"
+      ],
+      "value": 69.6
+     }
+    ]
+   },
+   {
+    "engine": "libosmos 0.40.0",
+    "row": "Reading 8k tokens",
+    "cell": "1,860 to 1,880",
+    "from": [
+     {
+      "measured": 1763,
+      "gains": [
+       "os_r_prose"
+      ],
+      "value": 1860.6
+     },
+     {
+      "measured": 1763,
+      "gains": [
+       "os_r_code"
+      ],
+      "value": 1881.0
+     }
+    ]
+   },
+   {
+    "engine": "libosmos 0.40.0",
+    "row": "4 users, together",
+    "cell": "115 to 136",
+    "from": [
+     {
+      "measured": 105.9,
+      "gains": [
+       "os_371_4w",
+       "os_372_4"
+      ],
+      "value": 114.7
+     },
+     {
+      "measured": 105.9,
+      "gains": [
+       "os_371_4",
+       "os_372_4",
+       "os_383_4"
+      ],
+      "value": 136.1
+     }
+    ]
+   },
+   {
+    "engine": "libosmos 0.40.0",
+    "row": "8 users, together",
+    "cell": "131 to 150",
+    "from": [
+     {
+      "measured": 125.3,
+      "gains": [
+       "os_371_8",
+       "os_372_8"
+      ],
+      "value": 130.9
+     },
+     {
+      "measured": 125.3,
+      "gains": [
+       "os_371_8",
+       "os_372_8",
+       "os_383_8"
+      ],
+      "value": 150.2
+     }
+    ]
+   },
+   {
+    "engine": "Crucible 0.63.0",
+    "row": "Editing a file",
+    "cell": "107.0 §",
+    "from": []
+   },
+   {
+    "engine": "faf 3.0.0",
+    "row": "Editing a file",
+    "cell": "128.7 §",
+    "from": []
+   },
+   {
+    "engine": "Gufo 0.46.0",
+    "row": "4 users, together",
+    "cell": "108.4 §",
+    "from": []
+   },
+   {
+    "engine": "Gufo 0.46.0",
+    "row": "8 users, together",
+    "cell": "135.6 §",
+    "from": []
+   },
+   {
+    "engine": "libosmos 0.40.0",
+    "row": "Editing a file",
+    "cell": "76.5 §",
+    "from": []
+   },
+   {
+    "engine": "libosmos 0.40.0",
+    "row": "Reading 18k tokens",
+    "cell": "1,780 §",
+    "from": []
+   },
+   {
+    "engine": "Loom 0.3.0",
+    "row": "Reasoning before prose, after 18k tokens",
+    "cell": "67.1",
+    "from": []
+   },
+   {
+    "engine": "Loom 0.3.0",
+    "row": "Reasoning before code, after 18k tokens",
+    "cell": "77.4",
+    "from": []
+   },
+   {
+    "engine": "Loom 0.3.0",
+    "row": "Editing a file",
+    "cell": "159.8",
+    "from": []
+   },
+   {
+    "engine": "Loom 0.3.0",
+    "row": "Reading 8k tokens",
+    "cell": "2,388",
+    "from": []
+   },
+   {
+    "engine": "Loom 0.3.0",
+    "row": "Reading 18k tokens",
+    "cell": "2,396",
+    "from": []
+   },
+   {
+    "engine": "Loom 0.3.0",
+    "row": "4 users, together",
+    "cell": "163.6",
+    "from": []
+   },
+   {
+    "engine": "Loom 0.3.0",
+    "row": "8 users, together",
+    "cell": "–",
+    "from": []
+   }
+  ],
+  "gains": {
+   "cr_1_sampled": {
+    "engine": "Crucible",
+    "before": 77.0,
+    "after": 87.3,
+    "percent": 13.4,
+    "same_text": "yes",
+    "source": "https://github.com/jaedync/crucible-strix-halo/pull/309"
+   },
+   "cr_1_greedy": {
+    "engine": "Crucible",
+    "before": 90.5,
+    "after": 103.3,
+    "percent": 14.1,
+    "same_text": "yes",
+    "source": "https://github.com/jaedync/crucible-strix-halo/pull/309"
+   },
+   "cr_trunk": {
+    "engine": "Crucible",
+    "before": 81.699,
+    "after": 84.744,
+    "percent": 3.7,
+    "same_text": "same prompts, answers not compared",
+    "source": "https://github.com/jaedync/crucible-strix-halo/pull/258"
+   },
+   "cr_4_sampled": {
+    "engine": "Crucible",
+    "before": 144.6,
+    "after": 176.9,
+    "percent": 22.3,
+    "same_text": "yes",
+    "source": "https://github.com/jaedync/crucible-strix-halo/pull/309"
+   },
+   "cr_4_greedy": {
+    "engine": "Crucible",
+    "before": 157.8,
+    "after": 193.9,
+    "percent": 22.9,
+    "same_text": "yes",
+    "source": "https://github.com/jaedync/crucible-strix-halo/pull/309"
+   },
+   "cr_8_greedy": {
+    "engine": "Crucible",
+    "before": 169.2,
+    "after": 215.0,
+    "percent": 27.1,
+    "same_text": "yes",
+    "source": "https://github.com/jaedync/crucible-strix-halo/pull/309"
+   },
+   "cr_8_alt": {
+    "engine": "Crucible",
+    "before": 194.26,
+    "after": 237.81,
+    "percent": 22.4,
+    "same_text": "same prompts, answers not compared",
+    "source": "https://github.com/jaedync/crucible-strix-halo/blob/v0.63.0/docs/RESULTS.md"
+   },
+   "cr_r4_code": {
+    "engine": "Crucible",
+    "before": 2263,
+    "after": 2943,
+    "percent": 30.0,
+    "same_text": "yes, the prompt",
+    "source": "https://github.com/JohannesBertens/strix-benchmarks/blob/9f7074ea/results/nemochonk/crucible"
+   },
+   "cr_r4_prose": {
+    "engine": "Crucible",
+    "before": 2135,
+    "after": 2815,
+    "percent": 31.9,
+    "same_text": "yes, the prompt",
+    "source": "https://github.com/JohannesBertens/strix-benchmarks/blob/9f7074ea/results/nemochonk/crucible"
+   },
+   "cr_r32_prose": {
+    "engine": "Crucible",
+    "before": 2354,
+    "after": 3139,
+    "percent": 33.3,
+    "same_text": "yes, the prompt",
+    "source": "https://github.com/JohannesBertens/strix-benchmarks/blob/9f7074ea/results/nemochonk/crucible"
+   },
+   "cr_r32_code": {
+    "engine": "Crucible",
+    "before": 2259,
+    "after": 3051,
+    "percent": 35.1,
+    "same_text": "yes, the prompt",
+    "source": "https://github.com/JohannesBertens/strix-benchmarks/blob/9f7074ea/results/nemochonk/crucible"
+   },
+   "fa_1_all": {
+    "engine": "faf",
+    "before": 84.66,
+    "after": 110.71,
+    "percent": 30.8,
+    "same_text": "no",
+    "source": "https://github.com/Cheblan/faf/blob/3.0.0/docs/BENCHMARKS.md"
+   },
+   "fa_1_same": {
+    "engine": "faf",
+    "before": 97.24,
+    "after": 119.8,
+    "percent": 23.2,
+    "same_text": "yes",
+    "source": "https://github.com/Cheblan/faf/tree/3.0.0/docs/benchmarks"
+   },
+   "fa_4": {
+    "engine": "faf",
+    "before": 130.28,
+    "after": 182.14,
+    "percent": 39.8,
+    "same_text": "no",
+    "source": "https://github.com/Cheblan/faf/blob/3.0.0/docs/BENCHMARKS.md"
+   },
+   "fa_8": {
+    "engine": "faf",
+    "before": 165.12,
+    "after": 218.88,
+    "percent": 32.6,
+    "same_text": "no",
+    "source": "https://github.com/Cheblan/faf/blob/3.0.0/docs/BENCHMARKS.md"
+   },
+   "fa_r4": {
+    "engine": "faf",
+    "before": 2127.7,
+    "after": 2659.0,
+    "percent": 25.0,
+    "same_text": "yes, the prompt",
+    "source": "https://github.com/Cheblan/faf/blob/3.0.0/docs/BENCHMARKS.md"
+   },
+   "fa_r16": {
+    "engine": "faf",
+    "before": 2145.0,
+    "after": 2913.8,
+    "percent": 35.8,
+    "same_text": "yes, the prompt",
+    "source": "https://github.com/Cheblan/faf/blob/3.0.0/docs/BENCHMARKS.md"
+   },
+   "gu_1_gorgon": {
+    "engine": "Gufo",
+    "before": 63.64,
+    "after": 87.85,
+    "percent": 38.0,
+    "same_text": "yes",
+    "source": "https://github.com/gufo-org/gufo/blob/v0.46.0/docs/internal/models/nemochonk-nano/BENCHMARKS.md"
+   },
+   "gu_45": {
+    "engine": "Gufo",
+    "before": 63.99,
+    "after": 81.22,
+    "percent": 26.9,
+    "same_text": "yes",
+    "source": "https://github.com/gufo-org/gufo/releases/tag/v0.45.0"
+   },
+   "gu_2652": {
+    "engine": "Gufo",
+    "before": 87.5,
+    "after": 88.7,
+    "percent": 1.4,
+    "same_text": "yes",
+    "source": "https://github.com/gufo-org/gufo/pull/2652"
+   },
+   "gu_2704": {
+    "engine": "Gufo",
+    "before": 80.7,
+    "after": 85.8,
+    "percent": 6.3,
+    "same_text": "yes",
+    "source": "https://github.com/gufo-org/gufo/pull/2704"
+   },
+   "gu_edit": {
+    "engine": "Gufo",
+    "before": 104.4,
+    "after": 112.2,
+    "percent": 7.5,
+    "same_text": "yes",
+    "source": "https://github.com/gufo-org/gufo/pull/2652"
+   },
+   "gu_r8_mtp": {
+    "engine": "Gufo",
+    "before": 2252.99,
+    "after": 2725.5,
+    "percent": 21.0,
+    "same_text": "yes, the prompt",
+    "source": "https://github.com/gufo-org/gufo/blob/v0.46.0/docs/internal/models/nemochonk-nano/BENCHMARKS.md"
+   },
+   "gu_r8_ar": {
+    "engine": "Gufo",
+    "before": 2256.83,
+    "after": 2870.48,
+    "percent": 27.2,
+    "same_text": "yes, the prompt",
+    "source": "https://github.com/gufo-org/gufo/blob/v0.46.0/docs/internal/models/nemochonk-nano/BENCHMARKS.md"
+   },
+   "gu_r16_mtp": {
+    "engine": "Gufo",
+    "before": 2225.86,
+    "after": 2662.55,
+    "percent": 19.6,
+    "same_text": "yes, the prompt",
+    "source": "https://github.com/gufo-org/gufo/blob/v0.46.0/docs/internal/models/nemochonk-nano/BENCHMARKS.md"
+   },
+   "gu_r16_ar": {
+    "engine": "Gufo",
+    "before": 2247.86,
+    "after": 2755.51,
+    "percent": 22.6,
+    "same_text": "yes, the prompt",
+    "source": "https://github.com/gufo-org/gufo/blob/v0.46.0/docs/internal/models/nemochonk-nano/BENCHMARKS.md"
+   },
+   "os_371_low": {
+    "engine": "libosmos",
+    "before": 55.67,
+    "after": 56.0,
+    "percent": 0.6,
+    "same_text": "yes",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.1"
+   },
+   "os_371_prose": {
+    "engine": "libosmos",
+    "before": 42.0,
+    "after": 45.8,
+    "percent": 9.0,
+    "same_text": "yes",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.1"
+   },
+   "os_371_code": {
+    "engine": "libosmos",
+    "before": 49.7,
+    "after": 51.2,
+    "percent": 3.0,
+    "same_text": "yes",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.1"
+   },
+   "os_372_1": {
+    "engine": "libosmos",
+    "before": 56.0,
+    "after": 66.9,
+    "percent": 19.5,
+    "same_text": "yes",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.2"
+   },
+   "os_383_1": {
+    "engine": "libosmos",
+    "before": 57.9,
+    "after": 64.0,
+    "percent": 10.5,
+    "same_text": "yes",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/pull/180"
+   },
+   "os_383_code": {
+    "engine": "libosmos",
+    "before": 68.8,
+    "after": 76.4,
+    "percent": 11.0,
+    "same_text": "yes",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/pull/180"
+   },
+   "os_371_4w": {
+    "engine": "libosmos",
+    "before": 81.4,
+    "after": 83.3,
+    "percent": 2.3,
+    "same_text": "yes",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.1"
+   },
+   "os_371_4": {
+    "engine": "libosmos",
+    "before": 113.31,
+    "after": 118.3,
+    "percent": 4.4,
+    "same_text": "yes",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.1"
+   },
+   "os_372_4": {
+    "engine": "libosmos",
+    "before": 118.3,
+    "after": 125.2,
+    "percent": 5.8,
+    "same_text": "yes",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.2"
+   },
+   "os_383_4": {
+    "engine": "libosmos",
+    "before": 107.2,
+    "after": 124.7,
+    "percent": 16.3,
+    "same_text": "yes",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/pull/180"
+   },
+   "os_371_8": {
+    "engine": "libosmos",
+    "before": 147.44,
+    "after": 149.7,
+    "percent": 1.5,
+    "same_text": "yes",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.1"
+   },
+   "os_372_8": {
+    "engine": "libosmos",
+    "before": 149.7,
+    "after": 154.0,
+    "percent": 2.9,
+    "same_text": "yes",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.2"
+   },
+   "os_383_8": {
+    "engine": "libosmos",
+    "before": 155.4,
+    "after": 178.4,
+    "percent": 14.8,
+    "same_text": "yes",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.38.3"
+   },
+   "os_r_prose": {
+    "engine": "libosmos",
+    "before": 1915.2,
+    "after": 2021.2,
+    "percent": 5.5,
+    "same_text": "yes, the prompt",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.1"
+   },
+   "os_r_code": {
+    "engine": "libosmos",
+    "before": 1816.3,
+    "after": 1937.9,
+    "percent": 6.7,
+    "same_text": "yes, the prompt",
+    "source": "https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.1"
+   }
+  }
+ }
+}

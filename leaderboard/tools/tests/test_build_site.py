@@ -34,6 +34,7 @@ import build_site  # noqa: E402
 import examples  # noqa: E402
 import front  # noqa: E402
 import show  # noqa: E402
+import story  # noqa: E402
 import validate  # noqa: E402
 
 NOW_TEXT = "2026-12-21T12:00:00Z"
@@ -717,6 +718,8 @@ class Comparison(SiteCase):
 
 
 REPOSITORY = os.path.normpath(os.path.join(TOOLS, "..", ".."))
+FIGURES = front.FIGURES_FILE.replace(os.sep, "/")
+VERIFICATION = front.VERIFICATION_FILE.replace(os.sep, "/")
 
 
 def source(name):
@@ -789,26 +792,12 @@ class Charts(SiteCase):
         found.feed(self.page())
         return found
 
-    def test_readme_table_has_the_eight_chart_rows(self):
-        table = source("README.md").split("What we measured on December 23, with MoE 0.1.2", 1)[1].split("</details>", 1)[0]
-        rows = [line for line in table.splitlines() if line.startswith("|")]
-        self.assertEqual(len(rows), 10)  # headings, separator, eight tasks
-        speed = self.texts["docs/comparison.md"].split("## Speed\n", 1)[1]
-        actual = speed.split("\n## ", 1)[0].splitlines()
-        for prefix in ("| | MoE", "| Writing, one user", "| Reasoning before prose", "| Reasoning before code", "| Editing a file", "| Reading 8k tokens",
-                       "| 4 users, together", "| 8 users, together", "| First word of a chat"):
-            # The charts omit Super Roc, the last column in the full comparison.
-            row, = (line for line in actual if line.startswith(prefix))
-            self.assertIn(row.rsplit("|", 2)[0] + "|", rows)
-
-    def test_readme_table_of_the_newest_versions_is_that_of_the_comparison(self):
-        table = source("README.md").split("The same numbers as a table", 1)[1].split("</details>", 1)[0]
-        rows = [line for line in table.splitlines() if line.startswith("|")]
-        section = self.texts["docs/comparison.md"].split("## Newer versions: calculated, not measured\n", 1)[1].split("\n## ", 1)[0]
-        self.assertEqual(rows, [line for line in section.splitlines() if line.startswith("|")])
-        self.assertEqual(len(rows), 9)  # headings, separator, seven tasks
-        before = source("README.md").split("The same numbers as a table", 1)[0].split("## How fast is it?", 1)[1]
-        self.assertTrue(before.strip().startswith("**Calculated, not measured:**"))
+    def test_the_readme_repeats_no_table_of_the_documents(self):
+        rows = [line for line in source("README.md").splitlines() if line.startswith("|") and re.search(r"\d", line)]
+        self.assertEqual(len(rows), len(set(rows)))
+        for name in ("docs/comparison.md", "docs/expected-speed.md"):
+            self.assertEqual(set(rows) & set(source(name).splitlines()), set(), name)
+        self.assertTrue(source("README.md").split("## How fast is it?", 1)[1].strip().startswith("**Calculated, not measured:**"))
 
     def test_no_first_word_is_not_ranked(self):
         # In this run faf returned no text. Its time is the end of the request.
@@ -826,7 +815,7 @@ class Charts(SiteCase):
         columns = [cell.strip().replace("\\*", "*") for cell in table[0].split("|")[2:-1]]
         rows = {line.split("|")[1].strip(): [cell.strip() for cell in line.split("|")[2:-1]] for line in table[2:20]}
         charts = self.bars().charts
-        self.assertEqual(len(charts), 7)
+        self.assertEqual(len(charts), 11)  # seven tasks, three whole rounds, one pass
         for label, title, _ in front.SPEED_CHARTS:
             chart = {item["name"]: item for item in charts[title]}
             self.assertEqual(len(chart), len(columns), title)
@@ -910,6 +899,8 @@ class Charts(SiteCase):
     def test_values_with_markup_stay_text(self):
         self.texts["docs/accuracy.md"] = self.texts["docs/accuracy.md"].replace("| Gufo 0.44.0 |", "| <script>x</script> |")
         self.texts["docs/comparison.md"] = self.texts["docs/comparison.md"].replace("| Gufo |", "| <img src=x> |", 1).replace("| Gufo 0.46.0 |", "| <img src=x> 1 |")
+        if FIGURES in self.texts:
+            self.texts[FIGURES] = self.texts[FIGURES].replace('"Gufo 0.46.0"', '"<img src=x> 1"')
         page = parse(self.page())
         self.assertEqual(page.errors, [])
         self.assertEqual(page.tags.count("script"), 2)
@@ -958,7 +949,7 @@ class Forecast(Charts):
         # Its numbers are nowhere else, above all in no chart.
         for value in ("4321", "5432"):
             self.assertEqual((page_text.count(value), section.count(value)), (1, 1))
-        self.assertEqual(page_text.count('href="#expected"'), 2)
+        self.assertEqual(page_text.count('href="#expected"'), 1)
 
     def test_a_forecast_that_is_not_marked_stops_the_build(self):
         for old, new, expected in (
@@ -1004,7 +995,7 @@ class Checks(Charts):
 
     def setUp(self):
         Charts.setUp(self)
-        for name in ("README.md", "docs/expected-speed.md"):
+        for name in ("README.md", "docs/expected-speed.md", FIGURES, VERIFICATION):
             self.texts[name] = source(name)
 
     def test_page_and_readme_have_the_same_tables(self):
@@ -1013,9 +1004,8 @@ class Checks(Charts):
         checks = markdown_rows(front.section(readme, self.HEADING, "README.md"))
         self.assertEqual(len(checks), 10)  # two headings, four starts, four simulations
         self.assertEqual(html_rows(page_section(page_text, "checks")), checks)
-        forecast = markdown_rows(readme.split("### Expected speed of ", 1)[1].split("\n## ", 1)[0])
-        self.assertEqual(len(forecast), 15)
-        self.assertEqual(html_rows(page_section(page_text, "expected"))[:15], forecast)
+        forecast = markdown_rows(self.texts["docs/expected-speed.md"])
+        self.assertEqual(html_rows(page_section(page_text, "expected")), forecast)
 
     def test_they_stand_apart_with_their_warning(self):
         page_text = self.page()
@@ -1025,23 +1015,19 @@ class Checks(Charts):
         self.assertIn('<p class="notice"><strong>Nothing in this section ran on a GPU.</strong>', section)
         self.assertIn('href="%s"' % front.CHECKS_DETAILS, section)
         self.assertNotIn("tokens per second", section.lower())
-        self.assertEqual(page_text.count('href="#checks"'), 2)
+        self.assertEqual(page_text.count('href="#checks"'), 2)  # the contents and the picture
 
-    def test_another_value_changes_its_own_section_only(self):
-        before = self.page()
-        for name, section, old, new in (
-            ("docs/expected-speed.md", "expected", "| 81 | 81 to 82 |", "| 987 | 81 to 82 |"),
-            ("README.md", "checks", "| 84.66 |", "| 98.66 |"),
+    def test_a_number_that_is_not_in_the_reports_stops_the_build(self):
+        for old, new, expected in (
+            ("| 84.66 |", "| 98.66 |", "planned memory"),
+            ("40,000 runs, 665,179 requests", "40,000 runs, 665,180 requests", "number of requests"),
+            ("40,000 runs, 665,179 requests", "41,000 runs, 665,179 requests", "number of runs"),
+            ("| 6,472 |", "| 6,476 |", "number of starts"),
+            ("| 1,784, including 114 new |", "| 1,785, including 114 new |", "number of programs"),
+            ("| 1,784, including 114 new |", "| 1,784, including 115 new |", "number of new"),
         ):
-            with self.subTest(section=section):
-                self.assertEqual(self.texts[name].count(old), 1)
-                kept = self.texts[name]
-                self.texts[name] = kept.replace(old, new)
-                after = self.page()
-                self.texts[name] = kept
-                one, other = page_section(before, section), page_section(after, section)
-                self.assertNotEqual(one, other)
-                self.assertEqual(before.replace(one, ""), after.replace(other, ""))
+            with self.subTest(new=new):
+                self.refused("README.md", old, new, expected)
 
     def test_checks_that_are_not_marked_stop_the_build(self):
         for old, new, expected in (
@@ -1064,7 +1050,7 @@ class Show(Charts):
 
     def setUp(self):
         Charts.setUp(self)
-        for name in ("README.md", "docs/expected-speed.md"):
+        for name in ("README.md", "docs/expected-speed.md", FIGURES, VERIFICATION):
             self.texts[name] = source(name)
 
     def data(self):
@@ -1079,7 +1065,7 @@ class Show(Charts):
         names, measured = self.rows("## Speed")
         later_names, later = self.rows("## Newer versions: calculated, not measured")
         races = self.data()["races"]
-        self.assertEqual(len(races), 6)
+        self.assertEqual(len(races), 7)
         for race in races:
             row = dict(zip((name.replace("\\*", "*").rstrip(" *") for name in names), measured[race["row"]]))
             row.pop("MoE 0.2.0 †")
@@ -1088,42 +1074,155 @@ class Show(Charts):
             for lane in race["measured"]:
                 self.assertEqual(lane["low"], float(lane["text"].replace(",", "")))
                 self.assertEqual(bool(lane["mark"]), "‡" in row[lane["name"]] or lane["name"] == "Super Roc", lane["name"])
+            if race["row"] not in later:
+                self.assertEqual((race["newer"], race["row"]), ([], "2 users, together"))
+                continue
             expected = {name: cell for name, cell in zip(later_names, later[race["row"]]) if cell != "–"}
             shown = {lane["name"]: (lane["text"] + " " + lane["mark"]).strip() for lane in race["newer"]}
             self.assertEqual(shown, expected, race["row"])
             # Loom has the same version as in December, and § is a value of an older version: those are no estimates.
             known = {name for name, cell in expected.items() if name == "Loom 0.3.0" or cell.endswith("§")}
             self.assertEqual({lane["name"] for lane in race["newer"] if not lane["about"]}, known, race["row"])
+            self.assertEqual({lane["name"] for lane in race["newer"] if lane["limit"]}, {name for name, cell in expected.items() if "at least" in cell})
+
+    def test_the_whole_rounds_are_measured_and_ours_stands_beside_them(self):
+        names, rounds = self.rows("## Several users: the whole round")
+        for race in self.data()["races"]:
+            self.assertEqual("round" in race, "users" in race["row"])
+            if "round" in race:
+                row = rounds[race["row"].replace("together", "whole round")]
+                expected = {name.replace("\\*", "").strip(): re.sub(r"[*‡ ]", "", cell) for name, cell in zip(names, row) if cell != "–"}
+                self.assertEqual({lane["name"]: lane["text"] for lane in race["round"]}, expected)
+        section = page_section(self.page(), "round")
+        for text in ("92 to 104", "112 to 127", "120 to 154", "1,100 ms instead of 890", "1,810 ms instead of 900"):
+            self.assertIn(text, section)
+        # Our calculation is never a bar of these charts.
+        self.assertNotIn(front.VERSION, "".join(re.findall(r"<li class.*?</li>", section)))
+
+    def test_the_sentences_on_whole_rounds_follow_from_the_tables(self):
+        text = front.joined(self.texts["docs/comparison.md"])
+        value = lambda row, name: float(re.sub(r"[*‡ ]", "", dict(zip(*[row[0], row[1]]))[name]))  # noqa: E731
+        names, rounds = self.rows("## Several users: the whole round")
+        speed_names, speed = self.rows("## Speed")
+        lead = lambda table, heads, label, name: round(100 * value((heads, table[label]), name) / value((heads, table[label]), "MoE 0.1.2") - 100)  # noqa: E731
+        self.assertIn("%d %% ahead of MoE with four users and %d %% with eight. Over the whole round it is %d %% and %d %%. Loom's lead is real in both: %d %%" % (
+            lead(speed, speed_names, "4 users, together", "Crucible"), lead(speed, speed_names, "8 users, together", "Crucible"),
+            lead(rounds, names, "4 users, whole round", "Crucible"), lead(rounds, names, "8 users, whole round", "Crucible"),
+            lead(rounds, names, "4 users, whole round", "Loom")), text)
+        later_names, later = self.rows("## Newer versions: calculated, not measured")
+        gain = lambda label: show.gain({label: [show.span(later[label][0], "", label)]}, label, value((speed_names, speed[label]), "MoE 0.1.2"))  # noqa: E731
+        both = [gain(label).split(" to ") for label in ("Reasoning before prose, after 18k tokens", "Reasoning before code, after 18k tokens")]
+        self.assertIn("0.3.2 should write %s to %s %% faster, edit files %s %%, and serve four people %s %% and eight people %s %% faster" % (
+            min(one for one, _ in both), max(two for _, two in both), gain("Editing a file"), gain("4 users, together"), gain("8 users, together")), text)
 
     def test_our_own_engine_is_in_every_chart_of_newer_versions(self):
         section = page_section(self.page(), "newer")
         self.assertIn("<strong>Calculated, not measured.</strong>", section)
-        self.assertEqual(section.count('class="own"'), 6)
+        self.assertEqual(section.count('<li class="own"'), 6)
         self.assertEqual(section.count("<h3>"), 6)
 
     def test_the_race_begins_with_the_newest_versions(self):
         section = page_section(self.page(), "race")
         self.assertIn("<strong>Calculated, not measured.</strong>", section)
         self.assertIn("MoE %s</span>" % front.VERSION, section)
-        self.assertNotIn("MoE 0.1.2", section)
+        self.assertNotIn("MoE 0.1.2", section.split('<ol class="lanes', 1)[1].split("</ol>", 1)[0])
         self.assertIn("var task = 0, later = true", build_site.SCRIPT)
+        self.assertIn("var share = 100", build_site.SCRIPT)
+        # The order is that of the table: nothing calculated is ranked.
+        names, _ = self.rows("## Newer versions: calculated, not measured")
+        self.assertEqual(re.findall(r'class="who">([^<]+?)(?: <i>|</span>)', section), names)
         self.assertIn("Too close to call between ", build_site.SCRIPT)
 
     def test_an_older_version_has_the_value_we_measured(self):
-        self.refused("docs/comparison.md", "| 147 to 191 | 107.0 § |", "| 147 to 191 | 97.0 § |", "not what we measured")
+        self.refused("docs/comparison.md", "| 140 to 191 | 107.0 § |", "| 140 to 191 | 97.0 § |", "not in the file")
 
     def test_newer_versions_start_from_a_measured_value(self):
         self.refused("docs/comparison.md", "| 67.8 | **71.4** | 63.5 ‡ | 67.1 | 61.4 |", "| 67.8 | **71.4** | 63.5 ‡ | 67.1 | – |", "no measured one")
-        self.refused("docs/comparison.md", "| 73 | 81 to 84 |", "| 73 | 84 to 81 |", "runs backwards")
-        self.refused("docs/comparison.md", "| 73 | 81 to 84 |", "| 73 | much |", "is no value")
+        self.refused("docs/comparison.md", "| 72 to 76 | 81 to 84 |", "| 72 to 76 | 84 to 81 |", "not in the file")
+        self.refused("docs/comparison.md", "| 72 to 76 | 81 to 84 |", "| 72 to 76 | much |", "not in the file")
+        for cell, expected in (("84 to 81", "runs backwards"), ("much", "is no value"), ("at least 5 to 6", "runs backwards")):
+            with self.assertRaisesRegex(validate.UsageError, expected):
+                show.span(cell, "x", "y")
+
+    def test_the_dial_goes_from_the_measurement_to_the_calculation(self):
+        own, (_, later) = self.data()["own"], self.rows("## Newer versions: calculated, not measured")
+        names, speed = self.rows("## Speed")
+        for label, row in later.items():
+            base = speed[label][names.index("MoE 0.1.2")].replace("*", "")
+            self.assertEqual((own[label]["baseText"], own[label]["text"]), (base, row[0].split(" to ")[-1]), label)
+            self.assertEqual(own[label]["low"], float(row[0].split(" to ")[0].replace(",", "")))
+        self.assertEqual(self.data()["median"], 77)
+        for label in ("Writing free English prose", "Writing free German prose", "Writing code"):
+            self.assertIsNone(own[label]["base"])
+            self.assertEqual((own[label]["baseText"], own[label]["expected"]), ("never measured", None))
+        self.assertEqual([story.arrived(67.8, 76, 76, share) for share in (0, 77, 100)], ["68", "74", "76"])
+        self.assertEqual(story.arrived(1454, 1710, 1800, 77), "1,650 to 1,720")
+        # Both round halves up, from 1,000 on to tens; the script has the same rule.
+        self.assertEqual([story.rounded(value) for value in (74.5, 999.4, 1005, 1614)], ["75", "999", "1,010", "1,610"])
+        self.assertIn("value >= 1000 ? 10 : 1", build_site.SCRIPT)
+        self.assertIn("Math.floor(value / step + 0.5) * step", build_site.SCRIPT)
+
+    def test_every_row_of_the_forecast_is_on_the_page(self):
+        table = front.only_table(self.texts["docs/expected-speed.md"], story.PART_HEADING, "x")[1]
+        rows = html_rows(page_section(self.page(), "newer"))[1:]
+        self.assertEqual(rows, [[label, base, full, "–" if expected == "no value" else expected] for label, base, _, full, expected in table])
+
+    def test_a_number_that_was_not_calculated_stops_the_build(self):
+        for name, old, new, expected in (
+            ("docs/expected-speed.md", "| 67.8 | 74 | 76 | 74 |", "| 67.8 | 75 | 76 | 74 |", "is not 77 %"),
+            ("docs/expected-speed.md", "| 67.8 | 74 | 76 | 74 |", "| 67.8 | 74 | 76 | 75 |", "not what was calculated"),
+            ("docs/expected-speed.md", "| 178 (126 to 190) |", "| 179 (126 to 190) |", "not what was calculated"),
+            ("docs/expected-speed.md", "| 178 (126 to 190) |", "| 178 (126 to 192) |", "not what was calculated"),
+            ("docs/expected-speed.md", "| 1,810 (900 to 2,240) |", "| 1,710 (900 to 2,240) |", "not what was calculated"),
+            ("docs/expected-speed.md", "| Middle estimates | 1,730 |", "| Middle estimates | 1,790 |", "not what was calculated"),
+            ("docs/expected-speed.md", "gain was 77 %", "gain was 87 %", "older calculations"),
+            ("docs/expected-speed.md", "| never measured | 65 to 72 | 65 to 72 | no value |", "| never measured | 65 to 72 | 65 to 72 | 70 |", "not what was calculated"),
+            ("docs/comparison.md", "| 8 users, together | 126 to 178 |", "| 8 users, together | 126 to 188 |", "calculated for our own"),
+            ("docs/comparison.md", "| 124 to 146 | 187 to 188 |", "| 124 to 146 | 185 to 188 |", "not in the file"),
+            ("docs/comparison.md", "| 107.9 | 116.5 |", "| 107.9 | 115.5 |", "not what was measured"),
+            ("docs/comparison.md", "| Crucible 0.52.0 | 85 | measured |", "| Crucible 0.52.0 | 95 | measured |", "times of a pass"),
+            ("docs/comparison.md", "same tokens | 88 | calculated |", "same tokens | 88 | measured |", "nobody has measured"),
+            ("docs/comparison.md", "7 gave more", "8 gave more", "do not add up"),
+            (FIGURES, '"cell": "218 to 226"', '"cell": "238 to 246"', "not in the file"),
+            (FIGURES, '"source": "https://', '"source": "a/private/', "no public address"),
+            (FIGURES, '"version": "%s"' % front.VERSION, '"version": "9.8.7"', "another version"),
+        ):
+            with self.subTest(new=new):
+                self.refused(name, old, new, expected)
+
+    def test_without_the_file_of_the_numbers_there_is_no_page(self):
+        del self.texts[FIGURES]
+        self.write()
+        self.assertEqual(self.build()[0], 2)
+
+    def test_the_repairs_are_those_of_the_readme(self):
+        self.refused("README.md", "| 0.2.4 |", "| 0.2.9 |", "no release before")
+        self.refused("README.md", "Nine faults stand out", "Ten faults stand out", "another number")
+        rows = front.only_table(self.texts["README.md"], story.REPAIRS_HEADING, "README.md")[1]
+        section = page_section(self.page(), "repairs")
+        self.assertEqual((len(rows), section.count("<li data-who=")), (9, 9))
+        self.assertIn("Nine faults are gone.", section)
+        for (_, _, since), shown in zip(rows, re.findall(r">since ([^<]+)</text>", section)):
+            self.assertEqual(shown, since)
+        found = {who for fault in story.faults(self.texts["README.md"]) for who in fault["concerns"]}
+        self.assertEqual(found, set(range(-1, len(story.CONCERNS))))
+
+    def test_the_fields_have_as_many_squares_as_the_table_says(self):
+        section = page_section(self.page(), "proof")
+        for field, count, lit in zip(re.findall(r'<svg class="field".*?</svg>', section), (1784, 666, 809), (114, 1, 0)):
+            row = field.split('<g id="', 1)[1].split("</g>", 1)[0].count("<rect")
+            rest = field.split("</defs>", 1)[1]
+            self.assertEqual(rest.count("<use") * row + rest.count("<rect"), count)
+            self.assertEqual(rest.split('class="lit">', 1)[1].count("<rect"), lit)
+        self.assertEqual(section.split('class="score"', 1)[1].split("</svg>", 1)[0].count("<circle"), 54)
 
     def test_the_feel_has_the_rates_of_the_forecast(self):
         feel = self.data()["feel"]
         self.assertEqual([entry["name"] for entry in feel], ["English prose", "German prose", "Code", "Editing a file"])
         for entry, (label, _, _, _) in zip(feel, show.FEEL):
-            row, = (line for line in self.texts["docs/expected-speed.md"].split("\n") if line.startswith("| %s |" % label))
-            cells = [cell.strip() for cell in row.strip("|").split("|")][1:]
-            self.assertEqual([rate["text"] for rate in entry["rates"]], [cell for cell in cells if cell != "no value"])
+            row = next(line for line in self.texts["docs/expected-speed.md"].split("\n") if line.startswith("| %s |" % label))
+            cells = [cell.strip() for cell in row.strip("|").split("|")]
+            self.assertEqual([rate["text"] for rate in entry["rates"]], cells[2:5])
         self.assertIn("Calculated, not", page_section(self.page(), "feel"))
 
     def test_the_picture_of_the_memory_is_the_plan(self):
@@ -1149,15 +1248,37 @@ class CurrentVersion(unittest.TestCase):
         self.assertIn("**Status: %s, early and not measured.**" % front.VERSION, readme)
         default = source("scripts/install.sh").split('DEFAULT_VERSION="', 1)[1].split('"', 1)[0]
         self.assertIn("# loads %s and checks it" % default, readme)
-        self.assertLess(readme.index("The same numbers as a table"),
-                        readme.index("### Expected speed of %s: calculated, not measured" % front.VERSION))
 
-    def test_the_readme_shows_both_projection_tables_unchanged(self):
-        section = source("README.md").split("### Expected speed of ", 1)[1].split("\n## ", 1)[0]
-        forecast = source("docs/expected-speed.md").split("\n## Scenario projections", 1)[1].split("\n## ", 1)[0]
-        rows = [line for line in forecast.splitlines() if line.startswith("|")]
-        self.assertEqual(sum(line.startswith("|---") for line in rows), 2)
-        self.assertEqual([line for line in section.splitlines() if line.startswith("|")], rows)
+    def test_the_numbers_in_the_text_of_the_readme_are_those_of_the_documents(self):
+        own, _ = show.dial(source("docs/comparison.md"), source("docs/expected-speed.md"))
+        text, words = front.joined(source("README.md")), story.first_words(source("docs/expected-speed.md"))
+        prose, eight = own["Reasoning before prose, after 18k tokens"], own["8 users, together"]
+        self.assertIn("%s and not %s tokens per second before prose, %s and not %s for eight people" % (
+            prose["expected"], prose["text"], eight["expected"], eight["text"]), text)
+        rounds = story.own_rounds(source("docs/expected-speed.md"))
+        self.assertIn("we calculate %s tokens per second with four people and %s with eight" % (rounds["4 users, whole round"], rounds["8 users, whole round"]), text)
+        number = "{:,.0f}".format
+        self.assertIn("%s instead of %s ms for the first word with four people, %s instead of %s with eight" % tuple(
+            number(value) for users in (4, 8) for value in reversed(words[users]["first"])), text)
+
+    def test_the_pictures_of_the_readme_exist_and_hold_the_numbers(self):
+        readme = source("README.md")
+        for name in sorted(set(re.findall(r"docs/images/([a-z-]+\.svg)", readme))):
+            self.assertTrue(source("docs/images/" + name).startswith("<svg"), name)
+        own, _ = show.dial(source("docs/comparison.md"), source("docs/expected-speed.md"))
+        rounds = story.own_rounds(source("docs/expected-speed.md"))
+        for mode in ("light", "dark", "light-narrow", "dark-narrow"):
+            newer, whole = source("docs/images/newer-%s.svg" % mode), source("docs/images/round-%s.svg" % mode)
+            for label, _ in show.NEWER_CHARTS:
+                self.assertIn("MoE %s %s to %s" % (front.VERSION, own[label]["baseText"], own[label]["text"]), newer)
+            for text in rounds.values():
+                self.assertIn("calculated %s" % text, whole)
+            for name, time, kind in story.pass_times(source("docs/comparison.md")):
+                self.assertIn("%s %d %s." % (name, time, kind), source("docs/images/pass-%s.svg" % mode))
+
+    def test_the_releases_are_those_of_the_changelog(self):
+        found = re.findall(r"(?m)^## (\d\S+)$", source("CHANGELOG.md"))
+        self.assertEqual(tuple(reversed(found)), story.RELEASES)
 
     def test_the_forecast_is_about_it(self):
         self.assertEqual(front.forecast_version(source("docs/expected-speed.md")), front.VERSION)
@@ -1183,7 +1304,7 @@ class FrontPage(SiteCase):
     def test_it_has_the_charts_and_no_foreign_parts(self):
         found = Bars()
         found.feed(self.text)
-        self.assertEqual((len(found.charts), len(found.dots) > 5), (7, True))
+        self.assertEqual((len(found.charts), len(found.dots) > 5), (11, True))
         self.assertEqual((self.parsed.errors, self.parsed.stack), ([], []))
         for tag in ("iframe", "img", "link", "object", "embed", "form", "input", "base", "image", "foreignobject"):
             self.assertNotIn(tag, self.parsed.tags)

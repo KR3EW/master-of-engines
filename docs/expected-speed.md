@@ -3,74 +3,151 @@
 > **Calculated, not measured.** Nothing new in 0.2.2 or later has run on a device, 0.3.2 included.
 > Measured values exist only for older versions. They are listed separately below the projections.
 
-**We do not claim that 0.3.2 is faster than 0.3.1.** Both tables are unchanged, and nothing new in 0.3.2 is counted in them. The
-section on 0.3.2 below says why. The first table goes back to 0.2.6, except for the row on code, which came with 0.3.1. Reading 8k tokens was
-calculated again for 0.3.0.
+**We do not claim that 0.3.2 is faster than 0.3.1.** Nothing new in 0.3.2 is counted here. Where a value differs from the page of 0.3.1, we calculate
+better, and [a table below](#what-changed-against-the-page-of-031) says how.
 
 **Rather expect less.** We compared 54 older calculations of ours with what the device showed later: the median gain was 77 % of the
-calculated one, and 25 of the 54 gave between two thirds and one and a half times of it. New kernels that were only calculated, without a
-test of the kernel on the device, gave about a quarter. Most switches in the tables are of that kind. The tables are not reduced by this.
+calculated one. 25 of the 54 gave between two thirds and one and a half times of it, 7 gave more, 11 only a part, and 11 nothing or a loss.
+New kernels that were only calculated, without a test of the kernel on the device, gave about a quarter. Most switches in the tables are of
+that kind. The columns "Expected" take both into account, the others do not.
 
-## Scenario projections (calculated, not measured)
+## Speed (calculated, not measured)
 
-One AMD Radeon 8060S with 128 GB, about 90 W, the default `--accuracy fast`. In brackets: the range we think possible, not a
-range of measurements.
+Tokens per second. One Radeon 8060S with 128 GB, about 90 W, `--accuracy fast`, English unless a row says otherwise.
 
-| Tokens per second | Out of the box | Best switches, same tokens | Plus switches that can change single tokens |
-|---|---:|---:|---:|
-| Writing a long answer, one user (mostly reasoning) | 81 | 81 to 82 | no value |
-| Writing free English prose, one user | 65 to 68 | 65 to 69 | no value |
-| Writing free German prose, one user | 59 to 64 | 59 to 65 | no value |
-| Writing code, one user | 75 to 76 | 76 to 78 | no value |
-| Editing a file, one user | 140 | 147 (142 to 150) | 191 (186 to 196) |
-| 2 users, together | no value | 113 (106 to 115) | no value |
-| 4 users, together | 120 | 143 (134 to 144) | 146 (142 to 154) |
-| 8 users, together | 126 | 169 (149 to 175) | 178 (163 to 190) |
-| Writing in a conversation of 250,000 tokens | 58 | 63 | not calculated |
-| Writing in a conversation of 533,000 tokens | 47 | 50 to 54 | not calculated |
+| One user | Last measurement | Out of the box | `serve.sh`, same tokens only | `serve.sh` as it is | Expected with `serve.sh` |
+|---|---:|---:|---:|---:|---:|
+| Writing a long answer (mostly reasoning) | 75.9 → 82 † | 81 | 83 (81 to 83) | 85 (81 to 85) | **82** |
+| Writing free English prose | never measured | 67 (65 to 68) | 69 (65 to 71) | 70 (65 to 72) | no value |
+| Writing free German prose | never measured | 62 (59 to 64) | 64 (59 to 67) | 65 (59 to 68) | no value |
+| Writing code | never measured | 76 (75 to 76) | 78 (75 to 78) | 79 (75 to 80) | no value |
+| Editing a file | 126.7 → 140 † | 140 | 147 (140 to 150) | 191 (140 to 196) | **177** |
+| Reading 8k tokens | 1,454 → 1,710 † | 1,710 (1,650 to 1,760) | 1,730 (1,620 to 1,990) | 1,800 (1,620 to 2,120) | **1,700** |
+| Reading 18k tokens | 1,424 → 1,660 † | 1,660 | no value | no value | no value |
 
-- **What is counted:** with one user, the tokens written from the first to the last. With several users, all their tokens from the first
-  token of any user to the last token of any user, so others may still be waiting for theirs. Reading the first prompt is not in it.
-  English text unless a row says otherwise.
-- **How we got there:** times measured on the device with 0.1.x and 0.2.0, counts of what newer parts save, and minus 0.4 to 1.1 % for
-  `--accuracy fast`. Every value is a calculation of its own. **Do not add gains up:** the switches overlap.
-- **Reasoning and free prose are separate rows.** A long answer is mostly reasoning, and that is easier to draft than prose. Do not take the
-  81 for prose.
-- **"Out of the box"** is `moe serve` with the device profile and no other switch.
-- **"Best switches"** are off in the program. `scripts/serve.sh` and the container turn nearly all of them on, those of the last column
-  too, without having measured anything. [`moe tune`](tuning.md) measures them on your machine and keeps what helps. The last column needs
-  `--allow-rounding` there, the last two rows `--long`.
-- **Writing code was replayed on December 31, 2026.** The draft rule of 0.3.1 ran on a processor over ten given texts, mostly source
-  code, with the times per pass measured on the device with 0.2.0. Lookup and copying were off. It is code the model
-  was given, not code it made up, so your own can be slower or faster.
-- **Other accuracy modes, also calculated:** `plain`, which a server uses until the weights are packed, writes about 1 % faster. `near` is
-  5 to 6 % slower than `plain` for one user and 3 to 4 % for eight.
+| Several users | Last measurement | Out of the box | `serve.sh`, same tokens only | `serve.sh` as it is | Expected with `serve.sh` |
+|---|---:|---:|---:|---:|---:|
+| 2 users, together, from the first word | 106.7 | 110 (110 to 111) | 119 (110 to 120) | 121 (110 to 128) | **114** |
+| 4 users, together, from the first word | 119.0 | 124 (123 to 124) | 143 (123 to 145) | 146 (123 to 154) | **138** |
+| 8 users, together, from the first word | 122.1 | 126 | 169 (126 to 175) | 178 (126 to 190) | **154** |
+| 2 users, whole round, from sending | 90.0 | 92 (92 to 93) | 102 (92 to 103) | 104 (92 to 109) | **98** |
+| 4 users, whole round, from sending | 107.9 | 112 | 125 (112 to 126) | 127 (112 to 133) | **121** |
+| 8 users, whole round, from sending | 116.0 | 120 | 147 (120 to 152) | 154 (120 to 163) | **137** |
+
+| Long conversations, one user | Out of the box | `serve.sh`, same tokens only |
+|---|---:|---:|
+| Writing in a conversation of 250,000 tokens | 58 | 63 (58 to 63) |
+| Writing in a conversation of 533,000 tokens | 47 | 52 (50 to 54) |
+
+† Measured with 0.1.2 on December 23, 2026, then multiplied by the gain of 0.2.0, which we measured in pairs on other texts.
+Values without an arrow are measurements of 0.1.2. 0.2.0 was never measured with several users.
+
+- **In brackets:** from "no switch helps" to "every switch reaches its upper estimate". It is a range of assumptions, not of measurements.
+- **Out of the box** is `moe serve` with the device profile and, for several users, `--users`. **`serve.sh` as it is** includes switches that round
+  differently and can change single tokens. What is new in 0.3.2 is off in both. [`moe tune`](tuning.md) measures the switches on your machine.
+- **Use `scripts/serve.sh` from `main`.** The one in the source archive of the tag `v0.3.2` does not know this version yet and starts it without the
+  switches, so its speed is that of "Out of the box".
+- **Whole round** counts from sending the requests to the last word of the last user. It includes the waiting that the other rows leave out, so
+  it is the fairer number. All users start at the same moment. If requests come one after the other, reading prompts together gains nothing.
+- **Reasoning and free prose are separate rows.** A long answer is mostly reasoning, and that is easier to draft than prose.
+- **Writing code** is code the model was given, replayed on a processor. Code it writes by itself has never been measured.
 - **191 for editing a file needs `--copy-blocks`.** For a file shown with line numbers it needs `--copy-numbered` too; up to 0.3.2
   the two do not go together.
-- **Four and eight users gain mostly because all of them begin to write sooner,** not because each one writes faster.
+- **Other accuracy modes, also calculated:** `plain`, which a server uses until the weights are packed, writes about 1 % faster. `near` is
+  5 to 6 % slower than `plain` for one user and 3 to 4 % for eight.
+- **Do not add gains up.** Every cell is a calculation of its own.
+
+### The first word
+
+| Milliseconds, lower is better | Last measurement | Out of the box | `serve.sh` | Expected with `serve.sh` |
+|---|---:|---:|---:|---:|
+| One user, prompt of about 530 tokens | 664 → 600 † | 600 | 560 (540 to 600) | 590 |
+| One user, prompt of about 1,050 tokens | 990 → 920 † | 920 | 880 (830 to 920) | 910 |
+| 4 users, the first user | 890 | 890 | 1,100 (890 to 1,360) | 1,100 |
+| 4 users, 95th percentile | 2,092 | 2,080 | 1,100 (1,100 to 2,080) | 1,330 |
+| 8 users, the first user | 900 | 900 | 1,810 (900 to 2,240) | 1,810 |
+| 8 users, 95th percentile | 4,450 | 4,410 | 1,810 (1,810 to 4,410) | 2,420 |
+
+- **With `serve.sh` the first of several users waits longer,** because all prompts are read together: 1,100 instead of 890 ms with four users, 1,810 instead of
+  900 with eight. The last one waits much less.
+- The first word is the first visible piece of text, usually reasoning. What `prefill.even_rows` costs with short prompts is not calculated.
 
 ### Reading 8k tokens: three uncertain scenarios
 
-One user, tokens per second:
+One user with `scripts/serve.sh`, tokens per second:
 
 | Assumption | Same tokens | Plus switches that round differently |
 |---|---:|---:|
-| No switch helps | 1,710 | 1,710 |
-| Revised middle estimates | 1,790 | 1,860 |
-| Every switch reaches its upper estimate | 1,990 | 2,120 |
+| No switch helps, and `even_rows` costs the most | 1,620 | 1,620 |
+| Middle estimates | 1,730 | 1,800 |
+| Every switch reaches its upper estimate, and `even_rows` costs nothing | 1,990 | 2,120 |
 
-- **None of the three is a promise, and we do not know which is closest.** These switches have never run with the model on a device. A
-  switch can also make reading slower: a kernel related to one of them did on the device. So the first row is not a floor.
+- **None of the three is a promise, and we do not know which is closest.** These switches have never run with the model on a device, and reading can
+  also get slower than the first row: a kernel related to one of them did on the device.
 - **The middle row** assumes 57 % of the estimated savings for two kernels and zero for two others. The rest use middle estimates.
-  The 57 % comes from a rounded estimate for one earlier kernel; its measured saving was closer to 53 %.
-- **The transfer is not proven.** We checked our way of calculating against older device runs, in three ways. None of the three
-  checks passed completely.
-- **The scenarios assume independent savings.** From 584 microseconds per token we subtract 0, 24 or 81.6 with the same tokens,
-  or 0, 45 or 112.6 with rounding. The last row is an optimistic illustration, not a forecast of the combined gain.
+- **The scenarios assume independent savings.** From 584 microseconds per token we subtract 24 or 81.6 with the same tokens and 45 or 112.6 with
+  rounding. `even_rows`, which `serve.sh` turns on to keep a rule of Vulkan, adds 0 to 34, in the middle 17.
 - **The starting point is calculated too:** 1,454 measured with 0.1.2, times the gain of 0.2.0 on other texts. The spread of that gain
   alone allows 1,650 to 1,760 and moves every row with it.
-- **This replaces the 1,970 on the page of 0.2.6.** It assumed that unconfirmed gains arrive in full.
-- We draw no ranking against other engines from these values.
+- **The transfer is not proven.** We checked our way of calculating against older device runs, in three ways. None of the three
+  checks passed completely.
+
+## If only part of the gain arrives
+
+Value = measurement + share × (calculated with `serve.sh` − measurement). The measurement is MoE 0.1.2 on December 23, 2026. Tokens per second, rounded:
+
+| | Measured, 0.1.2 | 77 % arrives | All of it arrives | Expected with `serve.sh` |
+|---|---:|---:|---:|---:|
+| Writing a long answer (mostly reasoning) | 75.9 | 83 | 85 | 82 |
+| Reasoning before prose, after 18k tokens | 67.8 | 74 | 76 | 74 |
+| Reasoning before code, after 18k tokens | 73.0 | 79 | 81 | 79 |
+| Editing a file | 126.7 | 176 | 191 | 177 |
+| Reading 8k tokens | 1,454 | 1,720 | 1,800 | 1,700 |
+| Reading 18k tokens | 1,424 | 1,610 | 1,660 | 1,660 |
+| 2 users, together | 106.7 | 118 | 121 | 114 |
+| 4 users, together | 119.0 | 140 | 146 | 138 |
+| 8 users, together | 122.1 | 165 | 178 | 154 |
+| 2 users, whole round | 90.0 | 101 | 104 | 98 |
+| 4 users, whole round | 107.9 | 123 | 127 | 121 |
+| 8 users, whole round | 116.0 | 145 | 154 | 137 |
+| Writing free English prose | never measured | 65 to 72 | 65 to 72 | no value |
+| Writing free German prose | never measured | 59 to 68 | 59 to 68 | no value |
+| Writing code | never measured | 75 to 80 | 75 to 80 | no value |
+
+- **77 % is the median of all our older calculations,** the same share for every row. It is no forecast for a single one.
+- **"Expected" differs from row to row,** because new kernels brought only about a quarter of what we had calculated: 77 % for the part of a gain that needs
+  no new kernels, 25 % for the part that does. Costs count in full. With one user it begins at the gain of 0.2.0, which we measured on other
+  texts, and can therefore be a little above the column with 77 %.
+- **Reading 18k tokens** is the program out of the box. The switches are not calculated for that length.
+- **Rows that were never measured have no starting point.** They show the range we calculate with `serve.sh`, whatever the share.
+- The [project page](https://kr3ew.github.io/master-of-engines/#race) has a dial for every share from 0 to 100 %. All numbers as a file: [speed-0.3.2.json](speed-0.3.2.json).
+
+## The same calculation, tested on 0.2.0
+
+| Tokens per second | 0.1.2, measured | 0.2.0, calculated | with 77 % of the gain | 0.2.0, from the measured gain |
+|---|---:|---:|---:|---:|
+| Long answer | 75.9 | 81 (+7.0 %) | 80 | 82 (+7.6 %) |
+| Editing | 126.7 | 138 (+9.2 %) | 136 | 140 (+10.3 %) |
+| Reading 8k | 1,454 | 1,640 (+12.5 %) | 1,590 | 1,710 (+17.3 %) |
+| Reading 18k | 1,424 | 1,600 (+12.5 %) | 1,560 | 1,660 (+16.9 %) |
+
+The calculation uses only what we knew before that measurement. It came out 0.5 to 4 % too low, and the 77 % would have made it worse: the main parts of
+0.2.0 had been tested on the device one by one before. Most switches of `serve.sh` have not. Our tools for replaying are newer than that
+measurement, so this checks the method and is not a blind forecast.
+
+## What changed against the page of 0.3.1
+
+| Tokens per second | Before | Now | Why |
+|---|---:|---:|---|
+| Long answer, `serve.sh`, same tokens | 81 to 82 | 83 | before, one switch was counted; now all that act with one user, in one replay |
+| Code, `serve.sh`, same tokens | 76 to 78 | 78 (75 to 78) | the same |
+| Free prose, `serve.sh`, same tokens, English / German | 65 to 69 / 59 to 65 | 65 to 71 / 59 to 67 | the same |
+| 2 users, out of the box | no value | 110 | the newer replay fits the measured rounds |
+| 2 users, `serve.sh`, same tokens | 113 | 119 | both begin together, so no loss at the start is subtracted any more |
+| 4 users, out of the box | 120 | 124 | the old replay was 3 % below the measurement of 0.1.2 and was not corrected for it |
+| Reading 8k, `serve.sh`, same tokens / all | 1,790 / 1,860 | 1,730 / 1,800 | `prefill.even_rows` is on there and its cost was not counted |
+
+Unchanged: editing a file, 4 and 8 users with `serve.sh`, 8 users out of the box, reading out of the box, long conversations.
 
 ## What is new in 0.3.2: no value for its speed
 

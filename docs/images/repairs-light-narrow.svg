@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 716" width="640" height="716" role="img" aria-label="Nine faults repaired in 0.3.2. Wrong answers after the model files were exchanged: since 0.2.1-rc.1. Server ended, running answers lost: since 0.2.1-rc.1. Server ended when it first wrote to disk: since 0.2.1-rc.1. “Safety stop” when memory was short: since 0.2.1-rc.1. Memory plan 1.3 to about 10 GB too small: since 0.2.1-rc.1. An overtaking request ended the server: since 0.2.4. Old packed weights with a changed model: since 0.2.1-rc.1. Measurements of moe tune lost: since 0.2.1-rc.1. One request could hold up all others: since the first version." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,sans-serif">
+<rect x="1" y="1" width="638" height="714" rx="18" fill="#ffffff" stroke="#d8dee6" stroke-width="2"/>
+<text x="30.0" y="52.0" font-size="28" font-weight="650" fill="#17202b">Nine faults that 0.3.2 repairs</text>
+<text x="30.0" y="82.0" font-size="17" font-weight="400" fill="#55616f">From the release that brought them to the one that repairs them</text>
+<text x="38.0" y="128.0" font-size="14" font-weight="400" fill="#55616f">0.1.0</text>
+<text x="226.0" y="128.0" font-size="14" font-weight="400" fill="#55616f" text-anchor="middle">0.2.1</text>
+<text x="367.0" y="128.0" font-size="14" font-weight="400" fill="#55616f" text-anchor="middle">0.2.4</text>
+<text x="602.0" y="128.0" font-size="14" font-weight="400" fill="#55616f" text-anchor="end">0.3.2</text>
+<text x="30.0" y="164.0" font-size="17" font-weight="400" fill="#17202b">Wrong answers after the model files were exchanged</text>
+<circle cx="38.0" cy="184" r="2.5" fill="#a9b5c3"/>
+<circle cx="85.0" cy="184" r="2.5" fill="#a9b5c3"/>
+<circle cx="132.0" cy="184" r="2.5" fill="#a9b5c3"/>
+<circle cx="179.0" cy="184" r="2.5" fill="#a9b5c3"/>
+<line x1="226.0" y1="184" x2="602.0" y2="184" stroke="#f0761f" stroke-width="5"/>
+<circle cx="226.0" cy="184" r="7" fill="#f0761f"/>
+<circle cx="602.0" cy="184" r="6.5" fill="#ffffff" stroke="#f0761f" stroke-width="3.5"/>
+<text x="30.0" y="226.0" font-size="17" font-weight="400" fill="#17202b">Server ended, running answers lost</text>
+<circle cx="38.0" cy="246" r="2.5" fill="#a9b5c3"/>
+<circle cx="85.0" cy="246" r="2.5" fill="#a9b5c3"/>
+<circle cx="132.0" cy="246" r="2.5" fill="#a9b5c3"/>
+<circle cx="179.0" cy="246" r="2.5" fill="#a9b5c3"/>
+<line x1="226.0" y1="246" x2="602.0" y2="246" stroke="#f0761f" stroke-width="5"/>
+<circle cx="226.0" cy="246" r="7" fill="#f0761f"/>
+<circle cx="602.0" cy="246" r="6.5" fill="#ffffff" stroke="#f0761f" stroke-width="3.5"/>
+<text x="30.0" y="288.0" font-size="17" font-weight="400" fill="#17202b">Server ended when it first wrote to disk</text>
+<circle cx="38.0" cy="308" r="2.5" fill="#a9b5c3"/>
+<circle cx="85.0" cy="308" r="2.5" fill="#a9b5c3"/>
+<circle cx="132.0" cy="308" r="2.5" fill="#a9b5c3"/>
+<circle cx="179.0" cy="308" r="2.5" fill="#a9b5c3"/>
+<line x1="226.0" y1="308" x2="602.0" y2="308" stroke="#f0761f" stroke-width="5"/>
+<circle cx="226.0" cy="308" r="7" fill="#f0761f"/>
+<circle cx="602.0" cy="308" r="6.5" fill="#ffffff" stroke="#f0761f" stroke-width="3.5"/>
+<text x="30.0" y="350.0" font-size="17" font-weight="400" fill="#17202b">“Safety stop” when memory was short</text>
+<circle cx="38.0" cy="370" r="2.5" fill="#a9b5c3"/>
+<circle cx="85.0" cy="370" r="2.5" fill="#a9b5c3"/>
+<circle cx="132.0" cy="370" r="2.5" fill="#a9b5c3"/>
+<circle cx="179.0" cy="370" r="2.5" fill="#a9b5c3"/>
+<line x1="226.0" y1="370" x2="602.0" y2="370" stroke="#f0761f" stroke-width="5"/>
+<circle cx="226.0" cy="370" r="7" fill="#f0761f"/>
+<circle cx="602.0" cy="370" r="6.5" fill="#ffffff" stroke="#f0761f" stroke-width="3.5"/>
+<text x="30.0" y="412.0" font-size="17" font-weight="400" fill="#17202b">Memory plan 1.3 to about 10 GB too small</text>
+<circle cx="38.0" cy="432" r="2.5" fill="#a9b5c3"/>
+<circle cx="85.0" cy="432" r="2.5" fill="#a9b5c3"/>
+<circle cx="132.0" cy="432" r="2.5" fill="#a9b5c3"/>
+<circle cx="179.0" cy="432" r="2.5" fill="#a9b5c3"/>
+<line x1="226.0" y1="432" x2="602.0" y2="432" stroke="#f0761f" stroke-width="5"/>
+<circle cx="226.0" cy="432" r="7" fill="#f0761f"/>
+<circle cx="602.0" cy="432" r="6.5" fill="#ffffff" stroke="#f0761f" stroke-width="3.5"/>
+<text x="30.0" y="474.0" font-size="17" font-weight="400" fill="#17202b">An overtaking request ended the server</text>
+<circle cx="38.0" cy="494" r="2.5" fill="#a9b5c3"/>
+<circle cx="85.0" cy="494" r="2.5" fill="#a9b5c3"/>
+<circle cx="132.0" cy="494" r="2.5" fill="#a9b5c3"/>
+<circle cx="179.0" cy="494" r="2.5" fill="#a9b5c3"/>
+<circle cx="226.0" cy="494" r="2.5" fill="#a9b5c3"/>
+<circle cx="273.0" cy="494" r="2.5" fill="#a9b5c3"/>
+<circle cx="320.0" cy="494" r="2.5" fill="#a9b5c3"/>
+<line x1="367.0" y1="494" x2="602.0" y2="494" stroke="#f0761f" stroke-width="5"/>
+<circle cx="367.0" cy="494" r="7" fill="#f0761f"/>
+<circle cx="602.0" cy="494" r="6.5" fill="#ffffff" stroke="#f0761f" stroke-width="3.5"/>
+<text x="30.0" y="536.0" font-size="17" font-weight="400" fill="#17202b">Old packed weights with a changed model</text>
+<circle cx="38.0" cy="556" r="2.5" fill="#a9b5c3"/>
+<circle cx="85.0" cy="556" r="2.5" fill="#a9b5c3"/>
+<circle cx="132.0" cy="556" r="2.5" fill="#a9b5c3"/>
+<circle cx="179.0" cy="556" r="2.5" fill="#a9b5c3"/>
+<line x1="226.0" y1="556" x2="602.0" y2="556" stroke="#f0761f" stroke-width="5"/>
+<circle cx="226.0" cy="556" r="7" fill="#f0761f"/>
+<circle cx="602.0" cy="556" r="6.5" fill="#ffffff" stroke="#f0761f" stroke-width="3.5"/>
+<text x="30.0" y="598.0" font-size="17" font-weight="400" fill="#17202b">Measurements of moe tune lost</text>
+<circle cx="38.0" cy="618" r="2.5" fill="#a9b5c3"/>
+<circle cx="85.0" cy="618" r="2.5" fill="#a9b5c3"/>
+<circle cx="132.0" cy="618" r="2.5" fill="#a9b5c3"/>
+<circle cx="179.0" cy="618" r="2.5" fill="#a9b5c3"/>
+<line x1="226.0" y1="618" x2="602.0" y2="618" stroke="#f0761f" stroke-width="5"/>
+<circle cx="226.0" cy="618" r="7" fill="#f0761f"/>
+<circle cx="602.0" cy="618" r="6.5" fill="#ffffff" stroke="#f0761f" stroke-width="3.5"/>
+<text x="30.0" y="660.0" font-size="17" font-weight="400" fill="#17202b">One request could hold up all others</text>
+<line x1="38.0" y1="680" x2="602.0" y2="680" stroke="#f0761f" stroke-width="5"/>
+<circle cx="38.0" cy="680" r="7" fill="#f0761f"/>
+<circle cx="602.0" cy="680" r="6.5" fill="#ffffff" stroke="#f0761f" stroke-width="3.5"/>
+</svg>
