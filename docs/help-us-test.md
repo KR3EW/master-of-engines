@@ -30,15 +30,16 @@ Every step alone is already useful. Stop wherever you like.
    `scripts/serve.sh --prepare` once before; without it the first start uses other weights (`--accuracy plain`). Does it start, and
    does it answer? If not, the message it ends with is what we need, and whether `scripts/serve.sh --switches-off` does.
 2. **Ask it something** and look at `timings` in the answer.
-3. **Measure this start,** with the server running and nobody else using it. If you have the time, do the same after a start with
-   `scripts/serve.sh --switches-off`, and say which numbers belong to which:
+3. **Stop it and let one script measure,** without the switches and with them:
 
    ```sh
-   ~/.local/share/moe/current/moe-bench run --url http://127.0.0.1:8080 --model mistral5-nano \
-     --scenarios decode-short,decode-long,agent-code,prefill-8k --languages en
+   scripts/measure.sh --dry-run ~/models/mistral5-nano     # looks at the system, shows the plan and what it records
+   scripts/measure.sh ~/models/mistral5-nano               # at most 45 minutes, --minutes sets another limit
    ```
 
-4. **Stop the server and let MoE try its switches:**
+   It starts and stops the servers itself, one after the other, and writes one file,
+   `moe-measure-<version>-<hour>.json`. [More about it](#what-measuresh-does).
+4. **Let MoE try its switches:**
 
    ```sh
    MODEL=~/models/mistral5-nano
@@ -58,7 +59,28 @@ If you have more time:
   a server with several people writing, with and without it, and `width_probes` from
   [`/v1/moe/stats`](server.md#engine-counters).
 
+## What measure.sh does
+
+- **It looks first and asks.** It does not start on another GPU or Mesa, on a version of Linux that can hang this GPU, with too
+  little free memory, beside another server of MoE, or while other programs keep the machine busy. `--anyway` overrules such
+  warnings.
+- **One server at a time, for this machine only.** First the program as it is made, then with the switches of `serve.sh`. The second start
+  comes only if the first went well and the GPU has its memory back. A server that failed is not started again.
+- **Four short tasks for each start:** a short answer, prose and code behind a long system text, and reading 8,000 tokens, six times
+  each. Most of the time goes into loading.
+- **It stops by itself** when the time is over or the GPU reports 95 degrees (`--max-temp`). Ctrl-C stops it too. What was
+  measured until then is in the file. If the machine hangs or switches off, look for a directory with `.part` at the end of its
+  name: the finished tasks are in there.
+- **It needs the files of `serve.sh --prepare`.** Without them both starts would use different weights. `--plain` measures without them.
+- **It sends nothing.** [What is in the file, and what is not](bench-privacy.md#the-file-of-scriptsmeasuresh).
+- The start with the switches always comes second, when files are in memory already and the machine is warm. So do not compare the
+  two loading times, and take small differences in speed with care. `--only switches` measures it alone.
+- It has been tested with a stand-in for the server, never on the device. It does not work with the container; there, measure a running
+  server with `moe-bench run --url http://127.0.0.1:8080 --model mistral5-nano --scenarios decode-short,agent-prose,agent-code,prefill-8k`.
+
 ## How to send it
+
+**Of `measure.sh`:** read the file, then paste it into the form below or attach it.
 
 `moe tune` prints a text at the end that is made for this: device, driver, version, power, clock and the gain of each switch. It holds
 no names, paths or addresses. **Nothing is sent by the program.** Paste it into the form

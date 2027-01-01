@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `scripts/measure.sh` measures a machine with one command: it looks at the system, starts the server without and then with the
+  switches of `serve.sh`, runs four short tasks with `moe-bench`, and writes one file without private data. It sends nothing. It stops
+  after 45 minutes or when the GPU gets too hot. Tested with a stand-in for the server, not on a device. See
+  [Help us test](docs/help-us-test.md#what-measuresh-does).
 - `scripts/serve.sh --disk` keeps long conversations on disk instead of reading them again: up to 262,144 tokens each, at most
   100 GB and at most half of what is free, at most 200 GB written per day. It is off unless you name it, because the text of
   conversations is then written, encrypted. `--clear-disk` removes it all. For the container there is `container/disk.yaml`.

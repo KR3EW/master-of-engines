@@ -18,6 +18,7 @@ on:
       - docs/install.md
       - .github/scripts/test-install.sh
       - .github/scripts/test-serve.sh
+      - .github/scripts/test-measure.sh
       - .github/scripts/test-container.sh
       - .github/scripts/fetch-tiny-model.sh
       - .github/workflows/install.yml
@@ -28,6 +29,7 @@ on:
       - docs/install.md
       - .github/scripts/test-install.sh
       - .github/scripts/test-serve.sh
+      - .github/scripts/test-measure.sh
       - .github/scripts/test-container.sh
       - .github/scripts/fetch-tiny-model.sh
       - .github/workflows/install.yml
@@ -57,7 +59,7 @@ jobs:
           persist-credentials: false
 
       - name: shellcheck
-        run: shellcheck scripts/*.sh .github/scripts/test-install.sh .github/scripts/test-serve.sh .github/scripts/test-container.sh
+        run: shellcheck scripts/*.sh .github/scripts/test-install.sh .github/scripts/test-serve.sh .github/scripts/test-measure.sh .github/scripts/test-container.sh
 
       - name: What serve.sh makes of a call, and whether the examples for the container are the same
         run: .github/scripts/test-serve.sh
@@ -80,6 +82,27 @@ jobs:
           systemd-analyze verify --user "$RUNNER_TEMP/moe.service" 2>&1 | tee "$RUNNER_TEMP/verify.txt"
           if grep -q 'moe.service' "$RUNNER_TEMP/verify.txt"; then exit 1; fi
           test -d "$at/kept"
+
+  measure:
+    name: measure.sh with a stand-in for the server
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build moe-bench
+        run: |
+          version="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          cargo build --locked -p moe-bench
+
+      - name: Both starts, every way to end, and what is in the file
+        run: .github/scripts/test-measure.sh target/debug/moe-bench
 
   install:
     name: install (${{ matrix.name }})
