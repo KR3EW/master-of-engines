@@ -13,9 +13,10 @@ use moe_core::{
     Backend, ConversationState, ImagePoint, ModelDesc, MtpDraft, PassOptions, PassOutput,
     RowRequest, StateImage,
 };
-use moe_engine::SamplerParams;
 use moe_engine::stage::Stage;
 use moe_engine::toy::{ToyBackend, ToyError};
+use moe_engine::{OutputMask, SamplerParams};
+use moe_grammar::{MaskError, TokenMask};
 
 pub const VOCAB: usize = 64;
 /// Tokens of a page on disk.
@@ -74,6 +75,125 @@ fn best(logits: &[f32]) -> u32 {
         }
     }
     b as u32
+}
+
+/// Ends an answer, where masks are in play.
+pub const EOS: u32 = 2;
+/// How far back a text that repeats itself looks.
+const BACK: usize = 150;
+
+/// The logits of a text that repeats itself: mostly what stood there [`BACK`] tokens before.
+fn logits_of(state: u64, back: Option<u32>) -> Vec<f32> {
+    let mut l = logits(state);
+    if let Some(t) = back.filter(|_| !mix(state, 9).is_multiple_of(40)) {
+        l[t as usize] += 100.0;
+    }
+    l
+}
+
+/// Allows a part of the tokens, which depends on all tokens before. In a free stretch nearly all.
+#[derive(Clone)]
+pub struct HashMask(Vec<(u64, bool)>);
+
+pub const ENTER: [u32; 3] = [5, 6, 7];
+pub const LEAVE: [u32; 4] = [8, 9, 10, 11];
+
+pub fn hash_mask(seed: u64, free: bool) -> OutputMask {
+    OutputMask::new(Box::new(HashMask(vec![(seed, free)]))).with_free(free, &ENTER, &LEAVE)
+}
+
+impl HashMask {
+    fn allows(&self, t: u32) -> bool {
+        let (h, free) = *self.0.last().unwrap();
+        let d = mix(h, u64::from(t)) >> 7;
+        if free {
+            !d.is_multiple_of(6)
+        } else {
+            d.is_multiple_of(3) || t == 20 + (h % 30) as u32
+        }
+    }
+}
+
+impl TokenMask for HashMask {
+    fn fill(&mut self, allowed: &mut [u64]) {
+        allowed.fill(0);
+        for t in (0..VOCAB as u32).filter(|t| self.allows(*t)) {
+            allowed[t as usize / 64] |= 1 << (t % 64);
+        }
+    }
+    fn accept(&mut self, token: u32) -> Result<(), MaskError> {
+        if !self.allows(token) {
+            return Err(MaskError::Rejected { token });
+        }
+        let (h, free) = *self.0.last().unwrap();
+        let free = if free {
+            !LEAVE.contains(&token)
+        } else {
+            ENTER.contains(&token)
+        };
+        self.0.push((mix(h ^ 0x55, u64::from(token)), free));
+        Ok(())
+    }
+    fn rollback(&mut self, tokens: usize) -> Result<(), MaskError> {
+        let available = self.0.len() - 1;
+        if tokens > available {
+            return Err(MaskError::Rollback {
+                asked: tokens,
+                available,
+            });
+        }
+        self.0.truncate(available + 1 - tokens);
+        Ok(())
+    }
+    fn may_end(&self) -> bool {
+        self.0.last().unwrap().0.is_multiple_of(50)
+    }
+    fn clone_box(&self) -> Box<dyn TokenMask> {
+        Box::new(self.clone())
+    }
+}
+
+/// The answer without any engine, for texts that repeat themselves, with or without a mask; ends
+/// with [`EOS`] if `ends`.
+pub fn by_hand(
+    prompt: &[u32],
+    n: usize,
+    (params, seed): (&SamplerParams, u64),
+    (echo, ends): (bool, bool),
+    mask: Option<&OutputMask>,
+) -> Vec<u32> {
+    let mut output = mask.map(|m| m.follow(VOCAB, &[EOS]));
+    let mut conv = Conv::default();
+    let (last, read) = prompt.split_last().unwrap();
+    if read.len() >= MIN {
+        conv.read(read);
+    } else {
+        read.iter().for_each(|t| conv.write(*t));
+    }
+    let (mut out, mut t) = (Vec::new(), *last);
+    while out.len() < n {
+        conv.write(t);
+        let at = conv.tokens.len();
+        let back = at.checked_sub(BACK).filter(|_| echo);
+        let l = logits_of(conv.last(), back.map(|i| conv.tokens[i]));
+        t = match &mut output {
+            None => {
+                moe_sample::sample(&l, params, seed, at as u64)
+                    .unwrap()
+                    .token
+            }
+            Some(o) => o.draw(&l, params, seed, at as u64).unwrap().token,
+        };
+        out.push(t);
+        if ends && t == EOS {
+            break;
+        }
+        if let Some(o) = &mut output {
+            o.accept(t).unwrap();
+            o.keep();
+        }
+    }
+    out
 }
 
 /// The answer without any engine: the prompt but its last token is read, the rest written.
@@ -189,6 +309,14 @@ pub struct Machine {
     pub proven: AtomicU64,
     /// Steps left of the work for idle time.
     pub spare: AtomicU64,
+    /// Not 0: texts repeat themselves.
+    pub echo: AtomicU64,
+    /// Requests with a mask, and passes of 32 rows and more.
+    pub masked: AtomicU64,
+    pub blocks: AtomicU64,
+    /// States put in host memory and taken back.
+    pub parked: AtomicU64,
+    pub unparked: AtomicU64,
     /// Conversations the backend holds.
     pub open: AtomicU64,
     /// How often there was no memory, rounds of the proof, and steps in idle time.
@@ -364,6 +492,12 @@ impl Backend for Model {
         self.stage.advance(Duration::from_micros(7000 + rows_us));
         // The state and the position after every row: drafts are trees.
         let mut after: Vec<(u64, u64)> = Vec::new();
+        let echo = self.machine.echo.load(Relaxed) > 0;
+        if rows.len() >= 32 {
+            self.machine.blocks.fetch_add(1, Relaxed);
+        }
+        // The tokens of this pass up to a row.
+        let mut path: Vec<Vec<u32>> = Vec::new();
         for r in rows {
             let c = r.row.conversation;
             self.untouched(c);
@@ -382,7 +516,21 @@ impl Backend for Model {
             self.machine.within_proof(at + 1)?;
             let state = mix(before ^ 0x77, u64::from(r.token));
             after.push((state, at + 1));
-            let logits = logits(state);
+            let logits = if echo {
+                let mut way = r
+                    .row
+                    .parent
+                    .map_or(Vec::new(), |p| path[p as usize].clone());
+                way.push(r.token);
+                let held = &self.conv(c)?.tokens;
+                let back = (held.len() + way.len()).checked_sub(BACK);
+                let back =
+                    back.map(|i| held.get(i).copied().unwrap_or_else(|| way[i - held.len()]));
+                path.push(way);
+                logits_of(state, back)
+            } else {
+                logits(state)
+            };
             out.push_row(&hidden, r.logits.then_some(&logits[..]), None);
             self.pass.push((c, r.token));
         }
@@ -758,6 +906,7 @@ impl Backend for Model {
         let Some(last) = points.last() else {
             return Ok(None);
         };
+        self.machine.parked.fetch_add(1, Relaxed);
         Ok(Some(StateImage {
             tokens: conv.tokens[..last.0].to_vec(),
             points: points
@@ -776,6 +925,7 @@ impl Backend for Model {
         }))
     }
     fn load_image(&mut self, c: u64, image: &StateImage, at: usize) -> Result<bool, Fault> {
+        self.machine.unparked.fetch_add(1, Relaxed);
         let p = &image.points[at];
         let state = p
             .state

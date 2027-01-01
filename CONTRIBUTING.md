@@ -127,8 +127,11 @@ little memory on a clock of its own, in seconds, and the same seed gives the sam
 ```sh
 cargo test -p moe-engine --test interplay                                                        # what the CI runs
 MOE_INTERPLAY_RUNS=20000 cargo test -p moe-engine --test interplay -- --nocapture                # before a release
+MOE_INTERPLAY_WIDER=1 MOE_INTERPLAY_RUNS=20000 cargo test -p moe-engine --test interplay -- --nocapture  # and the wider scenes
 MOE_INTERPLAY_FROM=126 MOE_INTERPLAY_RUNS=1 cargo test -p moe-engine --test interplay -- --nocapture  # one of them again
 ```
+
+A seed of the wider scenes needs `MOE_INTERPLAY_WIDER=1` to be played again.
 
 If you repair something it did not find, take the repair out again and extend the scenes until it does.
 

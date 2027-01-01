@@ -14,6 +14,11 @@
 //! - `MOE_INTERPLAY_RUNS=5000` plays so many runs instead of the few of every test run.
 //! - `MOE_INTERPLAY_FROM=1234` begins with another seed. With `MOE_INTERPLAY_RUNS=1` it is a
 //!   single run again, for example one that was found.
+//! - `MOE_INTERPLAY_WIDER=1` plays these runs in the wider scenes: the same number is another
+//!   scene there, which may also have answers that keep to a form, texts that repeat themselves
+//!   and are copied, states in host memory, a disk that has to keep something free, and another
+//!   [`PassRule`]. Without it the scenes are what they were before there were wider ones. The few
+//!   of every test run are of both.
 
 mod crowd;
 mod first_token;
@@ -26,12 +31,12 @@ use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
-use model::{INST, MIN, Machine, Model, PAGE, Size, VOCAB, cold, mix, sampled};
+use model::{EOS, INST, MIN, Machine, Model, PAGE, Size, VOCAB, by_hand, cold, hash_mask, mix};
 use moe_engine::shelf::{Keep, ShelfConfig};
 use moe_engine::stage::Stage;
 use moe_engine::{
-    DiskOptions, Engine, EngineConfig, Event, ExactReuse, Finish, Generation, HOLD_ALL, Policy,
-    Priority, Request, SamplerParams, Summary, UnderWay,
+    CopyConfig, DiskOptions, Engine, EngineConfig, Event, ExactReuse, Finish, Generation, HOLD_ALL,
+    OutputMask, PassRule, Policy, Priority, Request, SamplerParams, Summary, UnderWay,
 };
 
 /// Seeds of the test as it is, from 0 on.
@@ -41,6 +46,11 @@ const RUNS: u64 = 300;
 const FOUND: [u64; 12] = [
     406, 419, 609, 710, 827, 1106, 1578, 3143, 3535, 4477, 13174, 701978,
 ];
+/// The same of the wider scenes.
+const WIDER_RUNS: u64 = 120;
+const WIDER_FOUND: [u64; 1] = [603915];
+/// So many counters at the end of [`used`] are of the wider scenes alone.
+const WIDER_USED: usize = 5;
 /// How long a request may wait without an event, on the clock of the stage. All others together
 /// are done sooner.
 const PATIENCE: Duration = Duration::from_secs(600);
@@ -158,10 +168,22 @@ struct Scene {
     pauses: bool,
     /// Some requests end with a stop sequence, and some are drawn.
     own_way: bool,
+    /// One of the wider scenes: what follows is drawn for these only.
+    wider: bool,
+    /// Some answers have a mask, and all end with [`EOS`].
+    masks: bool,
+    /// Texts repeat themselves, and chains of them are copied, in blocks of so many rows.
+    echo: bool,
+    copy_blocks: usize,
+    /// [`EngineConfig::max_parked_bytes`].
+    park: u64,
+    /// The disk has less free than it has to keep.
+    keep_free: bool,
+    rule: PassRule,
 }
 
 impl Scene {
-    fn new(seed: u64) -> Scene {
+    fn new(seed: u64, wider: bool) -> Scene {
         let mut r = Rng(seed.wrapping_mul(0x1_0001));
         let users = r.of(&[1, 2, 2, 3, 4, 4, 8]);
         let longest = r.of(&[600, 1500, 3000]);
@@ -216,7 +238,17 @@ impl Scene {
             own_way: r.one_in(2),
             pauses: r.one_in(3),
             separate: r.one_in(2),
+            wider,
+            masks: false,
+            echo: false,
+            copy_blocks: 0,
+            park: 0,
+            keep_free: false,
+            rule: PassRule::Limits,
         };
+        if wider {
+            scene.widen(seed);
+        }
         if r.one_in(3) {
             // Much room, and a machine that needs it now and then: what is on disk is fetched again,
             // also ahead of its turn.
@@ -225,6 +257,34 @@ impl Scene {
             scene.clients = scene.clients.max(scene.users + 2);
         }
         scene
+    }
+
+    /// From a stream of its own: everything else is drawn as without it.
+    fn widen(&mut self, seed: u64) {
+        let mut q = Rng(mix(seed, 0x5EED_0032));
+        self.masks = q.one_in(2);
+        self.echo = q.one_in(2);
+        self.copy_blocks = q.of(&[0, 32, 64, 128]);
+        self.park = q.of(&[0, 0, 1 << 18, (1 << 24) + 1]);
+        self.keep_free = q.one_in(2);
+        if q.one_in(4) {
+            // More to fetch ahead: many conversations, and memory for some of them.
+            self.users = q.of(&[1, 1, 2]);
+            self.clients = self.users + 4;
+            self.turns = 5;
+            self.rounds = false;
+            self.room = self.longest * 4 + 4000 + q.below(4000);
+            self.token_us = 700;
+            (self.disk, self.disk_bytes) = (q.of(&[Disk::Good, Disk::Good, Disk::Slow]), 1 << 30);
+            (self.disk_ms, self.ahead, self.pressure) = (300, true, q.one_in(2));
+            (self.no_memory, self.park) = (false, 0);
+        }
+        self.rule = q.of(&[PassRule::Count, PassRule::Limits, PassRule::Cost]);
+        if self.park > 0 {
+            // What goes for want of memory is not put away: it has to be the number of places.
+            self.room *= 8;
+            self.clients = self.clients.max(self.users + 3);
+        }
     }
 
     /// Tokens there is room for whatever other programs take.
@@ -259,7 +319,11 @@ impl Scene {
                     Disk::Full => 40_000,
                     _ => 1 << 40,
                 },
-                keep_free: 0,
+                keep_free: match self.disk {
+                    _ if !self.wider => 0,
+                    Disk::Full if self.keep_free => u64::MAX / 2,
+                    _ => 1,
+                },
                 page: PAGE,
                 origin: "test".into(),
             },
@@ -276,7 +340,11 @@ impl Scene {
             prefill_chunk: self.chunk,
             context_length: 49_152,
             max_active: self.users,
-            max_held: HOLD_ALL,
+            max_held: if self.park > 0 {
+                self.users + 1 + self.park as usize % 3
+            } else {
+                HOLD_ALL
+            },
             max_rows_per_pass: 8,
             serial_prompts: true,
             conversations_per_pass: 4,
@@ -292,6 +360,19 @@ impl Scene {
             separate_keys: self.separate,
             long_answer_after: Duration::from_millis(self.long_after_ms),
             disk,
+            eos: if self.masks { vec![EOS] } else { Vec::new() },
+            copy: if self.echo {
+                CopyConfig {
+                    max_rows: 4,
+                    wide_rows: 8,
+                    blocks: self.copy_blocks,
+                    ..CopyConfig::default()
+                }
+            } else {
+                CopyConfig::default()
+            },
+            max_parked_bytes: self.park,
+            pass_rule: self.rule,
             ..EngineConfig::default()
         };
         let model = Model::new(size, machine.clone(), stage.clone());
@@ -329,6 +410,7 @@ struct Open {
     stop: Option<u32>,
     sampler: SamplerParams,
     seed: u64,
+    mask: Option<OutputMask>,
     got: Vec<u32>,
     heard: Duration,
 }
@@ -392,8 +474,8 @@ struct Play {
 }
 
 impl Play {
-    fn new(seed: u64, stage: Arc<Stage>) -> Play {
-        let scene = Scene::new(seed);
+    fn new(seed: u64, wider: bool, stage: Arc<Stage>) -> Play {
+        let scene = Scene::new(seed, wider);
         let clients = (0..scene.clients as u64).map(|i| {
             let mut rng = Rng(mix(seed, i));
             Client {
@@ -567,11 +649,15 @@ impl Play {
         let (tokens, max) = (open.got.len(), open.max);
         let need = c.prompt.len() as u64 + u64::from(max) + 64;
         let fits = need <= self.scene.sure();
-        let greedy = open.sampler.temperature == 0.0;
-        let want = match greedy {
-            true => cold(&c.prompt, tokens),
-            false => sampled(&c.prompt, tokens, &open.sampler, open.seed),
-        };
+        let how = (&open.sampler, open.seed);
+        let ends = self.scene.masks;
+        let want = by_hand(
+            &c.prompt,
+            tokens,
+            how,
+            (self.scene.echo, ends),
+            open.mask.as_ref(),
+        );
         let mut wrong = Vec::new();
         // What it was spared of its prompt tells what others have asked. One that was set back
         // finds what it has read itself.
@@ -614,6 +700,7 @@ impl Play {
                 wrong.push(("cut off", format!("{tokens} of {max} tokens")));
             }
             Some(Finish::Length) => {}
+            Some(Finish::Eos) if ends && open.got.last() == Some(&EOS) => {}
             Some(Finish::Cancelled) if left => {}
             Some(Finish::Error(_)) if self.stopped.is_some() => {}
             Some(Finish::Error(m))
@@ -806,6 +893,16 @@ impl Play {
                 c.prompt.len()
             );
             self.requests += 1;
+            let drawn = mix(self.seed ^ 0x3A5C, self.requests);
+            let mask = (self.scene.masks && drawn.is_multiple_of(3))
+                .then(|| hash_mask(drawn, drawn >> 9 & 1 == 1));
+            let masked = u64::from(mask.is_some());
+            self.machine.masked.fetch_add(masked, Relaxed);
+            let request = Request {
+                mask: mask.clone(),
+                ..request
+            };
+            let what = format!("{what}, mask {}", mask.is_some());
             match engine.generate(request) {
                 Ok(answer) => {
                     c.open = Some(Open {
@@ -822,6 +919,7 @@ impl Play {
                         stop,
                         sampler,
                         seed: seed.unwrap_or(5),
+                        mask,
                         got: Vec::new(),
                         heard: now,
                     });
@@ -961,6 +1059,13 @@ fn used(t: &moe_engine::EngineStats, machine: &Machine) -> Used {
         ("drafts for several", t.mtp_groups),
         ("drafts accepted", t.accepted_draft_rows),
         ("continued", t.cache_hits),
+        ("openings right", t.openings.accepted),
+        // [`WIDER_USED`]
+        ("answers in a form", machine.masked.load(Relaxed)),
+        ("passes with a block", machine.blocks.load(Relaxed)),
+        ("copied rows right", t.copied.accepted),
+        ("put in host memory", machine.parked.load(Relaxed)),
+        ("back from host memory", machine.unparked.load(Relaxed)),
     ]
 }
 
@@ -973,18 +1078,19 @@ fn add(to: &mut Used, more: Used) {
 }
 
 /// Plays the run of a seed. `name` tells runs apart that go on at the same time.
-fn run(seed: u64, name: &str) -> Seen {
+fn run(seed: u64, wider: bool, name: &str) -> Seen {
     let stage = Arc::new(Stage::default());
-    let play = Arc::new(Mutex::new(Play::new(seed, stage.clone())));
+    let play = Arc::new(Mutex::new(Play::new(seed, wider, stage.clone())));
     let id = std::process::id();
-    let dir = Dir(std::env::temp_dir().join(format!("moe-interplay-{name}-{seed}-{id}")));
+    let dir = Dir(std::env::temp_dir().join(format!("moe-interplay-{name}-{wider}-{seed}-{id}")));
     let _ = std::fs::remove_dir_all(&dir.0);
-    let scene = Scene::new(seed);
+    let scene = Scene::new(seed, wider);
     let mut all = Used::new();
     for part in 0..=scene.restarts {
         let machine = Arc::new(Machine::default());
         machine.proven.store(scene.proven, Relaxed);
         machine.spare.store(scene.spare, Relaxed);
+        machine.echo.store(scene.echo.into(), Relaxed);
         {
             let mut p = play.lock().unwrap();
             p.machine = machine.clone();
@@ -1008,7 +1114,7 @@ fn run(seed: u64, name: &str) -> Seen {
         });
         let started = Arc::new(scene.engine(&dir.0, &machine, &stage));
         let _ = engine.set(Arc::downgrade(&started));
-        wait_for_the_end(seed, &machine, &rounds);
+        wait_for_the_end(&scene, seed, &machine, &rounds);
         started.shutdown();
         let t = started.stats();
         add(&mut all, used(&t, &machine));
@@ -1054,7 +1160,7 @@ fn run(seed: u64, name: &str) -> Seen {
 
 /// Waits until the worker has ended. It never waits for real time, so if it makes no round for
 /// very long it is stuck, and nothing in this process can end it.
-fn wait_for_the_end(seed: u64, machine: &Machine, rounds: &AtomicU64) {
+fn wait_for_the_end(scene: &Scene, seed: u64, machine: &Machine, rounds: &AtomicU64) {
     let (mut seen, mut since) = (0, std::time::Instant::now());
     while machine.gone.load(Relaxed) == 0 {
         std::thread::sleep(Duration::from_micros(200));
@@ -1062,10 +1168,7 @@ fn wait_for_the_end(seed: u64, machine: &Machine, rounds: &AtomicU64) {
         if now != seen {
             (seen, since) = (now, std::time::Instant::now());
         } else if since.elapsed() > STUCK {
-            eprintln!(
-                "stuck: no round of the worker for {STUCK:?}\n    seed {seed}: {:?}",
-                Scene::new(seed)
-            );
+            eprintln!("stuck: no round of the worker for {STUCK:?}\n    seed {seed}: {scene:?}");
             std::process::exit(101);
         }
     }
@@ -1082,20 +1185,25 @@ fn number(name: &str, otherwise: u64) -> u64 {
 fn everything_at_once_keeps_every_answer() {
     let from = number("MOE_INTERPLAY_FROM", 0);
     let runs = number("MOE_INTERPLAY_RUNS", 0);
-    let seeds: Vec<u64> = match runs {
-        0 => (from..from + RUNS).chain(FOUND).collect(),
-        n => (from..from + n).collect(),
+    let wider = number("MOE_INTERPLAY_WIDER", 0) > 0;
+    let seeds: Vec<(u64, bool)> = match runs {
+        0 => {
+            let old = (from..from + RUNS).chain(FOUND).map(|n| (n, false));
+            let more = (from..from + WIDER_RUNS).chain(WIDER_FOUND);
+            old.chain(more.map(|n| (n, true))).collect()
+        }
+        n => (from..from + n).map(|n| (n, wider)).collect(),
     };
     let next = AtomicUsize::new(0);
-    let all = Mutex::new((Vec::new(), 0, Used::new()));
+    let all = Mutex::new((Vec::new(), 0, Used::new(), 0u64));
     std::thread::scope(|scope| {
         for _ in 0..2 {
             scope.spawn(|| {
                 loop {
-                    let Some(&seed) = seeds.get(next.fetch_add(1, Relaxed)) else {
+                    let Some(&(seed, wider)) = seeds.get(next.fetch_add(1, Relaxed)) else {
                         return;
                     };
-                    let seen = run(seed, "all");
+                    let seen = run(seed, wider, "all");
                     for f in &seen.found {
                         println!("{f}");
                     }
@@ -1103,13 +1211,14 @@ fn everything_at_once_keeps_every_answer() {
                     all.0.extend(seen.found);
                     all.1 += seen.requests;
                     add(&mut all.2, seen.used);
+                    all.3 = all.3.wrapping_add(mix(seed, seen.trace));
                 }
             });
         }
     });
-    let (found, requests, used) = all.into_inner().unwrap();
+    let (found, requests, used, trace) = all.into_inner().unwrap();
     println!(
-        "{} runs from seed {from}: {requests} requests, {used:?}",
+        "{} runs from seed {from}: {requests} requests, trace {trace:016x}, {used:?}",
         seeds.len()
     );
     let mut kinds: HashMap<&str, u32> = HashMap::new();
@@ -1117,7 +1226,8 @@ fn everything_at_once_keeps_every_answer() {
         *kinds.entry(f.split(':').next().unwrap_or(f)).or_default() += 1;
     }
     assert!(found.is_empty(), "{kinds:?}, first:\n{}", found[0]);
-    let never: Vec<_> = used.iter().filter(|u| u.1 == 0).collect();
+    let tested = used.len() - if runs == 0 || wider { 0 } else { WIDER_USED };
+    let never: Vec<_> = used[..tested].iter().filter(|u| u.1 == 0).collect();
     // A few runs may do without.
     assert!(
         (1..RUNS).contains(&runs) || never.is_empty(),
@@ -1128,8 +1238,12 @@ fn everything_at_once_keeps_every_answer() {
 /// Without this a finding could not be looked at.
 #[test]
 fn the_same_seed_is_the_same_run() {
-    for seed in 0..40 {
-        let [a, b] = ["one", "two"].map(|name| run(seed, name));
-        assert_eq!((a.trace, a.requests), (b.trace, b.requests), "seed {seed}");
+    for (seed, wider) in (0..40)
+        .map(|n| (n, false))
+        .chain((0..20).map(|n| (n, true)))
+    {
+        let [a, b] = ["one", "two"].map(|name| run(seed, wider, name));
+        let (a, b) = ((a.trace, a.requests), (b.trace, b.requests));
+        assert_eq!(a, b, "seed {seed}, wider: {wider}");
     }
 }
