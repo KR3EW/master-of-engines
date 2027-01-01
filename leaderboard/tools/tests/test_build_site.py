@@ -795,7 +795,7 @@ class Charts(SiteCase):
         self.assertEqual(len(rows), 10)  # headings, separator, eight tasks
         speed = self.texts["docs/comparison.md"].split("## Speed\n", 1)[1]
         actual = speed.split("\n## ", 1)[0].splitlines()
-        for prefix in ("| | MoE", "| Writing, one user", "| Writing prose after", "| Writing code after", "| Editing a file", "| Reading 8k tokens",
+        for prefix in ("| | MoE", "| Writing, one user", "| Reasoning before prose", "| Reasoning before code", "| Editing a file", "| Reading 8k tokens",
                        "| 4 users, together", "| 8 users, together", "| First word of a chat"):
             # The charts omit Super Roc, the last column in the full comparison.
             row, = (line for line in actual if line.startswith(prefix))
@@ -1114,8 +1114,8 @@ class Show(Charts):
 
     def test_newer_versions_start_from_a_measured_value(self):
         self.refused("docs/comparison.md", "| 67.8 | **71.4** | 63.5 ‡ | 67.1 | 61.4 |", "| 67.8 | **71.4** | 63.5 ‡ | 67.1 | – |", "no measured one")
-        self.refused("docs/comparison.md", "| 73 | 76 to 81 |", "| 73 | 81 to 76 |", "runs backwards")
-        self.refused("docs/comparison.md", "| 73 | 76 to 81 |", "| 73 | much |", "is no value")
+        self.refused("docs/comparison.md", "| 73 | 81 to 84 |", "| 73 | 84 to 81 |", "runs backwards")
+        self.refused("docs/comparison.md", "| 73 | 81 to 84 |", "| 73 | much |", "is no value")
 
     def test_the_feel_has_the_rates_of_the_forecast(self):
         feel = self.data()["feel"]

@@ -26,8 +26,8 @@ winner.
 | Writing, one user (mean of five tasks) | – | 77.6 | **79.7** | 76.9 ‡ | 76.3 | 68.6 | 53.8 | 78.0 |
 | Writing a short answer | – | **91.0** | 83.1 | 108.8 ‡ | 80.7 | 73.4 | 59.5 | 83.8 |
 | Writing a long answer | **≈ 82 (+8 %)** | 75.9 | 80.9 | 73.4 ‡ | 74.8 | 68.8 | 56.2 | 78.8 |
-| Writing prose after 18k tokens | – | 67.8 | **71.4** | 63.5 ‡ | 67.1 | 61.4 | 48.0 | 71.3 |
-| Writing code after 18k tokens | – | 73.0 | **79.7** | 68.9 ‡ | 77.4 | 69.6 | 50.9 | 77.3 |
+| Reasoning before prose, after 18k tokens | – | 67.8 | **71.4** | 63.5 ‡ | 67.1 | 61.4 | 48.0 | 71.3 |
+| Reasoning before code, after 18k tokens | – | 73.0 | **79.7** | 68.9 ‡ | 77.4 | 69.6 | 50.9 | 77.3 |
 | Copying a text | – | 111.0 | 96.5 | 98.6 | **114.9** | 101.6 | 68.4 | 86.6 |
 | Editing a file | ≈ 140 (+10 %) | 126.7 | 107.0 | 128.7 | **159.8** | 141.9 | 76.5 | 95.6 |
 | Reading 512 tokens | – | 831 | 816 | 863 | **1,586** | 1,150 | 915 | 1,010 |
@@ -61,10 +61,15 @@ five runs. Its 1,000 ms ‡ is the time to the end of the request, not a time to
 Start times include loading the model and waiting for the first text (for faf, the end of the request without
 text). The MoE range excludes a separate diagnostic run under CPU load that took 465 seconds.
 
+With several users we count from the first text of the first user. Crucible holds the first texts back until all prompts are read, which helps it in
+this row: over the whole round, from sending to the end, it was 8 % ahead of MoE 0.1.2 with four users and 13 % with eight, Loom 39 % with four.
+
 Loom was measured with up to four users.
 
-The rows "after 18k tokens" ask for prose or code at the end of a long prompt. The answers were cut at 600 tokens, so most of what
-was written is reasoning, for every engine.
+The two rows "after 18k tokens" ask for prose or for code at the end of a long prompt, and the answers were cut at 600 tokens. **What was
+measured there is reasoning, not prose or code:** 599 of the 600 tokens with MoE, Crucible, Gufo and libosmos, and 534 with faf, which ends the
+reasoning itself (‡). Loom and Super Roc do not report it. Until January 1, 2027 these rows were called "writing prose" and "writing code". All engines had the same task, so the comparison holds, but it does not say how fast any of
+them writes the code itself. The next one will have tasks for that.
 
 ## Newer versions: calculated, not measured
 
@@ -73,43 +78,55 @@ today we multiply our own measurement by the gain that was reported since. State
 
 | | MoE 0.3.1 | Crucible 0.63.0 | faf 3.0.0 | Loom 0.3.0 | Gufo 0.46.0 | libosmos 0.39.3 |
 |---|---:|---:|---:|---:|---:|---:|
-| Writing prose after 18k tokens | 73 | 76 to 81 | 83 | 67.1 | 84 | 63 |
-| Writing code after 18k tokens | 79 | 101 to 107 | 90 | 77.4 | 95 | 67 |
+| Reasoning before prose, after 18k tokens | 73 | 81 to 84 | 80 to 83 | 67.1 | 84 | 63 |
+| Reasoning before code, after 18k tokens | 79 | 90 to 94 | 86 to 90 | 77.4 | 95 | 67 |
 | Editing a file | 147 to 191 | 107.0 § | 128.7 § | 159.8 | 141.9 § | 76.5 § |
 | Reading 8k tokens | 1,710 to 1,860 | 2,260 to 2,290 | 1,630 § | 2,388 | 2,140 | 1,763 § |
-| Reading 18k tokens | 1,660 | 2,450 to 2,490 | 2,230 | 2,396 | 2,200 | 1,780 § |
-| 4 users, together | 143 to 146 | up to 199 | 180 | 163.6 | 108.4 § | 112 to 128 |
-| 8 users, together | 169 to 178 | up to 232 | 182 | – | 135.6 § | 125 to 144 |
+| Reading 18k tokens | 1,660 | 2,450 to 2,490 | 2,230 | 2,396 | 2,120 to 2,180 | 1,780 § |
+| 4 users, together | 143 to 146 | 187 to 188 | 180 | 163.6 | 108.4 § | 112 to 128 |
+| 8 users, together | 169 to 178 | 225 to 226 | 195 | – | 135.6 § | 125 to 144 |
 
 § An older version, as measured on December 23: nobody reported a gain we can use for this task. The newest one is probably faster.
 "–" means never measured.
 
+**Our own values are calculated, and such calculations of ours have often been too friendly.** We compared 54 older ones with what the device
+showed later: in 25 the device gave between two thirds and one and a half times the calculated gain, and the median was 77 %. So rather expect
+less.
+
 **MoE is still not the fastest engine.** Against the version we measured, 0.3.1 should write about 8 % faster, edit files 16 to 51 %, and
-serve four people 20 to 23 % and eight people 38 to 46 % faster. The others gained too, so for prose and code it is behind most of them.
+serve four people 20 to 23 % and eight people 38 to 46 % faster. The others gained too, so with one user most of them
+write faster.
 Closest to the front is editing a file: Loom lies within our range. Loom is the only engine with the same version as then, so its values
 are measured.
 
 Where each gain comes from:
 
-- **MoE 0.3.1:** the gain of 0.2.0 on a long answer that we measured (7.6 %), used for prose and code alike, and the gain of 0.2.0
+- **MoE 0.3.1:** the gain of 0.2.0 on a long answer that we measured (7.6 %), used for both rows of reasoning, and the gain of 0.2.0
   for reading 18k tokens. The other rows are the [expected speed](expected-speed.md) with the best switches: the lower value with the same
   tokens, the upper one with switches that can change single tokens. `scripts/serve.sh` turns nearly all of them on. For reading, the lower
   value is the case that no switch helps. Nothing new since 0.2.2 has run on a device.
-- **Crucible:** a third party, [strix.jreb.nl](https://strix.jreb.nl/), measured 0.51.2 and 0.63.0 on one machine of the same kind: prose
-  6 to 13 % faster, code 27 to 34 %, reading 30 to 35 %, four users 30 %. For writing and four users we apply that to our value of 0.52.0,
-  which already had a part of it, so those values are rather too high. For reading we use our own value of 0.51.2.
-  It did not measure eight users; there we use the gain with four.
-- **faf:** its release notes of [2.2.0](https://github.com/Cheblan/faf/releases/tag/2.2.0),
-  [2.3.0](https://github.com/Cheblan/faf/releases/tag/2.3.0) and [3.0.0](https://github.com/Cheblan/faf/releases/tag/3.0.0): one user
-  31 % faster than 2.1.0, reading 16k tokens 36 % faster than 2.2.0, four users 39 % and
-  eight 23 % faster than 2.2.0. What 2.2.0 gained for several users is not named. Our own values have the side effect marked ‡ above.
+- **Crucible:** the gain of 0.53.0 in the project's own [paired test](https://github.com/jaedync/crucible-strix-halo/pull/309), same prompts and
+  settings before and after: 13 to 14 % for one user, 22 to 23 % for four and 26 to 27 % for eight, applied to our value of 0.52.0. The upper value for
+  reasoning adds 3.7 % for another weight package. What later versions gained for writing is not separately measured. Reading: a third
+  party, [strix.jreb.nl](https://strix.jreb.nl/), measured 0.51.2 and 0.63.0 on one machine of the same kind, 30 to 35 % faster; we apply that
+  to our own value of 0.51.2.
+- **faf**, with the package `speedy`: its release notes of [2.2.0](https://github.com/Cheblan/faf/releases/tag/2.2.0),
+  [2.3.0](https://github.com/Cheblan/faf/releases/tag/2.3.0) and [3.0.0](https://github.com/Cheblan/faf/releases/tag/3.0.0) and the results
+  published with them: one user 31 % faster than 2.1.0, reading 16k tokens 36 % faster than 2.2.0, four users 40 % and eight 33 % faster than
+  2.2.0. What 2.2.0 gained for several users is not named. Our own values have the side effect marked ‡ above; the lower values for
+  reasoning leave the inserted sentence out.
 - **Gufo:** its release notes of [0.45.0](https://github.com/gufo-org/gufo/releases/tag/v0.45.0) and
-  [0.46.0](https://github.com/gufo-org/gufo/releases/tag/v0.46.0): writing after 16k tokens 37 % faster together, reading 23 to 24 %.
-  For eight users it reports 90 % more, but all of them send the same prompt, so we do not carry that over.
+  [0.46.0](https://github.com/gufo-org/gufo/releases/tag/v0.46.0): writing after 16k tokens 37 % faster together. For reading after 16k
+  tokens we take 20 to 23 %, the gain between two runs on the same machine; the notes compare two different ones. For eight users it reports
+  90 % more, but all of them send the same prompt, so we do not carry that over.
 - **libosmos:** its release notes of [0.37.2](https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.2) (one user 19.5 %, four users
   5.8 %) and [0.38.3](https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.38.3) (about 10 % for one user; 14 % for four and
   15 % for eight, but with other weights, hence the ranges). No gain for reading is named.
 - **Super Roc** is left out: it skips part of the model's work.
+
+**Corrected on January 1, 2027.** This table said 101 to 107 for Crucible and reasoning before code, and up to 199 and 232 for four and eight users. Those
+came from two runs in which the versions had not written the same text: the newer one ended its reasoning after 96 of 128 tokens in every
+run. The row for prose was 76 to 81. faf with eight users was 182, which left out the gain of 3.0.0, and Gufo 2,200 for reading 18k tokens.
 
 These gains were reported on other texts, often with more power, and with settings we have not checked. A real measurement of all of
 them, on one machine, comes as soon as we have one again.
