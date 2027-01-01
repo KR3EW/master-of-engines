@@ -1374,6 +1374,48 @@ async fn limits_answer_with_413_429_and_503() {
     assert_eq!(stats["chat_completed_total"], 1);
 }
 
+/// With a long queue time a client often gives up first. Its place in the queue must not stay taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_hangs_up_in_the_queue_leaves_it() {
+    let config = Config {
+        max_concurrent: 1,
+        max_queue: 1,
+        queue_timeout: Duration::from_secs(3600),
+        ..test_config()
+    };
+    let slow = ToyScript {
+        prompt_delay: Duration::from_secs(600),
+        ..say("ok")
+    };
+    let server = start_with(slow, config, capabilities(), Arc::new(ToyCodec)).await;
+    let open = || async {
+        let body = with(user("x"), json!({"stream": true})).to_string();
+        let path = "/v1/chat/completions";
+        server.open("POST", path, &[], body.as_bytes()).await
+    };
+    let queued = |want: u64| {
+        let server = &server;
+        async move {
+            let begun = Instant::now();
+            while server.get("/health").await.json()["requests"]["queued"] != want {
+                assert!(begun.elapsed() < Duration::from_secs(20), "never {want}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    let _first = open().await;
+    while server.engine.counters().started.load(Ordering::SeqCst) < 1 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for _ in 0..2 {
+        let waiting = open().await;
+        queued(1).await;
+        drop(waiting);
+        queued(0).await;
+    }
+    assert_eq!(server.engine.counters().started.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_requests_all_complete() {
     let config = Config {

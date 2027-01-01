@@ -6,6 +6,11 @@
   100 GB and at most half of what is free, at most 200 GB written per day. It is off unless you name it, because the text of
   conversations is then written, encrypted. `--clear-disk` removes it all. For the container there is `container/disk.yaml`.
   None of this has run on a device.
+- With `--disk` a request waits up to an hour for its turn and not 60 seconds (`MOE_QUEUE_TIMEOUT_S`), because with long conversations
+  those before it can take many minutes. A value you have set wins, and `--unit` now writes it into the service. Your client
+  [has to wait as long](docs/server.md#limits-and-the-queue). Without `--disk` nothing changes.
+- [Computed on a CPU](docs/accuracy.md#conversations-kept-in-f16-or-fp8-computed-on-a-cpu-not-confirmed-on-the-device): what
+  `--conversation-format f16` and `fp8` cost in accuracy, in three texts of up to 95,684 tokens. The default stays `f32`.
 - `moe serve --disk-keep-free SIZE` leaves so much of the disk free, whoever fills it. Off by default.
 - A directory for `--disk-dir` that others can open or that cannot be written to is refused before the model is loaded. Until now
   that was said after minutes of loading.
@@ -36,6 +41,8 @@
 - `prefill.even_rows` now also goes with `--accuracy close`, with every pair of expert kernels and with every
   combination of `pdense_wide`, `attn_merged` and `gdp_fold` the profile accepts. Before, `close` refused it and the others had no
   kernels for it in the cache. Without a profile there is `--prefill-even-rows`. Off by default, the same bits, speed not measured.
+  `scripts/serve.sh` turns it on with `--accuracy close` too, as it does with the other weights. By a calculation reading prompts takes
+  up to about 12 % longer with it; `--switches-off` leaves it out.
 - `write.fast.weight_loads` = `stream` marks the loads of the weights of the write path as not needed again soon. Mesa 26.3.2 and
   26.3.3 then keep them from staying in the inner caches of the GPU, but not in its memory-side cache of 32 MB; that takes a later
   Mesa. The same bits. Off by default, speed not measured; with eight rows it may be slower. The kernels
@@ -45,9 +52,11 @@
   far a guess was right. No text of others is given out either way. Off by default.
 - `moe serve --grow-context --open-at 24576` serves conversations up to that length before the longer ones are proven, which took
   about a minute of the start in old measurements. Off by default, not measured in this version.
+- `moe rehearse --memory` counts what a start asks the device for and compares it with the memory plan, without a device.
 - Use the kernel cache for this build. The list of kernels has changed.
 
-Fixed, all of it also in 0.3.1:
+Fixed. All of it is also in 0.3.1, and since 0.2.1-rc.1 where a line does not name another version. That is read from the code of each
+version, not tried with it.
 
 - With `--disk-keep restarts`, conversations saved with other weights went on with the new ones if the files had the same names
   and sizes, and so did those saved with a recipe file that was edited since. The answers could be wrong.
@@ -61,12 +70,12 @@ Fixed, all of it also in 0.3.1:
   pushed out all others, a read error that passes deleted good files, and what was refused once was never tried again. With
   `--disk-keep restarts` an interrupted start could leave an empty key file, and a power cut pages without their end.
 - `moe generate` and programs without a guard took a healthy device for a lost one if several submissions together took longer
-  than `--fence-timeout`, and did not notice a single submission above the limit.
+  than `--fence-timeout`, and did not notice a single submission above the limit. In all versions before.
 - With `--grow-context`, `moe serve` ended with "safety stop" when memory was short for a moment. Now a finished conversation gives
   up its place, or the request waits.
 - With `--disk-dir`, a conversation that had to come from disk could wait 20 seconds while the server had idle work to do, and beside
-  a long prompt it was not fetched at all.
-- With `--open-at` and two or more users, a request that overtook others could end the server.
+  a long prompt it was not fetched at all (since 0.2.4).
+- With `--open-at` and two or more users, a request that overtook others could end the server. Since 0.2.4.
 - With several users: whoever leaves the queue no longer blocks those behind, a prompt that waits for the disk no longer holds up the
   answers of others, and a paused background answer no longer takes memory promised to someone else.
 - `moe tune` took a damaged file of results for an empty one and lost all measurements, among them which switch had ended the
@@ -76,27 +85,47 @@ Fixed, all of it also in 0.3.1:
   further, and old weights then ran together with new ones. A small file beside them now says what they were made from. After a
   copy of the model the first start reads about 7 GB once more to compare, and says so.
 - `moe tune` measured with the unpacked weights if packing failed, and `moe logits` went on with another model of the same size
-  after an interruption. Both now notice.
+  after an interruption. Both now notice. Since 0.2.6.
 - The cache for packed weights was too small for all three accuracies: the third one silently removed the first. It now holds
-  11 GB, 12.5 GB with the file for `--head-screen`, and names what it removes.
+  11 GB, 12.5 GB with the file for `--head-screen`, and names what it removes. Since 0.2.6, which brought the third.
 - `--plan-only` said that `near` and `close` do not fit where the server starts with `fast`. The plan now names the weights.
+  Since 0.2.6.
 - `moe tune` checks the matrix instruction with rows a multiple of 16 bytes apart. The old check broke the rule of Vulkan
   it relies on (VUID 08986), so a correct driver could have failed it.
 - `moe kernels` and the tests refuse a new kernel that breaks this rule and has no twin that keeps it. In 0.3.1, 148 of
-  the 1,671 kernels break it; the built-in profile uses 30 of them to read prompts. Generating text uses none.
+  the 1,671 kernels break it; the built-in profile uses 30 of them to read prompts. Generating text uses none. Versions
+  up to 0.2.0 have such kernels too.
 - The memory plan with `--grow-context` was 1.3 to about 10 GB too small: the start was let in, loaded the model, and could end in
   the warm-up for want of memory. With `--prompt-weights original` a check counted 6.8 GB twice and could refuse a start that
-  fits. `--keep-free` above 16 GB and `--park-bytes` now count from the beginning.
+  fits (since 0.2.2). `--keep-free` above 16 GB and `--park-bytes` now count from the beginning.
 - With `--grow-context` and little memory, long prompts were let in without room for their buffers. Their answers ended with an
   error. Now they wait, or are refused at once.
-- One request with very many small values, tool calls or keys could take gigabytes of memory or hold up all others.
+- One request with very many small values, tool calls or keys could take gigabytes of memory or hold up all others. In all versions
+  before. Now a body may have 262,144 JSON values (400 `too_many_values`), large bodies that arrive together wait for room and get 503
+  if there is none in time, and `X-MoE-Adjusted` names at most eight messages that were left out. Files of a model with sizes no model
+  has are refused when they are read.
 - A tool call with a name no function can have is now text. Before, it came back with the next turn and the conversation was
-  refused from then on.
+  refused from then on. In all versions before.
 - Messages that client libraries build from a stream are accepted when they come back (`parsed`, `parsed_arguments`, `null`).
+  All versions before refused them.
 - With `--disk-dir`, a conversation that waited more than 30 seconds for memory is now fetched from disk. Before, the
-  server took that wait for a disk that hangs and read the whole conversation again. The answers were right either way.
+  server took that wait for a disk that hangs and read the whole conversation again. The answers were right either way. Since 0.2.4.
 - With `--copy-blocks`, a copied chain that reaches a picture stays within the usual write width; with `--max-pass-rows` from 8 to
-  30 the answer could end with an error there. Block times no longer affect the price of drafts.
+  30 the answer could end with an error there (since 0.3.0 at the latest). Block times no longer affect the price of drafts.
+- With `--copy-blocks --grow-context` and little memory, a copied chain could be let in without room for it, or fail when only its
+  first rows were right. The answer ended with an error.
+- Without `--grow-context`, every draft failed whose steps did not fit into one submission. They now run one by one.
+- With `join`, drafts and passes stayed apart until the next start once a draft had reached the length proven so far.
+- With `--disk-dir`, a file left by a start that was killed could stop the next one where every start has the same process number, as in
+  a container. Parts of a conversation that was gone on with while it was saved were written twice.
+- Packing weights in a container could fail on a leftover of an earlier start and remove the file of another one. `moe generate`,
+  `moe logits` and `moe tune` packed with too little free memory, which `moe prepare` and the server refuse.
+- `moe tune` could take a jump of the clock for a gain, and keep two switches together that were slower than one of them alone.
+- When waiting for the device failed for want of memory, the error said that there was no room, although the device was lost.
+- With `--background auto`, a request could report the `cached_tokens` of another one that had been interrupted and left.
+- Each time the driver refused one of the buffers for conversations above 131,072 tokens, those made before it were lost until the end
+  of the program.
+- The file of `--head-screen`, 0.5 GB, stayed in the memory of the server after it was on the device. Since 0.2.0.
 
 ## 0.3.1
 

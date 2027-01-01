@@ -32,7 +32,8 @@ The switches are in scripts/radeon-8060s-all-0.3.1.json (0.3.0 and 0.2.6 have fi
 with their number, 0.2.5 has radeon-8060s-all.json), --pass-rule cost, --join-prompts and --copy-blocks.
 Some of them round differently, so single words of an answer can differ from those without.
   - With --tuned or another version than 0.2.5, 0.2.6, 0.3.0 and 0.3.1 they stay off.
-  - With --accuracy close only --pass-rule cost and --join-prompts are on. They change no token.
+  - With --accuracy close only --pass-rule cost and --join-prompts are on, and from 0.3.2 on
+    prefill.even_rows, from scripts/radeon-8060s-close-0.3.2.json. They change no token.
   - With --grow-context all but --copy-blocks are on. It rounds differently; for one user you can
     add it yourself.
   - With --copy-numbered, --copy-blocks stays off, and naming both is refused. moe has
@@ -53,6 +54,9 @@ It adds --grow-context, --max-context 262144 and these options:
     makes room. With less than 20 GB free --disk is refused.
   - --disk-bytes-per-day 200G, to spare an SSD. Above it nothing is written until the next day (UTC).
   - --disk-keep-free, if this version of moe has it: up to 20 GB stay free, whoever fills the disk.
+It also sets MOE_QUEUE_TIMEOUT_S=3600, unless you have set it: a request waits up to an hour for its turn
+and not 60 seconds, after which it gets 503. Your client needs as much patience: nothing comes before
+its turn. At most MOE_MAX_QUEUE requests (16) wait; further ones get 429 at once.
 The key is only in memory: after a stop nobody can read the files, and the next start removes them.
 With --disk-keep restarts, which you add yourself, conversations outlive a restart. The key then lies
 beside them, and whoever can read your files, or a backup of them, can read the conversations. Up to
@@ -72,8 +76,9 @@ As a service that runs in the background:
   systemctl --user start moe               # its log: journalctl --user -u moe -f
 
 Variables: MOE_INSTALL_DIR, if scripts/install.sh was called with --dir. Those of the server
-(MOE_API_KEY, MOE_QUEUE_TIMEOUT_S and others) reach it as they are, but not a service: set them
-there with "systemctl --user edit moe". MOE_HOST can only be 127.0.0.1 here.
+(MOE_API_KEY, MOE_MAX_QUEUE and others) reach it as they are, but not a service: set them there with
+"systemctl --user edit moe". Only MOE_QUEUE_TIMEOUT_S is written into it, with --disk. MOE_HOST can
+only be 127.0.0.1 here.
 EOF
 }
 die() {
@@ -218,6 +223,7 @@ value_of() {
 # moe itself opens the directory only after minutes of loading (0.3.1 and older).
 disk_dir=""
 disk_says=""
+queue=""
 if [ "$DISK" = 1 ]; then
   case "$version" in
   "" | "moe 0.1."* | "moe 0.2."[0-3] | "moe 0.2."[0-3]-*)
@@ -300,6 +306,13 @@ if [ "$DISK" = 1 ]; then
   else
     disk_says="$disk_says The key is only in memory: after a stop nobody can read them, and the next start removes them."
   fi
+  # A request waits until those before it are done, and the server gives it up after 60 seconds. With long
+  # conversations that is too short: replayed with about ten at a time, 95 of 100 requests waited at most 43 minutes.
+  queue="${MOE_QUEUE_TIMEOUT_S:-3600}"
+  if [ "$MODE" = unit ] && ! { [[ "$queue" =~ ^([0-9]{1,5})([.][0-9]+)?$ ]] && [ $((10#${BASH_REMATCH[1]})) -le 86400 ]; }; then
+    wrong_call "MOE_QUEUE_TIMEOUT_S: not a number of seconds from 0 to 86400"
+  fi
+  disk_says="$disk_says A request waits up to $queue seconds for its turn (MOE_QUEUE_TIMEOUT_S); your client may give up sooner."
   disk_says="$disk_says This has never run on a device."
   set -- "$@" ${more[@]+"${more[@]}"}
 fi
@@ -375,9 +388,17 @@ case "$version" in
     echo "note     --probe-widths is there from moe 0.3.1 on, and $version does not start with it" >&2
   ;;
 esac
+EVEN=0
 if [ "$SWITCHES" = 1 ]; then
-  # --accuracy close is refused with other kernels than those of the built-in profile.
-  if [ "$CLOSE" = 0 ]; then
+  # --accuracy close is refused with other kernels than those of the built-in profile. From 0.3.2 on one
+  # setting goes with it: prefill.even_rows, the same kernels by a rule of Vulkan they break otherwise.
+  if [ "$CLOSE" = 1 ]; then
+    case "$version" in
+    "moe 0.2."* | "moe 0.3."[01]) switches="" ;;
+    *) switches="${switches/-all-/-close-}" EVEN=1 ;;
+    esac
+  fi
+  if [ -n "$switches" ]; then
     profile="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$switches"
     [ -f "$profile" ] || die "$profile is missing. --switches-off does without it"
   fi
@@ -429,6 +450,7 @@ unit_word() {
 case "$MODE" in
 print)
   printf 'MOE_HOST=127.0.0.1'
+  [ -z "$queue" ] || printf ' MOE_QUEUE_TIMEOUT_S=%q' "$queue"
   printf ' %q' "${command[@]}"
   echo
   ;;
@@ -447,6 +469,8 @@ unit)
     needs=$'\n'"# Without it the disk is not mounted. The conversations would fill the one below."
     needs="$needs"$'\n'"AssertPathIsDirectory=${disk_dir//%/%%}"
   fi
+  waits=""
+  if [ -n "$queue" ]; then waits=$'\n'"Environment=MOE_QUEUE_TIMEOUT_S=$queue"; fi
   cat <<EOF
 # Written by scripts/serve.sh --unit. For ~/.config/systemd/user/moe.service
 [Unit]
@@ -454,7 +478,7 @@ Description=MoE, server for Mistral 5 Nano on 127.0.0.1$needs
 
 [Service]
 Type=exec
-Environment=MOE_HOST=127.0.0.1
+Environment=MOE_HOST=127.0.0.1$waits
 ExecStart=${line# }
 # Running answers may finish for 30 seconds, and conversations are written for --save-on-stop.
 KillSignal=SIGTERM
@@ -494,7 +518,9 @@ start)
       echo "With --accuracy close and these options only --copy-blocks is on, because you named it. It can round differently," \
         "so single words of an answer can differ." >&2
       ;;
-    000) echo "With --accuracy close and these options no switch of this script is on." >&2 ;;
+    000)
+      [ "$EVEN" = 1 ] || echo "With --accuracy close and these options no switch of this script is on." >&2
+      ;;
     *)
       if [ "$cost" = 1 ]; then on="--pass-rule cost"; else on="--join-prompts"; fi
       echo "With --accuracy close and these options$only $on is on, for several users. It has never run on a device;" \
@@ -504,6 +530,10 @@ start)
     if [ "$blocks" = 1 ] && [ "$cost$join" != 00 ]; then
       echo "--copy-blocks is on as well, because you named it. It can round differently, so single words of an answer" \
         "can differ." >&2
+    fi
+    if [ "$EVEN" = 1 ]; then
+      echo "Prompts are read with prefill.even_rows, which keeps to a rule of Vulkan and changes no token. It can make reading" \
+        "slower, and has never run on a device; --switches-off starts without it." >&2
     fi
   elif [ "$SWITCHES" = 1 ]; then
     echo "Nearly all switches for speed are on. They have never run on a device; --switches-off starts without them." >&2
@@ -530,6 +560,7 @@ start)
     ;;
   esac
   export MOE_HOST=127.0.0.1
+  [ -z "$queue" ] || export MOE_QUEUE_TIMEOUT_S="$queue"
   exec "${command[@]}"
   ;;
 esac

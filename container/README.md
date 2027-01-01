@@ -73,6 +73,8 @@ docker compose -f container/compose.yaml -f container/disk.yaml up
   the files, and the next start removes them.
 - **It takes at most 100 GB, and writes at most 200 GB per day.** `DISK_BYTES` and `DISK_BYTES_PER_DAY` set other limits. The
   container does not look at how much is free: set `DISK_BYTES` to no more than half of that.
+- **A request waits up to an hour for its turn,** not one minute. Your client has to wait as long. `MOE_QUEUE_TIMEOUT_S` sets another
+  time ([why](../docs/server.md#limits-and-the-queue)).
 - **`DISK_DIR` has to be there** and writable for user 1000, or for the one in `MOE_UID`. If the disk is not mounted, the container
   does not start.
 - **To go on after a restart,** take the `#` away from `--disk-keep=restarts` in the file. The key then lies beside the files, so

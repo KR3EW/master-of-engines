@@ -363,6 +363,44 @@ the packed ones: the same bytes on the device, the same kernels. The numbers are
 - **Not read through the copies:** the routed experts, which are never packed and have their published values on both
   paths; norms, convolutions and the embedding, as published; the output matrix and the draft block, packed.
 
+## Conversations kept in `f16` or `fp8`: computed on a CPU, not confirmed on the device
+
+***Computed with the published weights. Nothing here was measured on a device. The default is `f32`, which rounds nothing.***
+
+What [`--conversation-format`](server.md#long-conversations) costs: the KL divergence from the same computation with `f32`, in
+nats. It comes on top of what the weights cost (above).
+
+| Format | Documentation, 39,576 tokens (95 %) | Research notes, 92,167 tokens | Source code, 95,684 tokens | Same best token | Hidden numbers found, in the two long texts |
+|---|---:|---:|---:|---:|---:|
+| `f32`, computed in other pieces | 0.00014 (0.00012 to 0.00018) | 0.00009 (0.00008 to 0.00011) | 0.00007 (0.00007 to 0.00008) | 99.7 to 99.9 % | 19 of 20, 19 of 20 |
+| `f16` | 0.00041 (0.00037 to 0.00046) | 0.00055 (0.00051 to 0.00059) | 0.00020 (0.00018 to 0.00022) | 99.2 to 99.8 % | 19 of 20, 19 of 20 |
+| `fp8` | 0.0044 (0.0022 to 0.0084) | 0.0026 (0.0025 to 0.0027) | 0.0029 (0.0013 to 0.0062) | 98.0 to 98.9 % | 19 of 20, 19 of 20 |
+
+**How to read it.** The first row is the noise of the computation itself: the same format, only cut into other pieces. `f16` is three to
+six times that, `fp8` 28 to 40 times. In two of the texts about half of the value of `fp8` comes from one single position each; without
+it they are at 0.0024 and 0.0013.
+
+- **Limits set before the computation:** for `f16`, an upper end below 0.0001 or a value of at most ten times the noise of the same text;
+  for `fp8`, an upper end below 0.002. `f16` is within its limit in all three texts, by the second condition only: the first one lay
+  below the noise. `fp8` is above its limit in all three.
+- **The hidden numbers:** 20 per long text, 15 of them with names that are easy to confuse. The test counts only if `f32` finds at
+  least 18 and a store that was damaged on purpose at most 4. That one found 1 and 4, so in the source code the test only just
+  counts. In each text the missing number is the same one for every format. A test with five numbers in the shortest text did not count.
+- **Length:** up to 95,684 tokens the divergence of `f16` did not grow. That of `fp8` is higher at the end of the source code, because of
+  the single position there. Longer conversations were not computed.
+- **`fp8` is the storage format of the vendor's reference,** so `f32` keeps more than the vendor does. Whether that gives better answers is
+  not known.
+
+**Single positions where the output becomes almost uniform.** At rare positions nearly all tokens become about equally likely. Among the
+27,661 positions counted here that happened twice with `f32` and twice with `fp8`, once at the same position. With `fp8` one position was
+lost that was fine with `f32`, and at another it was the other way round: there `fp8` was right, and the divergence counts that as its
+error. For `f16` it was looked for in the first two texts only, and not found. These are too few for a rate. Whether the model or our
+computation causes it is open.
+
+**What was computed.** Three given texts (English documentation, German research notes, source code), with the begin-of-sequence token,
+not answers the model wrote. Every eighth position counts, from 2,048 tokens on. The intervals are bootstrap intervals over blocks of 32
+counted positions within one text, so they say nothing about other texts.
+
 ## The corpus
 
 `eval/corpus/` holds 48 texts written for this project and dedicated to the public domain

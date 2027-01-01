@@ -339,8 +339,10 @@ Without it 30 of the 31 kernels with matrix instructions that the built-in profi
 break the rule. A driver may then compute something else without an error; RADV of Mesa 26.3.2,
 the only one the profile accepts, loads at most 8 bytes at once from that memory, and the kernels compared on the device gave
 the right bits. Not all of the 30 were. The switch costs at
-most 3 KB of workgroup memory per kernel, no buffer and no reads. It is the only switch of
-`prefill` that goes with `--accuracy close`. Without a profile, `--prefill-even-rows` does the
+most 3 KB of workgroup memory per kernel, no buffer and no reads. By a calculation reading prompts takes up to
+about 12 % longer, or no longer at all. With `dense_blocks` up to half of that goes away. It is the only switch of
+`prefill` that goes with `--accuracy close`, so there it costs the most; `scripts/serve.sh --accuracy close` turns it on
+from 0.3.2 on, and `--switches-off` leaves it out. Without a profile, `--prefill-even-rows` does the
 same for `--prefill-rounding device-f16`. Generating text uses no matrix instructions.
 
 The planner learns the rates of the device from what ran. Copies and fills alone teach
@@ -719,7 +721,7 @@ What they give, against our exact mode and against the published weights, is in 
 - **`near` goes with every switch of the profile,** also with all of `scripts/radeon-8060s-all-0.3.1.json`, and with
   `--prompt-weights original`.
 - **`close` goes with the kernels of the preset.** With a profile file that changes `prefill` or
-  `write` it is refused.
+  `write` it is refused, except for `prefill.even_rows` (from 0.3.2 on).
 - **Repeatable.** The same checkpoint, recipe and revision give the same bytes; neither the
   number of processor threads nor an interruption matters.
 
