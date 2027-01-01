@@ -287,6 +287,8 @@ def field(squares, lit, label, name):
 
 def proof_section(readme, comparison, forecast):
     found, record = simulations(readme), track_record(comparison, forecast)
+    if found["programs"] != 1784:
+        fail("README.md", "the page says 1,700 programs were searched and 84 compared; that is of 1,784")
     if forecast is not None and "without a test of the kernel on the device, gave about a quarter." not in front.joined(forecast):
         fail(FORECAST_FILE, "the sentence on kernels that were only calculated is gone; the record of our calculations relies on it")
     groups = (("above", "gave more"), ("near", "came true"), ("part", "only a part"), ("none", "nothing or a loss"))
@@ -314,7 +316,7 @@ def proof_section(readme, comparison, forecast):
         '<h3 class="wide">What we could check without a GPU</h3>',
         "<p><strong>None of this says how fast MoE is.</strong> It was run on processors, to find what would crash or answer wrongly.</p>",
         '<div class="fields">',
-        "<div>%s<h4>%s GPU programs</h4><p>One square each, the %d new ones in orange. All were searched for memory accesses that get in each other's way. "
+        "<div>%s<h4>%s GPU programs</h4><p>One square each, the %d new ones in orange. We searched 1,700 of them for memory accesses that get in each other's way; the other 84 differ from those only in a cache hint. "
         "None was found with modeled inputs; not every access was reached.</p></div>"
         % (field(found["programs"], found["new"], "%s squares, %d of them orange." % (number(found["programs"]), found["new"]), "f1"),
            number(found["programs"]), found["new"]),
