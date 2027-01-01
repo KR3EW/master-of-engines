@@ -22,7 +22,33 @@ pub(super) struct Chain {
     owned: Vec<BufferId>,
     /// Between a chain of one step and the pass behind it ([`VkBackend::run_joined`]).
     link: Option<Recorded>,
+    /// What runs between two consecutive timestamps ([`VkOptions::gpu_timestamps`]).
+    intervals: Vec<String>,
 }
+
+/// Where the phases of a list of stages start, and the kernels of each: a phase is what runs
+/// between two barriers. A copy always has a barrier of its own; a fill stays where it is.
+fn phases(stages: &[Stage]) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for (i, s) in stages.iter().enumerate() {
+        let (opens, label) = match s {
+            Stage::Work(w) | Stage::Indirect { work: w, .. } | Stage::Piece { work: w, .. } => {
+                (w.barrier_before, w.label.as_str())
+            }
+            Stage::Copy { .. } => (true, "copy"),
+            Stage::Fill { .. } | Stage::Timestamp { .. } => continue,
+        };
+        match out.last_mut() {
+            Some((_, labels)) if !opens => {
+                labels.push_str(" | ");
+                labels.push_str(label);
+            }
+            _ => out.push((i, label.to_owned())),
+        }
+    }
+    out
+}
+
 impl Chain {
     pub(super) fn program(&self) -> &Program {
         &self.program
@@ -238,6 +264,7 @@ impl VkBackend {
             let mut counts = CountSources::new();
             let mut stages = Vec::new();
             let mut steps = Vec::new();
+            let mut starts = Vec::new();
             let ((param, p_off), (result, r_off)) = head.chain_slots();
             let (hidden, h_off) = m.op.head_input();
             for a in attn.iter() {
@@ -247,6 +274,7 @@ impl VkBackend {
             }
             for k in 0..n {
                 let first = stages.len();
+                starts.push(first);
                 let commit =
                     commit_stages(gpu, kernels, &m.store, "draft", &mut counts, &mut stages)?;
                 owned.push(commit.1);
@@ -343,11 +371,32 @@ impl VkBackend {
                     tab,
                 });
             }
+            let mut intervals = Vec::new();
             if self.opts.gpu_timestamps {
                 let base = 5 * TS_PER_PROGRAM;
                 gpu.enable_timestamps(6 * TS_PER_PROGRAM)?;
-                stages.insert(0, Stage::Timestamp { query: base });
-                stages.push(Stage::Timestamp { query: base + 1 });
+                let mut marks = vec![(0, String::new())];
+                if self.opts.gpu_timestamps_fine {
+                    marks = phases(&stages);
+                    // What comes before the first timestamp would be in no interval.
+                    marks[0].0 = 0;
+                }
+                if marks.len() as u32 + 1 > TS_PER_PROGRAM {
+                    return Err(Error::Plan("too many timestamps for one chain".into()));
+                }
+                let end = base + marks.len() as u32;
+                stages.push(Stage::Timestamp { query: end });
+                for (query, (at, _)) in (base..end).zip(&marks).rev() {
+                    stages.insert(*at, Stage::Timestamp { query });
+                }
+                intervals = marks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (at, labels))| {
+                        let step = starts.iter().filter(|s| **s <= at).count();
+                        format!("draft_step/{i:03} step {step}: {labels}")
+                    })
+                    .collect();
             }
             counts.check(&stages, 1, &[])?;
             let program = Program::build_write(gpu, &stages, cost.seconds_per_dispatch)?;
@@ -364,6 +413,7 @@ impl VkBackend {
                 io,
                 owned: std::mem::take(&mut owned),
                 link: None,
+                intervals,
             })
         })();
         for b in owned {
@@ -791,9 +841,18 @@ impl VkBackend {
         let dim = self.model.desc.dim;
         self.chain_steps += depth as u64;
         if self.opts.gpu_timestamps {
-            let ticks = gpu.read_timestamps(5 * TS_PER_PROGRAM, 2)?;
-            let seconds =
-                ticks[1].saturating_sub(ticks[0]) as f64 * gpu.timestamp_period_ns() * 1e-9;
+            let count = p.intervals.len();
+            let ticks = gpu.read_timestamps(5 * TS_PER_PROGRAM, count as u32 + 1)?;
+            let took = |from: usize, to: usize| {
+                ticks[to].saturating_sub(ticks[from]) as f64 * gpu.timestamp_period_ns() * 1e-9
+            };
+            let seconds = took(0, count);
+            // One interval is the whole chain, which has its own key below.
+            if count > 1 {
+                for (i, name) in p.intervals.iter().enumerate() {
+                    self.last.gpu_seconds.insert(name.clone(), took(i, i + 1));
+                }
+            }
             *self
                 .last
                 .gpu_seconds
