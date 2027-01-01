@@ -1208,6 +1208,27 @@ const OUTPUT_FORM: (&str, [&str; 4]) = (
 );
 
 impl BackendArgs {
+    /// Why this start has the separate kernels although the profile asks for the selection of the
+    /// attention in one (`write.fast.index_select`); nothing where it is off or in use.
+    pub fn index_select_unused(&self) -> Option<String> {
+        let profile = self.profile.as_ref()?;
+        if profile.write["fast"]["index_select"] != "one" {
+            return None;
+        }
+        let most = moe_vk::indexer::one::MOST;
+        if self.grow_context {
+            // Nor with the packed formats, which need that option.
+            Some("it does not go with --grow-context".into())
+        } else if self.max_context > most {
+            Some(format!(
+                "it goes up to --max-context {most}, and this is {}",
+                self.max_context
+            ))
+        } else {
+            None
+        }
+    }
+
     pub fn resolve_profile(&mut self) -> Result<(), String> {
         let named = self.head_screen.take();
         let off = named.as_deref() == Some(std::path::Path::new("off"));

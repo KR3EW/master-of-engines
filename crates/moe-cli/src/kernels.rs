@@ -687,6 +687,50 @@ mod tests {
         assert!(!crooked_rows(false, &made, &rows).is_empty());
     }
 
+    /// A start that cannot have the selection in one kernel says so, and only such a start.
+    #[test]
+    fn a_start_says_when_the_selection_stays_in_several_kernels() {
+        if !alone("a_start_says_when_the_selection_stays_in_several_kernels") {
+            return;
+        }
+        moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
+        let root = moe_format::testing::TempDir::new("select").unwrap();
+        let (dir, file) = (root.path().join("headers"), root.path().join("p.json"));
+        write_headers(&dir).unwrap();
+        let access = moe_vk::cache_list::parse_access(profile::ACCESS).unwrap();
+        let access = std::sync::Arc::new(access);
+        for (context, format, one, says) in [
+            (24576, "f32", true, None),
+            (32768, "f32", true, None),
+            (49152, "f32", true, Some("--max-context 32768")),
+            (131_072, "f32", true, Some("--grow-context")),
+            (262_144, "fp8", true, Some("--grow-context")),
+            (49152, "f32", false, None),
+        ] {
+            let mut text = profile::preset().unwrap();
+            text["long_conversation_format"] = format.into();
+            if one {
+                text["write"]["fast"]["index_select"] = "one".into();
+            }
+            std::fs::write(&file, text.to_string()).unwrap();
+            let context_text = context.to_string();
+            let mut more = vec!["--max-context", &context_text];
+            if profile::GROWN.contains(&context) {
+                more.push("--grow-context");
+            }
+            let args = Traced::settings_of(root.path(), &text, &more);
+            let said = args.index_select_unused();
+            let what = format!("{context} {format} {one}: {said:?}");
+            assert_eq!(said.is_some(), says.is_some(), "{what}");
+            assert!(said.iter().all(|s| s.contains(says.unwrap())), "{what}");
+            // What it says is what the walk of this start uses.
+            let kinds = (false, None, None);
+            let made = walk(&dir, &file, context, 4096, kinds, (None, None), &access).unwrap();
+            let used = made.iter().any(|(s, _)| s.glsl.contains("idx-select/"));
+            assert_eq!(used, one && said.is_none(), "{what}");
+        }
+    }
+
     /// Records of the eight attention layers, and their bytes.
     const LAYERS: u64 = 8;
     const RECORD: u64 = 2048;

@@ -793,6 +793,9 @@ pub fn run(args: &Args) -> Result<String, String> {
         crate::tuned::allow_close()?;
     }
     backend.resolve_profile()?;
+    if let Some(why) = backend.index_select_unused() {
+        log(&json!({"event": "index_select", "used": false, "reason": why}));
+    }
     // Older plans ignore scheduling options. Only validate them for a start or a new probe.
     if !args.plan_only || args.probe_widths {
         if backend.profile.is_some() || backend.users.is_some() {
