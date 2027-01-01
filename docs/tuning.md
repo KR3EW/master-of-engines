@@ -11,7 +11,8 @@ only counted or computed. Whether they help, nobody knows. `moe tune` finds out 
 `moe tune` of 0.3.2 also measures `write.fast.weight_loads`, with `--sampling` `write.fast.draft_filter`, and with `--allow-rounding`
 `prefill.small_experts_rows`. **It does not measure these, and they are off unless you ask for them:** `--copy-numbered`,
 `--first-token-first`, `--expect-reasoning`, `--fetch-ahead`, and what came with 0.3.1: `--probe-widths`, `prefill.compact_experts` and `prefill.direct_kv`
-([how to try the last two](device-profile.md#trying-compact_experts-and-direct_kv)). What an older version measured does not count
+([how to try the last two](device-profile.md#trying-compact_experts-and-direct_kv)). Newer than 0.3.2 and not measured either:
+`--probe-drafts`, `--ready-switches` and `write.fast.index_select`. What an older version measured does not count
 for 0.3.2: run `moe tune` again after the update.
 
 ```sh

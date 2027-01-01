@@ -12,10 +12,12 @@
   [Help us test](docs/help-us-test.md#what-measuresh-does).
 - `write.fast.index_select` = `one` selects the positions of the attention in one kernel per layer instead of five behind a
   barrier each: 32 steps less per pass in conversations of more than 2,048 tokens. The same bits. For contexts of up to 32,768
-  tokens without `--grow-context`. Off by default, not measured on a device.
+  tokens without `--grow-context`; any other start says in the log that it keeps the separate ones. Off by default, not measured on
+  a device. It adds five kernels: a build of this needs a kernel cache made for it, that of 0.3.2 does not go with it.
 - `moe serve --ready-switches on` gives the built-in profile two switches that no device has measured yet: `--join-prompts 8` and
-  `draft_group` = `kept`. They keep every token and use no kernel the profile does not use anyway. With eight short prompts at once the first answer begins later and the last one much sooner. Off by default; what
-  they gain is calculated, not measured. `--tuned` and options you name win.
+  `draft_group` = `kept`. They keep every token and use no kernel the profile does not use anyway. With eight short prompts at once
+  the first answer begins later and, as calculated, the last one sooner. Off by default, not measured on a device. `--tuned` and
+  options you name win. `scripts/serve.sh --switches-off` names them as off.
 - `moe serve --pass-rule cost --probe-drafts` finds out while two to four people write whether drafts pay. Until now a starting
   estimate that was too high for eight rows could keep drafts out until the restart, and one user could fall behind while the
   others drafted. In replays of recorded drafts with assumed times it drafts where that is faster and stops where it is not. Off
