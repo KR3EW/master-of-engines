@@ -4375,13 +4375,13 @@ impl<B: Backend> Worker<B> {
             b.submitted != submitted
         });
         // The one that was broken off may be at the disk now, in neither queue.
-        if (self.background_cached.take_if(|(of, _)| *of == submitted)).is_some() {
-            if let Some(conv) = self.broken_off.take()
-                && let Some(rec) = core.convs.get_mut(&conv)
-            {
-                rec.busy = false;
-                rec.last_used = self.clock;
-            }
+        let itself = self.background_cached.take_if(|(of, _)| *of == submitted);
+        if itself.is_some()
+            && let Some(conv) = self.broken_off.take()
+            && let Some(rec) = core.convs.get_mut(&conv)
+        {
+            rec.busy = false;
+            rec.last_used = self.clock;
         }
         drop(core);
         self.close_nameless(key);
