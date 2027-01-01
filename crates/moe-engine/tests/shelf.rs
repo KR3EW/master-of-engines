@@ -486,6 +486,67 @@ fn random_use_gives_back_what_was_put() {
     }
 }
 
+/// The same with heads that cannot be read at one start and can at the next: whatever goes for
+/// whatever reason, what is there is counted, and what comes back is right.
+#[cfg(unix)]
+#[test]
+fn random_use_with_heads_that_cannot_be_read_for_a_while() {
+    let (mut unread, mut came_back) = (0, 0);
+    for seed in 1..=20u64 {
+        let dir = Dir::new(&format!("random-unread-{seed}"));
+        let mut limits = config(&dir.0, Keep::Restarts);
+        limits.max_bytes = 30_000 + seed * 3_000;
+        let mut s = Shelf::open(limits.clone()).unwrap();
+        let mut rng = seed * 79;
+        let mut chats: Vec<Vec<u32>> = (0..8).map(|i| text(seed * 100 + i, 60)).collect();
+        let mut away: Vec<Unreadable> = Vec::new();
+        for _ in 0..200 {
+            let c = (mix(&mut rng) % 8) as usize;
+            match mix(&mut rng) % 8 {
+                0 => {
+                    drop(s);
+                    for head in away.drain(..) {
+                        // Its space was needed, or it was written again.
+                        let link = fs::symlink_metadata(&head.0).is_ok_and(|m| m.is_symlink());
+                        came_back += usize::from(link);
+                        match link {
+                            true => head.readable_again(),
+                            false => fs::remove_file(head.0.with_extension("away")).unwrap(),
+                        }
+                    }
+                    for file in records(&dir.0) {
+                        let name = file.file_name().unwrap().to_string_lossy();
+                        if name.starts_with("h-") && mix(&mut rng).is_multiple_of(4) {
+                            away.push(Unreadable::new(&file));
+                        }
+                    }
+                    s = Shelf::open(limits.clone()).unwrap();
+                    assert!(s.unread() <= away.len());
+                    unread += s.unread();
+                }
+                1..=3 => {
+                    let n = (mix(&mut rng) % 40) as usize;
+                    let more = text(mix(&mut rng), n);
+                    chats[c].extend(more);
+                    put(&mut s, &chats[c]).unwrap();
+                    let point = s.point(&chats[c]);
+                    s.drop_superseded(&point, &chats[c]);
+                    assert_eq!(take(&mut s, &chats[c]).unwrap().unwrap(), chats[c].len());
+                }
+                4 => s.drop_loose_pages(),
+                _ => {
+                    if let Some(got) = take(&mut s, &chats[c]) {
+                        assert!(got.unwrap() <= chats[c].len());
+                    }
+                }
+            }
+            assert_eq!(s.bytes(), bytes_on_disk(&dir.0));
+            assert!(s.bytes() <= limits.max_bytes);
+        }
+    }
+    assert!(unread > 50 && came_back > 20, "{unread} {came_back}");
+}
+
 /// A conversation leaves one state per turn. Those a client can hardly go back to make room.
 #[test]
 fn a_growing_conversation_keeps_few_states_and_can_still_go_back() {
@@ -807,6 +868,146 @@ fn what_cannot_be_read_now_is_not_thrown_away() {
         fs::rename(&away, &file).unwrap();
         assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100, "{name}");
     }
+}
+
+/// Something in the place of a file that is there and cannot be read: a link to itself. Gives the
+/// file back at the end.
+#[cfg(unix)]
+struct Unreadable(PathBuf);
+
+#[cfg(unix)]
+impl Unreadable {
+    fn new(file: &Path) -> Unreadable {
+        fs::rename(file, file.with_extension("away")).unwrap();
+        std::os::unix::fs::symlink(file, file).unwrap();
+        assert!(fs::read(file).is_err() && fs::symlink_metadata(file).is_ok());
+        Unreadable(file.to_path_buf())
+    }
+    fn there(&self) -> bool {
+        fs::symlink_metadata(&self.0).is_ok()
+    }
+    fn readable_again(self) {
+        fs::rename(self.0.with_extension("away"), &self.0).unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn bytes_on_disk(dir: &Path) -> u64 {
+    let there = records(dir).into_iter().filter(|p| p.extension().is_none());
+    there.map(|p| fs::symlink_metadata(p).unwrap().len()).sum()
+}
+
+#[cfg(unix)]
+fn head_of(shelf: &Shelf, dir: &Path, tokens: &[u32]) -> PathBuf {
+    let name = shelf.point(tokens).name;
+    let hex: String = name.iter().map(|b| format!("{b:02x}")).collect();
+    dir.join(format!("h-{hex}"))
+}
+
+/// The same while the shelf is opened. What belongs to a head is not known then, so all pages stay
+/// with it, and all of it counts.
+#[cfg(unix)]
+#[test]
+fn what_cannot_be_read_at_the_start_is_there_the_next_time() {
+    let dir = Dir::new("not-at-start");
+    let open = || Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    let (long, other, new) = (text(1, 100), text(2, 100), text(3, 100));
+    let mut s = open();
+    put(&mut s, &long).unwrap();
+    put(&mut s, &other).unwrap();
+    let head = head_of(&s, &dir.0, &long);
+    drop(s);
+    let files = records(&dir.0).len();
+    let head = Unreadable::new(&head);
+    // More than one start.
+    for _ in 0..2 {
+        let mut s = open();
+        assert!(head.there(), "it was thrown away");
+        assert!(s.best(&long, 100).is_none(), "it is not used");
+        assert_eq!((s.len(), s.unread()), (1, 1));
+        assert_eq!(take(&mut s, &other).unwrap().unwrap(), 100);
+        assert_eq!(s.bytes(), bytes_on_disk(&dir.0));
+        // What a failed write calls for.
+        s.drop_loose_pages();
+        assert!(head.there());
+        assert_eq!(records(&dir.0).len(), files + 1, "and what was put away");
+    }
+    let mut s = open();
+    put(&mut s, &new).unwrap();
+    assert_eq!(s.bytes(), bytes_on_disk(&dir.0));
+    drop(s);
+    head.readable_again();
+    let mut s = open();
+    assert_eq!((s.len(), s.unread()), (3, 0));
+    for tokens in [&long, &other, &new] {
+        assert_eq!(take(&mut s, tokens).unwrap().unwrap(), 100);
+    }
+    assert_eq!(s.bytes(), bytes_on_disk(&dir.0));
+}
+
+/// What could not be read takes no space from what can be used: when space is needed it goes first,
+/// and nothing of it is left.
+#[cfg(unix)]
+#[test]
+fn what_could_not_be_read_makes_room_before_what_is_used() {
+    let dir = Dir::new("unread-room");
+    let mut limits = config(&dir.0, Keep::Restarts);
+    let mut s = Shelf::open(limits.clone()).unwrap();
+    let chats: Vec<Vec<u32>> = (1..4).map(|i| text(i, 100)).collect();
+    put(&mut s, &chats[0]).unwrap();
+    let one = s.bytes();
+    put(&mut s, &chats[1]).unwrap();
+    // The younger one.
+    let head = Unreadable::new(&head_of(&s, &dir.0, &chats[1]));
+    drop(s);
+    limits.max_bytes = 2 * one;
+    let mut s = Shelf::open(limits).unwrap();
+    assert!(head.there() && s.unread() == 1);
+    put(&mut s, &chats[2]).unwrap();
+    for i in [0, 2] {
+        assert_eq!(take(&mut s, &chats[i]).unwrap().unwrap(), 100, "{i}");
+    }
+    assert!(!head.there() && s.unread() == 0);
+    assert_eq!((s.bytes(), bytes_on_disk(&dir.0)), (2 * one, 2 * one));
+}
+
+/// The conversation was read again from its text and is written again.
+#[cfg(unix)]
+#[test]
+fn what_could_not_be_read_can_be_written_again() {
+    let dir = Dir::new("unread-again");
+    let long = text(1, 100);
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    put(&mut s, &long).unwrap();
+    let _head = Unreadable::new(&head_of(&s, &dir.0, &long));
+    drop(s);
+    for _ in 0..2 {
+        let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+        assert_eq!(put(&mut s, &long).unwrap(), 0, "the pages are there");
+        assert_eq!(s.unread(), 0);
+        assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100);
+        assert_eq!(s.bytes(), bytes_on_disk(&dir.0));
+    }
+}
+
+/// A head whose state is gone is of no use, whether or not it can be read. And what cannot be
+/// removed still takes its space.
+#[cfg(unix)]
+#[test]
+fn what_cannot_be_removed_is_counted() {
+    let dir = Dir::new("stuck");
+    let long = text(1, 100);
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    put(&mut s, &long).unwrap();
+    drop(s);
+    // A directory can be neither read nor removed like a file.
+    let stuck = dir.0.join(format!("h-{}", "ab".repeat(32)));
+    fs::create_dir(&stuck).unwrap();
+    fs::write(stuck.join("x"), b"x").unwrap();
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    assert!(stuck.exists() && s.unread() == 0);
+    assert_eq!(s.bytes(), bytes_on_disk(&dir.0));
+    assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100);
 }
 
 /// Its user went on while a conversation was written. The pages that are there already stay for the
