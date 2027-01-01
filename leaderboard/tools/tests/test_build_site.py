@@ -795,7 +795,7 @@ class Charts(SiteCase):
         self.assertEqual(len(rows), 10)  # headings, separator, eight tasks
         speed = self.texts["docs/comparison.md"].split("## Speed\n", 1)[1]
         actual = speed.split("\n## ", 1)[0].splitlines()
-        for prefix in ("| | MoE", "| Writing, one user", "| Writing prose after", "| Writing code after", "| Editing a file", "| Reading 8k tokens",
+        for prefix in ("| | MoE", "| Writing, one user", "| Reasoning before prose", "| Reasoning before code", "| Editing a file", "| Reading 8k tokens",
                        "| 4 users, together", "| 8 users, together", "| First word of a chat"):
             # The charts omit Super Roc, the last column in the full comparison.
             row, = (line for line in actual if line.startswith(prefix))

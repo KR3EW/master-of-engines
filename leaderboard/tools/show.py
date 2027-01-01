@@ -15,8 +15,8 @@ NEWER_HEADING = "## Newer versions: calculated, not measured"
 RANGE = re.compile(r"(?:(up to) )?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?: to (\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?))?(?: \([^()]*\))?")
 # (row of the speed table, short name, amount of work in one race, what is counted)
 RACE = (
-    ("Writing prose after 18k tokens", "Prose", 500, "tokens written"),
-    ("Writing code after 18k tokens", "Code", 500, "tokens written"),
+    ("Reasoning before prose, after 18k tokens", "Prose task", 500, "tokens written"),
+    ("Reasoning before code, after 18k tokens", "Code task", 500, "tokens written"),
     ("Editing a file", "Edit a file", 500, "tokens written"),
     ("Reading 8k tokens", "Read a long prompt", 8192, "tokens read"),
     ("4 users, together", "Four people", 2000, "tokens written, all four together"),
@@ -158,7 +158,7 @@ def race_section(comparison):
 
 
 NEWER_CHARTS = (
-    ("Writing prose after 18k tokens", "Prose"), ("Writing code after 18k tokens", "Code"), ("Editing a file", "Editing a file"),
+    ("Reasoning before prose, after 18k tokens", "Prose task"), ("Reasoning before code, after 18k tokens", "Code task"), ("Editing a file", "Editing a file"),
     ("Reading 18k tokens", "Reading 18k tokens"), ("4 users, together", "Four people"), ("8 users, together", "Eight people"),
 )
 
@@ -172,7 +172,7 @@ def newer_section(comparison):
         '<h2 id="newer">Where every engine stands today</h2>',
         '<div class="opening"><p><strong>Calculated, not measured.</strong> A full dot is what we measured on December 23. The ring is what the '
         "newest version may reach. MoE should edit files 16 to 51 % faster than the version we measured and serve eight people 38 to 46 % "
-        "faster. Of 54 such calculations, the device later gave 77 % of the gain in the median.</p><p>MoE is not the fastest engine: for prose and code most of the others are ahead. We have no machine to check it at the "
+        "faster. Of 54 such calculations, the device later gave 77 % of the gain in the median.</p><p>MoE is not the fastest engine: with one user most of the others write faster. We have no machine to check it at the "
         'moment. <a href="#newer-versions">Where each gain comes from</a></p></div>',
         '<div class="moves">',
     ]

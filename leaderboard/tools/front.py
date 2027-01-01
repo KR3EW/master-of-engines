@@ -298,8 +298,8 @@ SPEED_HEADING = "## Speed"
 # (row of the table, title of the chart, what is measured)
 SPEED_CHARTS = (
     ("Writing, one user (mean of five tasks)", "Writing", "One user, mean of five tasks"),
-    ("Writing prose after 18k tokens", "Prose", "One user, after 18k tokens"),
-    ("Writing code after 18k tokens", "Code", "One user, after 18k tokens"),
+    ("Reasoning before prose, after 18k tokens", "Prose task", "One user, reasoning after 18k tokens"),
+    ("Reasoning before code, after 18k tokens", "Code task", "One user, reasoning after 18k tokens"),
     ("Editing a file", "Editing a file", "One user"),
     ("Reading 8k tokens", "Reading 8k tokens", "One user"),
     ("4 users, together", "Four users", "All of them together"),
