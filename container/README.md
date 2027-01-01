@@ -7,8 +7,8 @@ your machine is changed.
 There is no image to download. You build it yourself, and nothing for that needs the GPU:
 
 ```sh
-docker build -t moe:0.3.1 -f container/Containerfile scripts
-docker run --rm moe:0.3.1                 # moe doctor: opens no device
+docker build -t moe:0.3.2 -f container/Containerfile scripts
+docker run --rm moe:0.3.2                 # moe doctor: opens no device
 ```
 
 To run the server, see the first lines of [compose.yaml](compose.yaml). Among them is `moe prepare`, once before the first
@@ -23,19 +23,19 @@ refuses to start. For those, put one of these lists in the place of the four lin
 
 ```yaml
 # like scripts/serve.sh --accuracy close
-      - --device-profile=radeon-8060s
+      - --device-profile=/usr/local/share/moe/radeon-8060s-close-0.3.2.json
       - --pass-rule=cost
       - --join-prompts=8
       - --accuracy=close
 # like scripts/serve.sh --users 2 --grow-context --max-context 262144
-      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.1.json
+      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.2.json
       - --pass-rule=cost
       - --join-prompts=8
       - --users=2
       - --grow-context
       - --max-context=262144
 # like scripts/serve.sh --users 4 --pass-users 3
-      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.1.json
+      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.2.json
       - --join-prompts=8
       - --copy-blocks
       - --users=4
@@ -71,8 +71,9 @@ docker compose -f container/compose.yaml -f container/disk.yaml up
 
 - **The text of your conversations is then in `DISK_DIR/moe`,** encrypted. The key is only in memory: after a stop nobody can read
   the files, and the next start removes them.
-- **It takes at most 100 GB, and writes at most 200 GB per day.** `DISK_BYTES` and `DISK_BYTES_PER_DAY` set other limits. The
-  container does not look at how much is free: set `DISK_BYTES` to no more than half of that.
+- **It takes at most 100 GB, and writes at most 200 GB per day.** `DISK_BYTES` and `DISK_BYTES_PER_DAY` set other limits. Set
+  `DISK_BYTES` to no more than half of what is free. 20 GB stay free, whoever fills the disk (`DISK_KEEP_FREE`); with less than that nothing is
+  written.
 - **A request waits up to an hour for its turn,** not one minute. Your client has to wait as long. `MOE_QUEUE_TIMEOUT_S` sets another
   time ([why](../docs/server.md#limits-and-the-queue)).
 - **`DISK_DIR` has to be there** and writable for user 1000, or for the one in `MOE_UID`. If the disk is not mounted, the container

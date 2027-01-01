@@ -56,7 +56,7 @@ options() { [ "$out" = "MOE_HOST=127.0.0.1 ${2:-}$MOE_INSTALL_DIR/current/moe se
 
 # What was there before must stay as it is, for every version: services name these files and options.
 file_of() { if [ "$1" = 0.2.5 ]; then echo radeon-8060s-all.json; else echo "radeon-8060s-all-$1.json"; fi; }
-for version in 0.2.5 0.2.6 0.3.0 0.3.1; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2; do
   use "$version"
   all="$S/$(file_of "$version") $kernels"
   call 0 --print "$M"
@@ -92,26 +92,26 @@ sum() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; 
 [ "$(sum <"$S/radeon-8060s-all.json")" = 41c4161e82879341b1be0005ebed6099e0887351019ffef66794e31e56564768 ] &&
   [ "$(sum <"$S/radeon-8060s-all-0.2.6.json")" = a6fdf306bb00d53465ced376d81668a6d2ae4d3c7d090df82247311b62f022aa ] ||
   fail "the switches of a released version were changed; put new ones into a file for a newer version"
-for version in 0.3.0 0.3.1; do
+for version in 0.3.0 0.3.1 0.3.2; do
   cmp -s "$S/radeon-8060s-all-0.2.6.json" "$S/$(file_of "$version")" || fail "$version has other settings than 0.2.6"
 done
-passed "0.2.5, 0.2.6, 0.3.0 and 0.3.1 get their switches and their service, 0.2.0 and 0.3.10 none"
+passed "0.2.5, 0.2.6, 0.3.0, 0.3.1 and 0.3.2 get their switches and their service, 0.2.0 and 0.3.10 none"
 
 # A version without a file of its own starts without switches and says so. One that has a file says
-# nothing of the kind, and what is new in 0.3.0 or 0.3.1 is on only for who names it.
+# nothing of the kind, and what is new in 0.3.0 or later is on only for who names it.
 off="so they stay off"
 use 0.2.0
 call 0 "$M"
-grep -qF -- "0.2.5, 0.2.6, 0.3.0 and 0.3.1, $off" <<<"$err" || fail "no word that the switches stay off: $err"
+grep -qF -- "0.2.5, 0.2.6, 0.3.0, 0.3.1 and 0.3.2, $off" <<<"$err" || fail "no word that the switches stay off: $err"
 # These scripts can know a version before install.sh installs it, but never the other way round.
 default="$(sed -n 's/^DEFAULT_VERSION="\(.*\)"$/\1/p' "$S/install.sh")"
 case "$default" in
-0.3.0 | 0.3.1) ;;
+0.3.0 | 0.3.1 | 0.3.2) ;;
 *) fail "install.sh installs ${default:-nothing known}, and this test does not know its switches" ;;
 esac
 grep -qF -- "scripts/install.sh installs a version that has them" <<<"$err" || fail "no word about how to get the switches: $err"
 if grep -qF "Nearly all switches" <<<"$err"; then fail "it says that nearly all switches are on: $err"; fi
-for version in 0.2.5 0.2.6 0.3.0 0.3.1; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2; do
   use "$version"
   for mode in --print --unit start; do
     if [ "$mode" = start ]; then call 0 "$M"; else call 0 "$mode" "$M"; fi
@@ -123,7 +123,7 @@ for version in 0.2.5 0.2.6 0.3.0 0.3.1; do
     fail "another start of $version: $out"
   grep -qF "Nearly all switches" <<<"$err" || fail "no word that the switches are on, $version: $err"
 done
-for version in 0.3.0 0.3.1; do
+for version in 0.3.0 0.3.1 0.3.2; do
   use "$version"
   call 0 --print "$M" --first-token-first on
   options "$S/$(file_of "$version") $kernels --pass-rule cost --join-prompts 8 --copy-blocks --first-token-first on"
@@ -133,7 +133,7 @@ passed "a start has the switches of its version, and nothing new by itself"
 
 # Versions that have "moe prepare" say so as long as its weights are not there. 0.2.5 does not have it.
 closer="run scripts/serve.sh --prepare first"
-for version in 0.2.6 0.3.0 0.3.1; do
+for version in 0.2.6 0.3.0 0.3.1 0.3.2; do
   use "$version"
   for more in "" "--users 4" "--tuned"; do
     # shellcheck disable=SC2086 # several words on purpose
@@ -154,18 +154,18 @@ done
 packs="$W/cache/moe"
 mkdir -p "$packs"
 : >"$packs/fast-v1-0.moepack"
-for version in 0.2.6 0.3.0 0.3.1; do
+for version in 0.2.6 0.3.0 0.3.1 0.3.2; do
   use "$version"
   export XDG_CACHE_HOME="$W/cache"
   call 0 "$M"
   unset XDG_CACHE_HOME
   if grep -qF -- "$closer" <<<"$err"; then fail "the weights are there, $version: $err"; fi
 done
-passed "0.2.6, 0.3.0 and 0.3.1 say when --prepare was not run yet"
+passed "0.2.6, 0.3.0, 0.3.1 and 0.3.2 say when --prepare was not run yet"
 
 # One user stays the default, and a start says so. A command or a service that is only written does not.
 hint="further requests wait"
-for version in 0.2.5 0.2.6 0.3.0 0.3.1; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2; do
   use "$version"
   for more in "" "--port 9000" "--tuned" "--accuracy=close" "--grow-context"; do
     # shellcheck disable=SC2086 # several words on purpose
@@ -332,7 +332,7 @@ refused() {
     grep -qF -- "$why" <<<"$err" || fail "not the reason, $why: $err"
   done
 }
-for version in 0.2.5 0.2.6 0.3.0 0.3.1; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2; do
   use "$version"
   for limit in "--pass-users 3" "--draft-users=2"; do
     for rule in "--pass-rule cost" --pass-rule=cost --pass-rule=count; do
@@ -366,7 +366,7 @@ done
 passed "calls that contradict themselves are refused, also for a command and a service"
 
 # --copy-numbered and --copy-blocks do not go together, so the script leaves out the one it adds.
-for version in 0.2.5 0.2.6 0.3.0 0.3.1; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2; do
   use "$version"
   all="$S/$(file_of "$version") $kernels"
   for more in "--copy-numbered" "--users 4 --copy-numbered" "--copy-numbered --copy-rows=4" "--grow-context --copy-numbered"; do
@@ -375,7 +375,9 @@ for version in 0.2.5 0.2.6 0.3.0 0.3.1; do
     options "$all --pass-rule cost --join-prompts 8 $more"
   done
   call 0 --print "$M" --accuracy close --copy-numbered
-  options "radeon-8060s $kernels --pass-rule cost --join-prompts 8 --accuracy close --copy-numbered"
+  preset=radeon-8060s
+  [ "$version" != 0.3.2 ] || preset="$S/radeon-8060s-close-0.3.2.json"
+  options "$preset $kernels --pass-rule cost --join-prompts 8 --accuracy close --copy-numbered"
   call 0 --unit "$M" --copy-numbered
   grep -q -- '^ExecStart=.* "--join-prompts" "8" "--copy-numbered"$' <<<"$out" || fail "another service with --copy-numbered: $out"
   for both in "--copy-numbered --copy-blocks" "--copy-blocks --users 4 --copy-numbered" "--accuracy=close --copy-blocks --copy-numbered" "--tuned --copy-numbered --copy-blocks"; do
@@ -398,7 +400,7 @@ for version in 0.2.0 0.2.5 0.2.6; do
     if grep -qF -- "$since" <<<"$err"; then fail "a word about an option nobody named: $err"; fi
   done
 done
-for version in 0.3.0 0.3.1; do
+for version in 0.3.0 0.3.1 0.3.2; do
   use "$version"
   call 0 --print "$M" --copy-numbered
   options "$S/$(file_of "$version") $kernels --pass-rule cost --join-prompts 8 --copy-numbered"
@@ -406,7 +408,7 @@ for version in 0.3.0 0.3.1; do
 done
 call 0 --help
 grep -qF -- "--copy-numbered from 0.3.0 on" <<<"$out" || fail "the help does not say from which version on --copy-numbered is there"
-passed "a version without --copy-numbered is named, 0.3.0 and 0.3.1 are not"
+passed "a version without --copy-numbered is named, 0.3.0 and later are not"
 
 # --probe-widths is there from 0.3.1 on and only for --pass-rule cost, which is on unless something else is named.
 since="--probe-widths is there from moe 0.3.1 on"
@@ -557,7 +559,7 @@ if grep -qF "only in memory" <<<"$err"; then fail "the key is said to be only in
 # Up to 0.3.1 a saved conversation goes on although the files of the model were exchanged. So --disk never
 # keeps them over a restart by itself, and who asks for it is told.
 swapped="exchange the files of the model"
-for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.10; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2 0.3.10; do
   use "$version"
   for mode in --print --unit start; do
     if [ "$mode" = start ]; then call 0 --disk "$M"; else call 0 --disk "$mode" "$M"; fi
@@ -565,7 +567,7 @@ for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.10; do
     if grep -qF "$swapped" <<<"$err"; then fail "a warning nobody needs, $version $mode: $err"; fi
     if [ "$mode" = start ]; then call 0 --disk "$M" --disk-keep restarts; else call 0 --disk "$mode" "$M" --disk-keep=restarts; fi
     want=1
-    [ "$version" != 0.3.10 ] || want=0
+    case "$version" in 0.3.2 | 0.3.10) want=0 ;; esac
     [ "$(grep -cF "$swapped" <<<"$err")" = "$want" ] || fail "not $want warnings about other weights, $version $mode: $err"
   done
 done

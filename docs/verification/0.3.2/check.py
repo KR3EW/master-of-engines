@@ -76,14 +76,33 @@ def interplay():
     check(runs == {'standard': (0, 20000, 304605, 0), 'extended': (600000, 20000, 360574, 1)}, 'interplay')
 
 
+def assets(directory):
+    records = data('assets')
+    names = ['LICENSE', 'NOTICE', 'THIRD-PARTY-LICENSES.txt', 'moe', 'moe-bench', 'moe-kernel-cache-radeon-8060s-3d2e94bfc803.tar.xz']
+    check(set(records) == set(names + ['SHA256SUMS']), 'release files')
+    sums = ''.join('%s  %s\n' % (records[n]['sha256'], n) for n in sorted(names)).encode('ascii')
+    digest = hashlib.sha256(sums).hexdigest()
+    check(digest == '8cc673c2c342a19df7e6cfe437948777dcd827bb39cd4b0398986ef8093fd1df'
+          and records['SHA256SUMS'] == {'bytes': len(sums), 'sha256': digest}, 'release manifest')
+    if directory is not None:
+        check({p.name for p in directory.iterdir()} == set(records), 'other files in the directory')
+        for name, record in records.items():
+            path = directory / name
+            check(path.is_file() and not path.is_symlink() and path.stat().st_size == record['bytes'], name)
+            check(hashlib.sha256(path.read_bytes()).hexdigest() == record['sha256'], name)
+        print('All seven release files match.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cache', type=Path, help='also read the extracted kernel-cache directory')
+    parser.add_argument('--assets', type=Path, help='also read the seven downloaded release files')
     args = parser.parse_args()
     ci()
     starts()
     interplay()
     kernels(args.cache)
+    assets(args.assets)
     print('0.3.2: counts and module list agree.' + (' Cache bytes match.' if args.cache else ''))
 
 
