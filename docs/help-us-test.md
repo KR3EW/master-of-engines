@@ -80,7 +80,8 @@ If you have more time:
 
 ## How to send it
 
-**Of `measure.sh`:** read the file, then paste it into the form below or attach it.
+**Of `measure.sh`:** read the file, then attach it to the form below. It can be too long to paste. If the form does not take
+the ending `.json`, rename it to `.txt`.
 
 `moe tune` prints a text at the end that is made for this: device, driver, version, power, clock and the gain of each switch. It holds
 no names, paths or addresses. **Nothing is sent by the program.** Paste it into the form

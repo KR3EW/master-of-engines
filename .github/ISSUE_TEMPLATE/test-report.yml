@@ -28,7 +28,7 @@ body:
     id: tune
     attributes:
       label: Output of measure.sh, moe tune or moe-bench
-      description: The file of `scripts/measure.sh` (pasted or attached), the text `moe tune` prints at the end, or the table of `moe-bench`. They can be pasted as they are.
+      description: The file of `scripts/measure.sh` (attach it, it can be too long to paste), the text `moe tune` prints at the end, or the table of `moe-bench`.
     validations:
       required: false
   - type: textarea

@@ -473,7 +473,7 @@ finish() {
     say ""
     [ ! -f "$OUT" ] || {
       say "The result is in $OUT."
-      say "Nothing was sent. Read the file, and if you want us to have it, put it into this form:"
+      say "Nothing was sent. Read the file, and if you want us to have it, attach it to this form:"
       say "https://github.com/KR3EW/master-of-engines/issues/new?template=test-report.yml"
     }
   fi

@@ -205,8 +205,7 @@ found = [f"{f}" for f in validate.scan_private(json.loads(text))]
 found += ["a name of this machine" for name in sys.argv[3:] if len(name) >= 3 and name.lower() in text.lower()]
 sys.exit("\n".join(found) or 0)
 EOF
-[ "$(wc -c <"$(ls "$OUT"/*.json)")" -lt 60000 ] || fail "too long for a form on GitHub"
-passed "the file has no path, no address and no name of this machine, and fits into a form"
+passed "the file has no path, no address and no name of this machine"
 
 fresh
 before="$(find "$W/home" "$W/scripts" | sort)"
