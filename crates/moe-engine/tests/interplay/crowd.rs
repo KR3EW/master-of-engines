@@ -617,6 +617,61 @@ fn who_comes_from_the_disk_passes_a_long_prompt() {
     }
 }
 
+/// One place is free, and the conversation of the one that is next comes from disk. It keeps its
+/// place meanwhile: who comes behind it waits. Without [`EngineConfig::fetch_ahead`] that one goes
+/// first.
+#[test]
+fn nobody_takes_the_place_of_one_at_the_disk() {
+    for fetch_ahead in [false, true] {
+        let two = EngineConfig {
+            fetch_ahead,
+            max_active: 2,
+            ..config(false)
+        };
+        let (_dir, mut t) = one_on_disk(&format!("place{fetch_ahead}"), two);
+        t.ask(ask(13, 40, 400));
+        t.until("it writes", |t| t.users[3].got.len() > 3);
+        t.stage.let_disk(0);
+        let next = next_turn(&t, 1, 20);
+        t.ask(next);
+        t.until("it asks the disk", |t| t.stage.disk_owes() > 0);
+        t.ask(ask(14, 60, 5));
+        (0..5).for_each(|_| t.round());
+        let let_in = t.users[5].cached.is_some();
+        assert_eq!(let_in, !fetch_ahead, "fetch_ahead: {fetch_ahead}");
+        t.stage.let_disk(u64::MAX);
+        t.play();
+        whole(&t);
+        assert!(t.users[4].cached >= Some(1390), "{:?}", t.users[4].cached);
+        assert_eq!(t.users[4].first < t.users[5].first, fetch_ahead);
+    }
+}
+
+/// What was fetched ahead has to go again before there is a place for its request: it is fetched
+/// once more, and not read.
+#[test]
+fn what_was_fetched_ahead_and_had_to_go_is_fetched_again() {
+    let ahead = EngineConfig {
+        fetch_ahead: true,
+        max_active: 1,
+        ..config(false)
+    };
+    let (_dir, mut t) = one_on_disk("again", ahead);
+    t.ask(ask(13, 40, 400));
+    let next = next_turn(&t, 1, 5);
+    t.ask(next);
+    t.until("it is there", |t| t.engine.stats().disk_fetched_ahead == 1);
+    // Another program needs the memory of all that lies idle.
+    t.machine.short.store(1, Relaxed);
+    t.until("it has gone", |t| t.machine.open.load(Relaxed) == 1);
+    t.machine.short.store(0, Relaxed);
+    assert!(!t.users[3].ended && t.users[4].cached.is_none(), "too late");
+    t.play();
+    whole(&t);
+    assert_eq!(t.engine.stats().disk_fetched, 2);
+    assert!(t.users[4].cached >= Some(1390), "{:?}", t.users[4].cached);
+}
+
 /// With separate keys a request without one leaves nothing behind, also if it was broken off and
 /// its client has gone.
 #[test]
