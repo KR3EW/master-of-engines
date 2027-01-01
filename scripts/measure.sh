@@ -426,6 +426,7 @@ logged() { awk -v event="\"event\":\"$1\"" -v state="\"state\":\"$2\"" 'index($0
 
 # Waits for the process $1. If something else ends the wait, RESULT says what.
 watch() {
+  local blind=0
   while alive "$1"; do
     if ! alive "$SERVER"; then
       RESULT="$2"
@@ -434,6 +435,11 @@ watch() {
     elif gpu_temperature; then
       if [ "$HIGHEST" = null ] || [ "$TEMP" -gt "$HIGHEST" ]; then HIGHEST="$TEMP"; fi
       [ "$TEMP" -lt "$MAX_TEMP" ] || RESULT=too-hot
+      blind=0
+    elif [ "$LIMIT_FROM" != no-sensor ]; then
+      # It could be read when this script asked whether to start. One look may fail, five in a row do not.
+      blind=$((blind + 1))
+      [ "$blind" -lt 5 ] || RESULT=no-temperature
     fi
     [ -z "$RESULT" ] || return 1
     sleep 1
@@ -628,6 +634,7 @@ measure() {
   complete | incomplete) ;;
   time-limit) say "The $MINUTES minutes are over." ;;
   too-hot) say "The GPU has $HIGHEST degrees: stopped." ;;
+  no-temperature) say "The temperature of the GPU can no longer be read: stopped." ;;
   not-prepared) say "The server lacks a file that it would make while it is measured. Run scripts/serve.sh --prepare again, or use --plain." ;;
   *)
     say "That did not work: $RESULT${REASON:+, $REASON}. The last lines of its log:"

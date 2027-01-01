@@ -90,7 +90,7 @@ leaderboard. It holds:
 | `machine` | what `moe-bench machine` records, see the table above; `null` if that could not be written without private data |
 | `starts` | one entry per start: |
 | `name`, `profile`, `options` | `defaults` or `switches`, the file name of the device profile, and the options of the server without paths and port |
-| `result`, `reason`, `exit_status` | how it ended, in fixed words, for example `complete`, `too-hot` or `did-not-start` |
+| `result`, `reason`, `exit_status` | how it ended, in fixed words, for example `complete`, `too-hot`, `no-temperature` or `did-not-start` |
 | `ready_s`, `gpu_temp_c` | seconds until the first answer; temperature of the GPU before and at most, in whole degrees |
 | `tasks` | for each task its name, whether all its runs counted, and the detail report of `moe-bench` |
 

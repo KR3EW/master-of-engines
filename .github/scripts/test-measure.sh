@@ -468,6 +468,10 @@ hot() { echo 96000 >"$GPU/hwmon/hwmon3/temp1_input"; }
 interrupted "the GPU has 96 degrees" none 1 hot
 holds 'd["starts"][0]["result"] == "too-hot" and d["starts"][0]["gpu_temp_c"] == {"before": 41, "highest": 96}'
 says "The GPU has 96 degrees: stopped."
+lost() { rm "$GPU/hwmon/hwmon3/temp1_input"; }
+interrupted "the sensor is gone" none 1 lost
+holds 'd["starts"][0]["result"] == "no-temperature" and d["starts"][0]["gpu_temp_c"] == {"before": 41, "highest": 41}'
+says "The temperature of the GPU can no longer be read: stopped."
 
 # The same with one task done, and a server that does not end when it is asked.
 #   ended_by WHY STATUS RESULT DEAF [options]      DEAF: once or always

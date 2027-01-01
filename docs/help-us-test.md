@@ -72,7 +72,8 @@ If you have more time:
 - **Four short tasks for each start:** a short answer, prose and code behind a long system text, and reading 8,000 tokens, six times
   each. Most of the time goes into loading.
 - **It stops by itself** when the time is over or the GPU gets too hot: 10 degrees below the critical limit Linux names
-  for it, or 95, a guess, if it names none (`--max-temp` sets another). If the temperature cannot be read, it says so before it asks.
+  for it, or 95, a guess, if it names none (`--max-temp` sets another). If the temperature cannot be read, it says so before it asks; if that
+  fails later, for five seconds, it stops.
   Ctrl-C stops it too. A server that does not end when asked is killed after a minute. What was
   measured until then is in the file. If the machine hangs or switches off, look for a directory with `.part` at the end of its
   name: the finished tasks are in there.
