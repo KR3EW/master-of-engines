@@ -278,8 +278,9 @@ answer. The oldest answer never gives way. Only an answer that is alone and has 
 | `f16` | 5.8 GB | Rounded to half precision. |
 | `fp8` | 3.0 GB | The storage format of the vendor's reference: 8-bit numbers with a power of two per 128 values. The queries of the indexer are rounded in the same way, as there. |
 
-`f16` and `fp8` round what later tokens read, so answers can differ from `f32`. Without the option
-the device profile decides.
+`f16` and `fp8` round what later tokens read, so answers can differ from `f32`. By how much, computed on a CPU and not confirmed
+on the device: [accuracy](accuracy.md#conversations-kept-in-f16-or-fp8-computed-on-a-cpu-not-confirmed-on-the-device). Without the
+option the device profile decides; it has `f32`.
 
 #### Memory for everything else on the machine
 

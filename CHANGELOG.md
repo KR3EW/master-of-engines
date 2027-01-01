@@ -9,6 +9,8 @@
 - With `--disk` a request waits up to an hour for its turn and not 60 seconds (`MOE_QUEUE_TIMEOUT_S`), because with long conversations
   those before it can take many minutes. A value you have set wins, and `--unit` now writes it into the service. Your client
   [has to wait as long](docs/server.md#limits-and-the-queue). Without `--disk` nothing changes.
+- [Computed on a CPU](docs/accuracy.md#conversations-kept-in-f16-or-fp8-computed-on-a-cpu-not-confirmed-on-the-device): what
+  `--conversation-format f16` and `fp8` cost in accuracy, in three texts of up to 95,684 tokens. The default stays `f32`.
 - `moe serve --disk-keep-free SIZE` leaves so much of the disk free, whoever fills it. Off by default.
 - A directory for `--disk-dir` that others can open or that cannot be written to is refused before the model is loaded. Until now
   that was said after minutes of loading.
