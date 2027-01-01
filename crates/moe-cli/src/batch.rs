@@ -672,12 +672,15 @@ fn one(
             logprobs: None,
             prediction: Vec::new(),
             copy_texts: Vec::new(),
+            opening: None,
             cache_key: None,
+            common: false,
             draft: None,
             pass_rule: None,
             background: false,
             urgent: false,
             pictures: Vec::new(),
+            mask: None,
         })
         .map_err(|e| e.to_string())?;
     let mut tokens = Vec::new();

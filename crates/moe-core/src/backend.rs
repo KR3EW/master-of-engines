@@ -733,7 +733,9 @@ pub trait Backend {
     }
 
     /// One round of the proof. The caller calls it between passes, with no prompt under way;
-    /// conversations keep their state. An error means the device must not go on.
+    /// conversations keep their state. An error means the device must not go on, except one that
+    /// begins like those of a prompt without memory: then nothing was proven, and the round is
+    /// due again when there is room.
     fn prove_longer(&mut self) -> Result<(), Self::Error> {
         Ok(())
     }
@@ -788,6 +790,14 @@ pub trait Backend {
     /// were given back ([`Backend::spare_buffers`]) and are needed for it again.
     fn tokens_left_reading(&self) -> u64 {
         self.tokens_left()
+    }
+
+    /// [`Backend::tokens_left_reading`] for a prompt that ends at position `end`: less by what
+    /// the buffers for reading grow by for one that long. A prompt of no more tokens than this
+    /// can be read to its end, if nobody else takes the memory meanwhile.
+    fn tokens_left_to_read(&self, end: u64) -> u64 {
+        let _ = end;
+        self.tokens_left_reading()
     }
 
     /// Whether the backend wants [`Backend::tend_memory`] called while nothing runs.

@@ -117,9 +117,9 @@ impl VkBackend {
         for (i, a) in asks.iter().enumerate() {
             let c = self.conv(a.conversation)?;
             let len = c.tokens.len();
-            let known = picker
-                .sampling(a.conversation)
-                .filter(|(params, _)| draft_drawable(params));
+            let known = picker.sampling(a.conversation).and_then(|(params, seed)| {
+                Some((draft_params(&params, self.kernels.fast.draft_free)?, seed))
+            });
             let fits = a.steps == 1
                 && (a.first_token as usize) < self.model.desc.vocab
                 && len > 0
@@ -166,14 +166,16 @@ impl VkBackend {
         let m = (self.mtp.as_mut()).ok_or_else(|| Error::Plan("no draft block".into()))?;
         let g = &m.groups[&stage];
         let live = asks.len() as u32;
-        let stats = g
-            .program
-            .run(&mut self.gpu, &counts, live, self.opts.mode)?;
+        let stats = g.program.run(&mut self.gpu, &counts, live, self.opts.mode);
         // The commits that waited ran in front. The rows of the drafts are not kept.
-        for a in &mut self.attn {
-            a.deferred.clear();
-        }
-        m.deferred.clear();
+        settle_copies(
+            &self.gpu,
+            stats.is_ok(),
+            &mut self.attn,
+            Some(&mut m.deferred),
+            &mut self.damaged,
+        );
+        let stats = stats?;
         m.store.commit_deferred(&mut self.gpu, &[])?;
         self.last.add(&stats);
         self.read_group(stage, asks).map(Some)
@@ -189,7 +191,7 @@ impl VkBackend {
         if m.groups.get(&stage).is_some_and(|g| g.buffers == now) {
             return Ok(true);
         }
-        if m.group_refused.as_ref() == Some(&(stage, now.clone())) {
+        if m.group_refused.get(&stage) == Some(&now) {
             return Ok(false);
         }
         if let Some(old) = m.groups.remove(&stage) {
@@ -204,7 +206,9 @@ impl VkBackend {
             Some(g) => {
                 m.groups.insert(stage, g);
             }
-            None => m.group_refused = Some((stage, now)),
+            None => {
+                m.group_refused.insert(stage, now);
+            }
         }
         Ok(fits)
     }

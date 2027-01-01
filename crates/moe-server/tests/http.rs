@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use common::json_mask::MaskedToyCodec;
 use common::{MODEL, capabilities, joined, say, start, start_with, test_config};
 use moe_server::{
     Capabilities, ChatCodec, CodecError, Config, Grammar, ModelInfo, OutputSplitter,
@@ -716,6 +717,88 @@ async fn a_call_without_arguments_has_an_empty_object() {
     }
 }
 
+/// Such a call cannot come back in the next turn: the prompt format refuses its name, and with it
+/// the whole conversation from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_with_an_impossible_name_is_text() {
+    let tools = json!([{"type": "function", "function": {"name": "wetter"}}]);
+    let body = with(user("x"), json!({"tools": tools}));
+    let ort = r#"{"ort": "Köln"}"#;
+    let long = "x".repeat(65);
+    let server = start(ToyScript::default()).await;
+    for name in ["", "get wetter", "wetter!", long.as_str()] {
+        // Alone it is no call at all; before a good one it takes no number.
+        for good in [false, true] {
+            let mut calls = vec![(name, ort)];
+            if good {
+                calls.push((" wetter\n", ort));
+            }
+            server.engine.set_script(ToyScript {
+                tokens: script_tokens("", "Moment. ", &calls),
+                ..ToyScript::default()
+            });
+            for (text, reason, calls) in both_ways(&server, &body).await {
+                assert_eq!(text, format!("Moment. {name}{ort}"), "{name:?}");
+                if good {
+                    assert_eq!(reason, "tool_calls", "{name:?}");
+                    assert_eq!(calls, [("wetter".to_owned(), ort.to_owned())], "{name:?}");
+                } else {
+                    assert_eq!((reason.as_str(), calls), ("stop", vec![]), "{name:?}");
+                }
+            }
+        }
+    }
+    let response = server.post(&body).await;
+    let adjusted = response.header("x-moe-adjusted").unwrap();
+    assert!(adjusted.contains("passed on as text"), "{adjusted}");
+}
+
+/// The messages client libraries build from a stream carry fields of their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answers_come_back_as_client_libraries_keep_them() {
+    let server = start(say("ok")).await;
+    let turn = |parsed: Value, arguments: Value, extra: Value| {
+        json!({"model": MODEL, "messages": [
+            {"role": "user", "content": "x"},
+            {"role": "assistant", "content": "", "refusal": null, "annotations": null,
+             "audio": null, "function_call": null, "parsed": parsed, "tool_calls": [
+                {"id": "abc123def", "type": "function", "index": 0, "extra": extra,
+                 "function": {"name": "f", "arguments": "{}", "parsed_arguments": arguments}}]},
+            {"role": "tool", "tool_call_id": "abc123def", "content": "y"},
+        ]})
+    };
+    let response = server
+        .post(&turn(json!(null), json!(null), json!(null)))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(response.header("x-moe-ignored"), None);
+    let response = server
+        .post(&turn(json!({"a": 1}), json!({"b": 2}), json!(null)))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(
+        response.header("x-moe-ignored"),
+        Some("messages[].parsed, messages[].tool_calls[].function.parsed_arguments")
+    );
+    // What nobody knows is still refused by name.
+    let response = server.post(&turn(json!(null), json!(null), json!(1))).await;
+    assert_eq!(
+        response.json()["error"]["param"],
+        "messages[1].tool_calls[0].extra"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_model_can_be_asked_for() {
+    let server = start(say("ok")).await;
+    let one = server.get(&format!("/v1/models/{MODEL}")).await;
+    assert_eq!(one.status, 200);
+    assert_eq!(one.json(), server.get("/v1/models").await.json()["data"][0]);
+    let none = server.get("/v1/models/some/other").await;
+    assert_eq!(none.status, 404);
+    assert_eq!(none.json()["error"]["code"], "model_not_found");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_and_unsupported_parameters_are_named() {
     let server = start(say("ok")).await;
@@ -890,13 +973,32 @@ async fn json_output_is_refused_without_grammar_masking() {
     assert_eq!(server.post(&with(user("x"), text)).await.status, 200);
     assert_eq!(server.engine.last_request().unwrap().grammar, None);
 
-    // An engine that reports the capability gets the schema, in the key
-    // order of the request.
+    // Engine, codec and configuration have to agree: one alone is not enough.
+    let object = json!({"response_format": {"type": "json_object"}});
+    let on = Config {
+        structured_output: true,
+        ..test_config()
+    };
     let masking = Capabilities {
         grammar: true,
         ..capabilities()
     };
-    let server = start_with(say("{}"), test_config(), masking, Arc::new(ToyCodec)).await;
+    let codec = || Arc::new(MaskedToyCodec { thinks: true });
+    for server in [
+        start_with(say("{}"), test_config(), masking, codec()).await,
+        start_with(say("{}"), on.clone(), capabilities(), codec()).await,
+        start_with(say("{}"), on.clone(), masking, Arc::new(ToyCodec)).await,
+    ] {
+        let response = server.post(&with(user("x"), object.clone())).await;
+        assert_eq!(response.status, 400);
+        let models = server.get("/v1/models").await.json();
+        assert_eq!(models["data"][0]["capabilities"]["grammar"], false);
+    }
+
+    // Together they give the engine the schema, in the key order of the request, and a mask.
+    let server = masked_server(say("{}")).await;
+    let models = server.get("/v1/models").await.json();
+    assert_eq!(models["data"][0]["capabilities"]["grammar"], true);
     let raw = r#"{"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_schema","json_schema":{"name":"antwort","strict":true,"schema":{"type":"object","zeta":1,"alpha":2}}}}"#;
     let response = server
         .send("POST", "/v1/chat/completions", &[], raw.as_bytes())
@@ -909,7 +1011,7 @@ async fn json_output_is_refused_without_grammar_masking() {
             r#"{"type":"object","zeta":1,"alpha":2}"#.to_owned()
         ))
     );
-    let object = json!({"response_format": {"type": "json_object"}});
+    assert!(sent.mask.is_some());
     assert_eq!(server.post(&with(user("x"), object)).await.status, 200);
     assert_eq!(
         server.engine.last_request().unwrap().grammar,
@@ -922,6 +1024,148 @@ async fn json_output_is_refused_without_grammar_masking() {
         response.json()["error"]["param"],
         "response_format.json_schema.schema"
     );
+}
+
+/// A server that holds answers to a form.
+async fn masked_server(script: ToyScript) -> common::TestServer {
+    let config = Config {
+        structured_output: true,
+        ..test_config()
+    };
+    let masking = Capabilities {
+        grammar: true,
+        ..capabilities()
+    };
+    let codec = Arc::new(MaskedToyCodec { thinks: true });
+    start_with(script, config, masking, codec).await
+}
+
+/// Which output a request may have: whether every token of `text` is allowed in turn, and
+/// whether it may end there.
+fn follows(server: &common::TestServer, tokens: &[u32]) -> (bool, bool) {
+    let mask = server.engine.last_request().unwrap().mask.unwrap();
+    let mut output = mask.follow(512, &[ToyCodec::EOS]);
+    for &token in tokens {
+        if !output.allows(token) {
+            assert!(output.accept(token).is_err());
+            return (false, false);
+        }
+        output.accept(token).unwrap();
+    }
+    (true, output.allows(ToyCodec::EOS))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_call_and_strict_arguments_become_a_mask() {
+    let tools = json!([
+        {"type": "function", "function": {"name": "wetter", "strict": true,
+            "parameters": {"const": {"ort": "k"}}}},
+        {"type": "function", "function": {"name": "wett"}},
+    ]);
+    let server = masked_server(say("ok")).await;
+    let ask = |extra: Value| with(with(user("x"), json!({"tools": tools})), extra);
+    let call = |name: &str, args: &str| {
+        let mut tokens = script_tokens("", "", &[(name, args)]);
+        tokens.pop();
+        tokens
+    };
+    let think = |rest: Vec<u32>| {
+        let mut all = vec![ToyCodec::THINK];
+        all.extend(ToyCodec::text("Hm {"));
+        all.push(ToyCodec::END_THINK);
+        all.extend(rest);
+        all
+    };
+    let (right, wrong) = (r#"{"ort":"k"}"#, r#"{"ort":"b"}"#);
+    let (yes, open, no) = ((true, true), (true, false), (false, false));
+
+    // Without strict tools `auto` has no mask at all.
+    let plain = json!({"tools": [tools[1].clone()], "tool_choice": "auto"});
+    assert_eq!(server.post(&with(user("x"), plain)).await.status, 200);
+    assert!(server.engine.last_request().unwrap().mask.is_none());
+    // Nor have strict tools nobody may call.
+    let none = ask(json!({"tool_choice": "none"}));
+    assert_eq!(server.post(&none).await.status, 200);
+    assert!(server.engine.last_request().unwrap().mask.is_none());
+
+    // Strict: text stays free, only the arguments of that tool are held.
+    assert_eq!(server.post(&ask(json!({}))).await.status, 200);
+    assert_eq!(follows(&server, &ToyCodec::text("Ja.")), yes);
+    assert_eq!(follows(&server, &think(ToyCodec::text("Ja."))), yes);
+    assert_eq!(follows(&server, &think(call("wetter", right))), yes);
+    assert_eq!(follows(&server, &call("wetter", wrong)), no);
+    assert_eq!(follows(&server, &call("wett", "irgendwas")), yes);
+    assert_eq!(follows(&server, &call("wind", "{}")), no);
+
+    // Required: a call, after reasoning if the model likes; more may follow.
+    let required = ask(json!({"tool_choice": "required"}));
+    assert_eq!(server.post(&required).await.status, 200);
+    assert_eq!(follows(&server, &[]), open);
+    assert_eq!(follows(&server, &ToyCodec::text("Ja.")), no);
+    assert_eq!(follows(&server, &think(vec![])), open);
+    assert_eq!(follows(&server, &think(think(vec![]))), no);
+    assert_eq!(follows(&server, &think(call("wetter", right))), yes);
+    assert_eq!(follows(&server, &call("wett", r#"{"a":1}"#)), yes);
+    assert_eq!(follows(&server, &call("wett", r#"{"a":"#)), open);
+    assert_eq!(follows(&server, &call("wett", "irgendwas")), no);
+    let two = [call("wetter", right), call("wett", "{}")].concat();
+    assert_eq!(follows(&server, &two), yes);
+
+    // Named: this one, once.
+    let named = json!({"type": "function", "function": {"name": "wetter"}});
+    let named = ask(json!({"tool_choice": named}));
+    assert_eq!(server.post(&named).await.status, 200);
+    assert_eq!(follows(&server, &call("wetter", right)), yes);
+    assert_eq!(follows(&server, &call("wett", "{}")), no);
+    assert_eq!(
+        follows(
+            &server,
+            &[call("wetter", right), call("wetter", right)].concat()
+        ),
+        no
+    );
+    // The model still reads of all tools.
+    let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
+    assert!(prompt.contains("wett{}"), "{prompt}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_form_that_cannot_be_kept_is_refused_by_name() {
+    let server = masked_server(say("{}")).await;
+    let tool = |parameters: Value| {
+        json!([{"type": "function",
+            "function": {"name": "x", "strict": true, "parameters": parameters}}])
+    };
+    let named = json!({"type": "function", "function": {"name": "y"}});
+    let begun = json!([{"role": "user", "content": "x"}, {"role": "assistant", "content": "{"}]);
+    for (extra, param) in [
+        (json!({"tool_choice": "required"}), "tool_choice"),
+        (
+            json!({"tool_choice": named, "tools": tool(json!({}))}),
+            "tool_choice",
+        ),
+        (json!({"tool_choice": {"type": "function"}}), "tool_choice"),
+        (json!({"tool_choice": "any"}), "tool_choice"),
+        (
+            json!({"tools": tool(json!({"refuse": 1}))}),
+            "tools[0].function.parameters",
+        ),
+        (
+            json!({"response_format": {"type": "json_schema",
+                "json_schema": {"name": "a", "schema": {"refuse": 1}}}}),
+            "response_format.json_schema.schema",
+        ),
+        (
+            json!({"messages": begun, "continue_final_message": true,
+                "response_format": {"type": "json_object"}}),
+            "continue_final_message",
+        ),
+    ] {
+        let response = server.post(&with(user("x"), extra.clone())).await;
+        assert_eq!(response.status, 400, "{extra}");
+        assert_eq!(response.json()["error"]["param"], param, "{extra}");
+    }
+    assert_eq!(server.engine.counters().started.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1128,6 +1372,48 @@ async fn limits_answer_with_413_429_and_503() {
     let stats = server.get("/v1/moe/stats").await.json();
     assert_eq!(stats["busy_total"], 2);
     assert_eq!(stats["chat_completed_total"], 1);
+}
+
+/// With a long queue time a client often gives up first. Its place in the queue must not stay taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_hangs_up_in_the_queue_leaves_it() {
+    let config = Config {
+        max_concurrent: 1,
+        max_queue: 1,
+        queue_timeout: Duration::from_secs(3600),
+        ..test_config()
+    };
+    let slow = ToyScript {
+        prompt_delay: Duration::from_secs(600),
+        ..say("ok")
+    };
+    let server = start_with(slow, config, capabilities(), Arc::new(ToyCodec)).await;
+    let open = || async {
+        let body = with(user("x"), json!({"stream": true})).to_string();
+        let path = "/v1/chat/completions";
+        server.open("POST", path, &[], body.as_bytes()).await
+    };
+    let queued = |want: u64| {
+        let server = &server;
+        async move {
+            let begun = Instant::now();
+            while server.get("/health").await.json()["requests"]["queued"] != want {
+                assert!(begun.elapsed() < Duration::from_secs(20), "never {want}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    let _first = open().await;
+    while server.engine.counters().started.load(Ordering::SeqCst) < 1 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for _ in 0..2 {
+        let waiting = open().await;
+        queued(1).await;
+        drop(waiting);
+        queued(0).await;
+    }
+    assert_eq!(server.engine.counters().started.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2414,6 +2700,35 @@ async fn numbered_files_are_given_to_copy_from() {
     }
     prompts.dedup();
     assert_eq!(prompts.len(), 1);
+}
+
+/// The engine hears what the answer will begin with only if the server is told to expect it, and
+/// not where the answer goes on with a text of the client. The prompt stays what it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_marker_of_the_reasoning_is_expected_when_asked_for() {
+    let user = json!({"role": "user", "content": "Hello"});
+    let begun = json!({"role": "assistant", "content": "Well", "prefix": true});
+    let mut prompts = Vec::new();
+    for on in [false, true] {
+        let config = Config {
+            expect_reasoning: on,
+            ..test_config()
+        };
+        let server = start_with(say("ok"), config, capabilities(), Arc::new(ToyCodec)).await;
+        for (messages, expected) in [
+            (json!([user]), on.then_some(ToyCodec::THINK)),
+            (json!([user, begun]), None),
+        ] {
+            let reply = server
+                .post(&json!({"model": MODEL, "messages": messages}))
+                .await;
+            assert_eq!(reply.status, 200, "{}", reply.text());
+            let sent = server.engine.last_request().unwrap();
+            assert_eq!(sent.opening, expected, "{on} {messages}");
+            prompts.push(sent.prompt);
+        }
+    }
+    assert_eq!(prompts[..2], prompts[2..]);
 }
 
 /// The toy codec, but plain text is encoded only once the other end of `gate` is dropped.

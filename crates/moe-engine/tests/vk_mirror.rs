@@ -300,12 +300,15 @@ fn engine_drafts_on_the_device_equal_those_of_the_reference() {
                 logprobs: None,
                 prediction: Vec::new(),
                 copy_texts: Vec::new(),
+                opening: None,
                 cache_key: None,
+                common: false,
                 draft: None,
                 pass_rule: None,
                 background: false,
                 urgent: false,
                 pictures: Vec::new(),
+                mask: None,
             })
             .unwrap()
             .collect()
@@ -401,12 +404,15 @@ fn copied_chains_on_the_device_equal_plain_writing() {
                 logprobs: None,
                 prediction: Vec::new(),
                 copy_texts: Vec::new(),
+                opening: None,
                 cache_key: None,
+                common: false,
                 draft: None,
                 pass_rule: None,
                 background: false,
                 urgent: false,
                 pictures: Vec::new(),
+                mask: None,
             })
             .unwrap()
             .collect()
@@ -513,12 +519,15 @@ fn wide_copied_chains_on_the_device_equal_plain_writing() {
                         logprobs: None,
                         prediction: Vec::new(),
                         copy_texts: Vec::new(),
+                        opening: None,
                         cache_key: None,
+                        common: false,
                         draft: None,
                         pass_rule: None,
                         background: false,
                         urgent: false,
                         pictures: Vec::new(),
+                        mask: None,
                     })
                     .unwrap()
                     .collect()

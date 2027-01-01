@@ -11,6 +11,7 @@ use moe_format::{MistralCheckpoint, WeightView};
 use moe_pack::cache::{Header, PREAMBLE_LEN, encode_part, parse_part};
 use moe_pack::codec::{decode_tensor, encode_tensor};
 use moe_pack::key::cache_file_name;
+use moe_pack::sources::Sources;
 use moe_pack::{
     CacheError, CacheKey, Error, FingerprintMode, Layout, PackCache, PackFormat, PackOptions,
     PackPlan, Recipe, pack_checkpoint,
@@ -245,10 +246,11 @@ fn packing_is_deterministic_and_replaces_an_existing_cache() {
         [
             "consolidated.safetensors".to_string(),
             cache_file_name("fast-v0", &first.key.id(), 0),
+            format!("fast-v0-{}.sources.json", first.key.id().short()),
             "params.json".to_string(),
         ]
     );
-    assert_eq!(file_names(other.path()).len(), 1);
+    assert_eq!(file_names(other.path()).len(), 2);
 }
 
 #[test]
@@ -714,7 +716,7 @@ fn bad_sources_and_recipes_fail_cleanly() {
     assert!(error.to_string().contains("never repacked"), "{error}");
     // Small vectors and F32 tensors can be packed if a recipe insists.
     pack(r#"{"name": "c", "rules": [{"select": {"class": "small"}, "format": "int8"}]}"#).unwrap();
-    assert_eq!(file_names(out.path()).len(), 1);
+    assert_eq!(file_names(out.path()).len(), 2);
 
     // A NaN in a weight is an error, and nothing is left behind.
     let poisoned = TempDir::new("moe-pack-nan").unwrap();
@@ -725,4 +727,277 @@ fn bad_sources_and_recipes_fail_cleanly() {
     assert!(error.to_string().contains("not finite"), "{error}");
     assert_eq!(file_names(poisoned.path()).len(), 2);
     assert!(Path::new(&poisoned.join("params.json")).exists());
+}
+
+/// In a container every program has the same process number, and one that was killed leaves its
+/// parts: their names must neither stop another writer nor be taken for its own.
+#[test]
+fn parts_of_another_writer_are_left_alone() {
+    let (dir, checkpoint) = checkpoint(7);
+    let recipe = Recipe::fast_v0();
+    let key = CacheKey::for_checkpoint(&checkpoint, &recipe, FingerprintMode::Quick).unwrap();
+    let name = cache_file_name(&recipe.name, &key.id(), 0);
+    let out = TempDir::new("moe-pack-others").unwrap();
+    let pid = std::process::id();
+    let theirs: Vec<_> = (0..200)
+        .map(|n| out.join(&format!(".{name}.tmp-{pid}-{n}")))
+        .collect();
+    for file in &theirs {
+        std::fs::write(file, b"theirs").unwrap();
+    }
+    pack_checkpoint(&checkpoint, &recipe, out.path(), &options()).unwrap();
+    PackCache::open(out.path(), &recipe, &key)
+        .unwrap()
+        .verify()
+        .unwrap();
+    for file in &theirs {
+        assert_eq!(std::fs::read(file).unwrap(), b"theirs");
+    }
+    drop(dir);
+}
+
+/// The time of a file says when it was used last, and whoever clears up looks at every file by
+/// itself: a part with an old time would go from a cache that is in use.
+#[test]
+fn every_part_is_marked_as_used() {
+    let (dir, checkpoint) = checkpoint(8);
+    let recipe = Recipe::fast_v0();
+    let small = PackOptions {
+        max_part_bytes: 96 * 1024,
+        ..options()
+    };
+    let made = pack_checkpoint(&checkpoint, &recipe, dir.path(), &small).unwrap();
+    assert!(made.files.len() >= 3);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(90 * 24 * 3600);
+    for file in &made.files {
+        let file = std::fs::File::options().append(true).open(file).unwrap();
+        file.set_modified(old).unwrap();
+    }
+    let cache = PackCache::open(dir.path(), &recipe, &made.key).unwrap();
+    cache.tidy_others(u64::MAX);
+    for file in &made.files {
+        let used = std::fs::metadata(file).unwrap().modified().unwrap();
+        let age = used.elapsed().unwrap_or_default();
+        assert!(age.as_secs() < 3600, "{}: {age:?}", file.display());
+    }
+}
+
+const WEIGHTS: &str = "consolidated.safetensors";
+
+/// [`PackCache::check_sources`], and how often it read.
+fn check(cache: &PackCache, dir: &Path) -> (moe_pack::Result<Sources>, usize) {
+    let checkpoint = MistralCheckpoint::open(dir).unwrap();
+    let mut read = 0;
+    let found = cache.check_sources(&checkpoint, &mut |why, bytes| {
+        assert!(why.contains(WEIGHTS) && bytes > 0, "{why}, {bytes}");
+        read += 1;
+    });
+    (found, read)
+}
+
+fn copy_of(dir: &Path) -> TempDir {
+    let copy = TempDir::new("moe-pack-copy").unwrap();
+    for name in ["params.json", WEIGHTS] {
+        std::fs::write(copy.join(name), std::fs::read(dir.join(name)).unwrap()).unwrap();
+    }
+    copy
+}
+
+fn is_foreign(found: moe_pack::Result<Sources>) -> bool {
+    let error = found.unwrap_err();
+    matches!(error.cache_error(), Some(CacheError::Sources(_)))
+}
+
+/// The checksum taken while packing is that of reading, with scales and in several parts. A copy
+/// is read once and then known; one with a changed matrix is another model, with the same key.
+#[test]
+fn a_copy_keeps_its_cache_and_another_model_does_not() {
+    let (dir, checkpoint) = checkpoint(10);
+    let out = TempDir::new("moe-pack-sources").unwrap();
+    let recipe = Recipe::dense8_v0();
+    let small = PackOptions {
+        max_part_bytes: 200 * 1024,
+        ..options()
+    };
+    let made = pack_checkpoint(&checkpoint, &recipe, out.path(), &small).unwrap();
+    assert!(made.files.len() >= 2);
+    let cache = PackCache::open(out.path(), &recipe, &made.key).unwrap();
+    let known = |dir: &Path, reads: usize| {
+        let (found, read) = check(&cache, dir);
+        assert_eq!((found.unwrap(), read), (Sources::Recorded, reads));
+    };
+    known(dir.path(), 0);
+    let copy = copy_of(dir.path());
+    known(copy.path(), 1);
+    known(copy.path(), 0);
+
+    // One byte of a packed matrix where the fingerprint does not look.
+    let weight = checkpoint
+        .weight_by_name("layers.2.attention.wk.weight")
+        .unwrap();
+    let file = &checkpoint.catalog().files()[0];
+    let header = file.file_len() - file.data_len();
+    let from = header + weight.tensor().info().begin;
+    let sampled = |at: u64| {
+        (0..16).any(|i| {
+            let sample = header + (file.data_len() - 4096) * i / 15;
+            (sample..sample + 4096).contains(&at)
+        })
+    };
+    let at = (from..from + weight.raw().len() as u64).find(|at| !sampled(*at));
+    let mut bytes = std::fs::read(copy.join(WEIGHTS)).unwrap();
+    bytes[at.unwrap() as usize] ^= 1;
+    std::fs::write(copy.join(WEIGHTS), bytes).unwrap();
+    let changed = MistralCheckpoint::open(copy.path()).unwrap();
+    let key = CacheKey::for_checkpoint(&changed, &recipe, FingerprintMode::Quick).unwrap();
+    assert_eq!(key, made.key);
+    let (found, read) = check(&cache, copy.path());
+    assert!(is_foreign(found));
+    assert_eq!(read, 1);
+}
+
+/// Last change of a file, its content or itself.
+fn last_change(path: &Path) -> std::time::SystemTime {
+    let meta = std::fs::metadata(path).unwrap();
+    let modified = meta.modified().unwrap();
+    #[cfg(unix)]
+    let modified = {
+        use std::os::unix::fs::MetadataExt as _;
+        let since = std::time::Duration::new(
+            meta.ctime().try_into().unwrap(),
+            meta.ctime_nsec().try_into().unwrap(),
+        );
+        modified.max(std::time::UNIX_EPOCH + since)
+    };
+    modified
+}
+
+/// Waits until a file made in `dir` is younger than `path`. Linux can give two files the same time
+/// if only milliseconds lie between them.
+fn let_time_pass(path: &Path, dir: &Path) {
+    let probe = dir.join("time");
+    loop {
+        std::fs::write(&probe, "").unwrap();
+        let made = std::fs::metadata(&probe).unwrap().created();
+        std::fs::remove_file(&probe).unwrap();
+        if made.map_or(true, |made| made > last_change(path)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Without a usable record only the time tells, and that of the last use does not count.
+#[test]
+fn without_a_record_only_a_younger_cache_is_used() {
+    let (dir, checkpoint) = checkpoint(11);
+    let out = TempDir::new("moe-pack-no-record").unwrap();
+    let_time_pass(&dir.join(WEIGHTS), out.path());
+    let recipe = Recipe::fast_v0();
+    let made = pack_checkpoint(&checkpoint, &recipe, out.path(), &options()).unwrap();
+    let cache = PackCache::open(out.path(), &recipe, &made.key).unwrap();
+    if std::fs::metadata(&made.files[0])
+        .unwrap()
+        .created()
+        .is_err()
+    {
+        eprintln!("skipped: this file system does not tell when a file was made");
+        return;
+    }
+    let record = out.join(&format!("fast-v0-{}.sources.json", made.key.id().short()));
+    let good = std::fs::read_to_string(&record).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    let file = std::fs::File::options()
+        .append(true)
+        .open(&made.files[0])
+        .unwrap();
+    file.set_modified(later).unwrap();
+    let copy = copy_of(dir.path());
+    let id = "\"cache\": \"";
+    let at = good.find(id).unwrap() + id.len();
+    let other = if &good[at..=at] == "0" { "1" } else { "0" };
+    let of_another = format!("{}{other}{}", &good[..at], &good[at + 1..]);
+    for bad in [
+        None,
+        Some(""),
+        Some(&good[..good.len() / 2]),
+        Some(&of_another),
+    ] {
+        let _ = std::fs::remove_file(&record);
+        if let Some(bad) = bad {
+            std::fs::write(&record, bad).unwrap();
+        }
+        assert!(!cache.has_record());
+        assert_eq!(check(&cache, dir.path()).0.unwrap(), Sources::Younger);
+        let (found, read) = check(&cache, copy.path());
+        assert!(is_foreign(found));
+        assert_eq!(read, 0);
+    }
+    // It gets the record it would have had.
+    let mut read = 0;
+    cache
+        .record_sources(&checkpoint, &mut |_, _| read += 1)
+        .unwrap();
+    assert_eq!(read, 1);
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), good);
+    assert_eq!(check(&cache, copy.path()).0.unwrap(), Sources::Recorded);
+    // The same time is not younger: nobody can tell which one was first. Last, because macOS moves
+    // the time a file was made with it.
+    std::fs::remove_file(&record).unwrap();
+    file.set_modified(last_change(&dir.join(WEIGHTS))).unwrap();
+    assert!(is_foreign(check(&cache, dir.path()).0));
+}
+
+/// Weights that change while they are packed: nobody knows what the cache holds.
+#[test]
+fn weights_that_change_under_the_work_are_not_kept() {
+    let (dir, checkpoint) = checkpoint(12);
+    let out = TempDir::new("moe-pack-changed").unwrap();
+    let file = dir.join(WEIGHTS);
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, bytes).unwrap();
+    let error =
+        pack_checkpoint(&checkpoint, &Recipe::fast_v0(), out.path(), &options()).unwrap_err();
+    assert!(error.to_string().contains("changed or replaced"), "{error}");
+    assert!(file_names(out.path()).is_empty());
+}
+
+/// A record goes with its cache; one that is left over goes too, unless it may be new.
+#[test]
+fn records_go_with_their_cache() {
+    let (_dir, checkpoint) = checkpoint(13);
+    let out = TempDir::new("moe-pack-records").unwrap();
+    let pack = |recipe: &Recipe| {
+        let made = pack_checkpoint(&checkpoint, recipe, out.path(), &options()).unwrap();
+        PackCache::open(out.path(), recipe, &made.key).unwrap()
+    };
+    drop(pack(&Recipe::fast_v0()));
+    let cache = pack(&Recipe::dense8_v0());
+    let id = "0123456789abcdef";
+    let old = [
+        format!("a-{id}.sources.json"),
+        format!(".b-{id}.sources.json.tmp-1-0-1"),
+    ];
+    let kept = [
+        format!("c-{id}.sources.json"),
+        "my.sources.json".to_string(),
+    ];
+    for name in old.iter().chain(&kept) {
+        std::fs::write(out.join(name), "x").unwrap();
+    }
+    let hours = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    for name in old.iter().chain(&kept[1..]) {
+        let file = std::fs::File::options().append(true).open(out.join(name));
+        file.unwrap().set_modified(hours).unwrap();
+    }
+    cache.tidy_others(u64::MAX);
+    let names = file_names(out.path());
+    assert!(old.iter().all(|n| !names.contains(n)), "{names:?}");
+    assert_eq!(names.len(), 6, "{names:?}");
+    let removed = cache.tidy_others(0);
+    assert_eq!(removed.len(), 1);
+    let names = file_names(out.path());
+    assert!(!names.iter().any(|n| n.starts_with("fast-v0")), "{names:?}");
+    assert!(cache.has_record() && kept.iter().all(|n| names.contains(n)));
 }

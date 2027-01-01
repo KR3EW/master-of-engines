@@ -123,6 +123,11 @@ impl Cache {
             gpu.destroy_buffer(b);
         }
     }
+    /// Bytes on the device.
+    pub(crate) fn bytes(&self, gpu: &Gpu) -> u64 {
+        let sizes = self.0.values().map(|b| gpu.buffer_bytes(*b).unwrap_or(0));
+        sizes.sum()
+    }
     /// Copies made while the model was loaded ([`crate::prompt_weights`]).
     pub(crate) fn of(copies: BTreeMap<usize, BufferId>) -> Self {
         Cache(copies)

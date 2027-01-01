@@ -391,9 +391,9 @@ dependencies = [
 
 [[package]]
 name = "fancy-regex"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
+checksum = "1996b6de38a7c9efb92dddfc0f5da1a909aa1bee8a91641da1372caa861157b7"
 dependencies = [
  "bit-set",
  "regex-automata",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "moe-bench"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "clap",
  "serde",
@@ -683,13 +683,14 @@ dependencies = [
 
 [[package]]
 name = "moe-cli"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "clap",
  "libc",
  "moe-core",
  "moe-engine",
  "moe-format",
+ "moe-grammar",
  "moe-pack",
  "moe-ref",
  "moe-server",
@@ -703,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "moe-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "moe-format",
  "moe-sample",
@@ -711,17 +712,19 @@ dependencies = [
 
 [[package]]
 name = "moe-draft"
-version = "0.3.1"
+version = "0.3.2"
 
 [[package]]
 name = "moe-engine"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aes-gcm",
  "getrandom",
+ "libc",
  "moe-core",
  "moe-draft",
  "moe-format",
+ "moe-grammar",
  "moe-image",
  "moe-pack",
  "moe-ref",
@@ -736,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "moe-eval"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "moe-core",
  "moe-draft",
@@ -755,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "moe-format"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "memmap2",
@@ -764,8 +767,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "moe-grammar"
+version = "0.3.2"
+dependencies = [
+ "moe-tokenizer",
+ "serde_json",
+]
+
+[[package]]
 name = "moe-image"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "image-webp",
  "png",
@@ -777,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "moe-pack"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "memmap2",
  "moe-format",
@@ -789,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "moe-ref"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "moe-core",
  "moe-format",
@@ -802,17 +813,22 @@ dependencies = [
 
 [[package]]
 name = "moe-sample"
-version = "0.3.1"
+version = "0.3.2"
+dependencies = [
+ "moe-grammar",
+]
 
 [[package]]
 name = "moe-server"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "axum",
  "futures-core",
  "hyper",
  "hyper-util",
+ "moe-grammar",
  "moe-image",
+ "moe-sample",
  "moe-tokenizer",
  "png",
  "serde",
@@ -824,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "moe-tokenizer"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "fancy-regex",
  "serde",
@@ -833,11 +849,11 @@ dependencies = [
 
 [[package]]
 name = "moe-twin"
-version = "0.3.1"
+version = "0.3.2"
 
 [[package]]
 name = "moe-vk"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ash",
  "moe-core",
@@ -1077,18 +1093,18 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -36,6 +36,13 @@ A cache consists of one or more **part files** in one directory:
 * Parts are written under a temporary name (`.<final name>.tmp-<pid>-<n>`),
   synced, and renamed into place, part 0 last. A cache whose part 0 exists is
   complete. Part files are never modified after the rename.
+* Beside them lies `<recipe name>-<16 hex digits>.sources.json`, written before
+  part 0 is renamed: what the cache was made from. `files` holds name, size, time of the last
+  change and ctime of every weight file, `tensors` a SHA-256 over the source bytes of all packed
+  tensors, `cache` one over the header checksums of the parts it belongs to. If the
+  times differ, a reader reads those tensors and compares them before it uses the
+  cache. Without this file a cache is used only if it came into being after the last change of
+  every weight file.
 
 ## 2. Layout of a part
 

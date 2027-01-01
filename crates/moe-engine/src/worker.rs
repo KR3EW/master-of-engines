@@ -109,6 +109,13 @@ pub(crate) struct ConvRec<C> {
     pub(crate) begun: bool,
 }
 
+/// Whether a request under `key` may know of what was read under `owner`. With `separate`
+/// ([`EngineConfig::separate_keys`]) every request from outside has a key, a random one if it came
+/// without ([`Worker::enqueue`]); what has none is a beginning of the operator, for everybody.
+pub(crate) fn visible(separate: bool, owner: Option<u64>, key: Option<u64>) -> bool {
+    !separate || owner.is_none() || owner == key
+}
+
 impl<C> ConvRec<C> {
     /// An empty record, busy.
     pub(crate) fn new(key: Option<u64>, clock: u64) -> Self {
@@ -186,9 +193,9 @@ pub(crate) struct Counters {
     room_pauses: u64,
     /// Requests that gave their memory to older ones and began once more.
     room_restarts: u64,
-    logit_rows_read: u64,
-    picked_rows: u64,
-    head_shortcuts: u64,
+    pub(crate) logit_rows_read: u64,
+    pub(crate) picked_rows: u64,
+    pub(crate) head_shortcuts: u64,
     shortlists_sent: u64,
     shortlists_off: u64,
     /// Writing passes by row count (index `rows - 1`): passes and seconds.
@@ -452,15 +459,17 @@ impl<B: Backend> Core<B> {
 }
 
 /// Sampler settings of one conversation.
-struct PickEntry {
-    params: SamplerParams,
-    seed: u64,
-    logprobs: Option<u32>,
+pub(crate) struct PickEntry {
+    pub(crate) params: SamplerParams,
+    pub(crate) seed: u64,
+    pub(crate) logprobs: Option<u32>,
 }
 
 /// State shared between the picker, the adapter and the worker (one thread).
 pub(crate) struct Shared {
     picks: RefCell<HashMap<u64, PickEntry>>,
+    /// Token masks of the conversations that have one.
+    masks: crate::masked::Masks,
     /// Log probabilities of the rows of the running pass, in the order of the picker calls.
     pub(crate) row_logprobs: RefCell<Vec<Option<TokenLogprob>>>,
     /// Log probabilities of committed tokens by (conversation, position of the token).
@@ -487,6 +496,7 @@ impl Shared {
     pub(crate) fn with_shortlist(shortlist: crate::shortlist::DraftShortlist) -> Self {
         Shared {
             picks: RefCell::default(),
+            masks: crate::masked::Masks::default(),
             row_logprobs: RefCell::default(),
             logprobs: RefCell::default(),
             error: RefCell::default(),
@@ -595,28 +605,15 @@ impl DraftPicker for MtpPicker<'_> {
     fn pick(&mut self, conversation: u64, position: u64, logits: &[f32]) -> Option<DraftPick> {
         let picks = self.0.picks.borrow();
         let entry = picks.get(&conversation)?;
-        // Greedy decoding draws from a point mass; the softmax of the draft logits says more
-        // about how sure the draft head is.
-        let space = if entry.params.temperature == 0.0 {
-            LogprobSpace::Model
-        } else {
-            LogprobSpace::Sampling
-        };
-        let (choice, logprobs) =
-            moe_sample::sample_with_logprobs(logits, &entry.params, entry.seed, position, 0, space)
-                .ok()?;
-        let probability = logprobs.chosen.logprob.exp();
-        Some(DraftPick {
-            token: choice.token,
-            probability: if probability.is_finite() {
-                probability as f32
-            } else {
-                0.0
-            },
-        })
+        let masked = (self.0.masks).draft(conversation, position, logits, entry);
+        masked.unwrap_or_else(|| entry.draft(logits, position))
     }
 
     fn sampling(&self, conversation: u64) -> Option<(moe_sample::SamplerParams, u64)> {
+        // The device knows no masks: then every step is drawn here.
+        if self.0.masks.holds(conversation) {
+            return None;
+        }
         let picks = self.0.picks.borrow();
         let entry = picks.get(&conversation)?;
         Some((entry.params.clone(), entry.seed))
@@ -624,7 +621,7 @@ impl DraftPicker for MtpPicker<'_> {
 }
 
 /// Log probability of `token` and of the `top` most likely tokens under the model distribution.
-fn model_logprob(
+pub(crate) fn model_logprob(
     logits: &[f32],
     entry: &PickEntry,
     token: u32,
@@ -715,7 +712,7 @@ fn auditing() -> bool {
     AUDIT.load(std::sync::atomic::Ordering::SeqCst)
 }
 fn audit_failure(e: impl std::fmt::Display) {
-    if auditing() {
+    if auditing() && !no_room(&e.to_string()) {
         use std::io::Write;
         let _ = writeln!(std::io::stderr(), "safety stop: backend: {e}");
         std::process::exit(3);
@@ -725,11 +722,18 @@ fn audit_failure(e: impl std::fmt::Display) {
 /// more tokens. An answer to the caller, not a fault of the backend.
 pub const NO_ROOM: &str = "out of conversation memory";
 
+/// How long an idle engine waits before it looks again whether there is memory for the proof of
+/// longer conversations ([`Backend::prove_longer`]).
+const PROVE_AGAIN: Duration = Duration::from_secs(2);
+
+/// Whether a message says so, also from inside another one.
+fn no_room(message: &str) -> bool {
+    message.contains(NO_ROOM)
+}
+
 fn checked<E: std::fmt::Display>(e: E) -> String {
     let message = e.to_string();
-    if !message.starts_with(NO_ROOM) {
-        audit_failure(&message);
-    }
+    audit_failure(&message);
     message
 }
 pub(crate) fn backend_error(error: impl std::fmt::Display) -> ModelError {
@@ -797,7 +801,18 @@ impl<B: Backend> RowModel for Adapter<B> {
             token: r.token,
             logits,
         };
-        if self.backend_picks {
+        if self.shared.masks.any_in(rows) {
+            let logprobs = crate::masked::run_pass(
+                core,
+                &self.shared.masks,
+                &self.shared.picks.borrow(),
+                rows,
+                self.vocab,
+                self.backend_picks,
+                picked,
+            )?;
+            *self.shared.row_logprobs.borrow_mut() = logprobs;
+        } else if self.backend_picks {
             // The backend draws every token itself; full logits only for log probabilities.
             let picks = self.shared.picks.borrow();
             let mut requests = Vec::with_capacity(rows.len());
@@ -920,6 +935,10 @@ impl<B: Backend> RowModel for Adapter<B> {
                 ModelError::State(format!("conversation {} is not open", row.conversation))
             })?;
             rec.tokens.push(row.token);
+            if let Some(&token) = core.picked.get(index as usize) {
+                let masks = &self.shared.masks;
+                masks.commit(row.conversation, row.position + 1, token);
+            }
             if core.keep_logits {
                 let vocab = self.vocab as usize;
                 let at = index as usize * vocab;
@@ -953,7 +972,7 @@ impl<B: Backend> RowModel for Adapter<B> {
                 .convs
                 .get(&row.conversation)
                 .is_some_and(|rec| rec.tokens.len() as u64 == row.position + 1);
-            if !at_end {
+            if !at_end || self.shared.masks.has_failed(row.conversation) {
                 continue;
             }
             let ask = DraftAsk {
@@ -999,7 +1018,13 @@ impl<B: Backend> RowModel for Adapter<B> {
         }
         for (row, pair, ask) in single {
             let started = self.clock.seconds();
-            core.backend.expect_pair(pair);
+            // The pass will ask for logits where the engine draws or reports probabilities; one
+            // computed ahead without them would be computed for nothing.
+            let drawn = self.backend_picks && {
+                let picks = self.shared.picks.borrow();
+                (picks.get(&ask.conversation)).is_some_and(|p| p.logprobs.is_none())
+            };
+            core.backend.expect_pair(pair && drawn);
             let result = if self.mtp_coupled {
                 let mut picker = MtpPicker(&self.shared);
                 core.backend
@@ -1086,6 +1111,10 @@ const CHUNK_JUST_ENDED: Duration = Duration::from_millis(300);
 /// Tokens from which on a conversation slows a short one beside it down enough to matter
 /// ([`Priority::Auto`]).
 const LONG: usize = 100_000;
+
+/// Tokens an answer that runs is left room for beyond its promise before the conversation of the
+/// next request is fetched ([`EngineConfig::fetch_ahead`]): it should not pause for that.
+const AHEAD_SPARE: u32 = 16_384;
 
 /// How old a number may be that is only for the statistics or for work ahead of time.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
@@ -1207,7 +1236,7 @@ fn note_saved<B: Backend>(
     } else {
         counters.save_errors += 1;
         if same {
-            on_disk.refused.insert(conv, len);
+            on_disk.refuse(conv, len);
         }
     }
     if on_disk.urgent == Some(conv) {
@@ -1294,6 +1323,11 @@ struct Worker<B: Backend> {
     disk: Option<Disk<Waiting>>,
     /// The first waiting request has been looked for there.
     looked_up: Vec<Instant>,
+    /// The request whose conversation was looked for before there was a place for it, and that
+    /// conversation once it is here ([`EngineConfig::fetch_ahead`]).
+    next_up: Option<(Instant, Option<u64>)>,
+    /// When [`Worker::look_ahead`] last looked. It compares whole prompts.
+    looked_ahead: Option<Instant>,
     /// The first waiting request found no room beside this many running ones; it is looked at
     /// again when one of them has ended.
     blocked: Option<usize>,
@@ -1308,6 +1342,8 @@ struct Worker<B: Backend> {
     to_settle: Option<u64>,
     settling: Option<Settling>,
     pictures: PictureShelf,
+    /// Keys given to requests that came without one ([`EngineConfig::separate_keys`]).
+    nameless: std::collections::HashSet<u64>,
     totals: Totals,
     stats: Arc<Mutex<EngineStats>>,
     queued: Arc<AtomicUsize>,
@@ -1382,6 +1418,14 @@ pub(crate) fn settle_checkpoints<C>(rec: &mut ConvRec<C>, drop_rest: bool) {
             rec.ahead.push((position, checkpoint));
         }
     }
+}
+
+/// The reading of a prompt was broken off: these are the tokens that are committed.
+fn broken_at<C>(rec: &mut ConvRec<C>, committed: &[u32]) {
+    rec.tokens.clear();
+    rec.tokens.extend_from_slice(committed);
+    rec.checkpoints.retain(|(p, _)| *p <= committed.len());
+    settle_checkpoints(rec, true);
 }
 
 /// Keeps at most `most`, spread over the conversation: drops the inner checkpoint whose
@@ -1511,6 +1555,14 @@ fn close_idle<B: Backend>(
     core.counters.evictions += 1;
 }
 
+/// Closes a conversation whose state is unknown after `error`: nobody may go on from it.
+fn lost<B: Backend>(core: &mut Core<B>, conv: u64, error: impl std::fmt::Display) -> String {
+    let message = checked(error);
+    core.convs.remove(&conv);
+    let _ = core.backend.close(conv).inspect_err(|e| audit_failure(e));
+    message
+}
+
 /// Requests a long conversation ([`EngineConfig::costly_tokens`]) is held for without a turn of its own. A client that
 /// condenses its conversation sends other requests in between, and goes on with the long one
 /// if they fail.
@@ -1575,6 +1627,20 @@ fn saved_idle<B: Backend>(core: &Core<B>, clock: u64) -> Option<u64> {
 fn waits_to_be_saved<B: Backend>(core: &Core<B>) -> Option<u64> {
     let id = core.on_disk.as_ref()?.urgent?;
     core.convs.get(&id).filter(|rec| !rec.busy).map(|_| id)
+}
+
+/// Ends a request that was not let in.
+fn end_unread(request: &Request, mut sink: Box<dyn Sink>, message: &str) {
+    sink.send(Event::End(Summary {
+        finish: Finish::Error(message.to_owned()),
+        prompt_tokens: u32::try_from(request.prompt.len()).unwrap_or(u32::MAX),
+        cached_tokens: 0,
+        completion_tokens: 0,
+        prompt_time: Duration::ZERO,
+        generation_time: Duration::ZERO,
+        first_token_time: None,
+        seed: request.seed.unwrap_or(0),
+    }));
 }
 
 /// Gives memory back because it is needed, one step: what is parked goes first (it lies in the
@@ -1831,7 +1897,13 @@ impl<B: Backend> Worker<B> {
             && config.exact_reuse.is_some()
             && let Some(page) = core.borrow().backend.page_size()
         {
-            match Disk::start(options.shelf.clone(), page, options.under_way) {
+            let mut shelf = options.shelf.clone();
+            // A conversation without the rows of the block that proposes drafts cannot go on with
+            // it, nor the other way round: each kind is read again from its text by the other.
+            if mtp_depth == 0 && core.borrow().backend.desc().mtp.is_some() {
+                shelf.origin.push_str("\ndrafts: without the block");
+            }
+            match Disk::start(shelf, page, options.under_way) {
                 Ok(started) => disk = Some(started),
                 Err(e) => {
                     use std::io::Write as _;
@@ -1843,6 +1915,7 @@ impl<B: Backend> Worker<B> {
             min_tokens: config.disk.as_ref().map_or(0, |o| o.min_tokens.max(1)),
             saved: HashMap::new(),
             refused: HashMap::new(),
+            refused_since: None,
             gone: HashMap::new(),
             urgent: None,
             page_bytes: 0,
@@ -1851,6 +1924,7 @@ impl<B: Backend> Worker<B> {
         });
         let lot = Lot {
             max_bytes: config.max_parked_bytes,
+            separate: config.separate_keys,
             ..Lot::default()
         };
         let shared = Rc::new(Shared::with_shortlist(shortlist));
@@ -1955,11 +2029,14 @@ impl<B: Backend> Worker<B> {
             blocked: None,
             disk,
             looked_up: Vec::new(),
+            next_up: None,
+            looked_ahead: None,
             short: false,
             jobs: Vec::new(),
             next_conv: 1,
             clock: 0,
             lot,
+            nameless: std::collections::HashSet::new(),
             to_settle: None,
             settling: None,
             pictures: PictureShelf::default(),
@@ -1976,6 +2053,20 @@ impl<B: Backend> Worker<B> {
 
     fn enqueue(&mut self, mut request: Request, sink: Box<dyn Sink>, at: Instant) {
         request.urgent &= self.config.priority != Priority::Off;
+        self.arrived = true;
+        if self.config.separate_keys {
+            if self.idle() && !self.asks_the_disk() {
+                self.nameless.clear();
+            }
+            if request.common {
+                request.cache_key = None;
+            } else if request.cache_key.is_none() {
+                // One of its own: it has to find what was read of it if it is broken off.
+                let key = fresh_seed();
+                self.nameless.insert(key);
+                request.cache_key = Some(key);
+            }
+        }
         if self.config.background && request.background {
             self.background.push_back((request, sink, at));
         } else if self.is_urgent(&request) {
@@ -2054,6 +2145,14 @@ impl<B: Backend> Worker<B> {
         Some(usize::try_from(proven).map_or(usize::MAX, |n| n.saturating_sub(rows + 32)))
     }
 
+    /// Whether a request needs a length that is not proven yet. It has to stay in the queue, where
+    /// [`Worker::wants_longer`] finds it: its conversation would come from the disk before the
+    /// proof and take the memory that needs.
+    fn too_long_yet(&self, request: &Request) -> bool {
+        self.proven_limit()
+            .is_some_and(|limit| request.prompt.len() > limit)
+    }
+
     /// Whether the next request, or an answer being written, needs a length not yet proven.
     fn wants_longer(&self) -> bool {
         let Some(limit) = self.proven_limit() else {
@@ -2071,12 +2170,27 @@ impl<B: Backend> Worker<B> {
     }
 
     /// One round of the proof of longer conversations. Prompts under way must be read.
-    fn prove_round(&mut self) -> Result<(), String> {
+    /// Idle conversations make room for it; whoever `can_wait` has them written to disk first.
+    /// `false`: there is no memory for it now, and nothing was proven.
+    fn prove_round(&mut self, can_wait: bool) -> Result<bool, String> {
         // Finished conversations beyond the places that are left go first.
         self.park_rest();
-        let proven = self.core.borrow_mut().backend.prove_longer();
+        let proven = loop {
+            let mut guard = self.core.borrow_mut();
+            let core = &mut *guard;
+            let message = match core.backend.prove_longer() {
+                Ok(()) => break Ok(true),
+                Err(e) => e.to_string(),
+            };
+            if !message.starts_with(NO_ROOM) {
+                break Err(format!("proof of longer conversations: {message}"));
+            }
+            if !free_one(core, &mut self.lot, self.clock, false, can_wait) {
+                break Ok(false);
+            }
+        };
         self.publish();
-        proven.map_err(|e| format!("proof of longer conversations: {e}"))
+        proven
     }
 
     /// Proves longer conversations as soon as one is wanted. Everybody waits meanwhile, which
@@ -2089,11 +2203,54 @@ impl<B: Backend> Worker<B> {
         // These are short enough. Nothing new is let in.
         while self.jobs.iter().any(|j| j.writing_since.is_none()) {
             self.prefill_one();
+            // It may need memory of a conversation that is written first. Nobody else looks after
+            // the disk here.
+            if waits_to_be_saved(&self.core.borrow()).is_some() {
+                self.tend_disk();
+            }
         }
         while self.proven_limit().is_some() {
-            self.prove_round()?;
+            if !self.prove_round(false)? {
+                self.refuse_longer();
+                break;
+            }
         }
         Ok(())
+    }
+
+    /// Ends what needs a length that cannot be proven, because other programs or the
+    /// conversations in use have the memory for it. The others go on.
+    fn refuse_longer(&mut self) {
+        let message = format!(
+            "{NO_ROOM}: longer conversations are not proven on this device yet, and the proof has no room now; free memory or ask again later"
+        );
+        let Some(limit) = self.proven_limit() else {
+            return;
+        };
+        for index in (0..self.jobs.len()).rev() {
+            let written = self
+                .core
+                .borrow()
+                .backend
+                .committed_len(self.jobs[index].conv);
+            if written.is_some_and(|n| n > limit as u64) {
+                self.finish(index, Finish::Error(message.clone()), true);
+            }
+        }
+        while self
+            .waiting
+            .front()
+            .is_some_and(|w| w.0.prompt.len() > limit)
+        {
+            let Some((request, sink, submitted)) = self.waiting.pop_front() else {
+                break;
+            };
+            self.begun.retain(|b| b.submitted != submitted);
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+            self.totals.failed += 1;
+            end_unread(&request, sink, &message);
+        }
+        self.publish();
     }
 
     /// [`Backend::rest`].
@@ -2233,6 +2390,7 @@ impl<B: Backend> Worker<B> {
         }
         let written = self.driver.remove(job.conv).unwrap_or_default();
         self.shared.picks.borrow_mut().remove(&job.conv);
+        self.shared.masks.forget(job.conv);
         self.shared.predictions.borrow_mut().remove(&job.conv);
         self.shared.shortlist.borrow_mut().forget(job.conv);
         self.clock += 1;
@@ -2293,7 +2451,7 @@ impl<B: Backend> Worker<B> {
     /// Tokens of the prompt that would have to be read now.
     fn unread(&self, waiting: &Waiting) -> usize {
         let prompt = &waiting.0.prompt;
-        (prompt.len() - 1).saturating_sub(self.held_reuse(prompt))
+        (prompt.len() - 1).saturating_sub(self.held_reuse(prompt, waiting.0.cache_key))
     }
 
     /// The waiting request that may pass one with `left` tokens to read, which came at
@@ -2334,7 +2492,7 @@ impl<B: Backend> Worker<B> {
         if std::mem::take(&mut self.arrived) {
             self.look_on_disk();
         }
-        let open = self.jobs.iter().filter(|j| !j.background).count();
+        let open = self.places_taken();
         let ended = |t: Instant| t.elapsed() < CHUNK_JUST_ENDED;
         if !self.chunk_ended.is_some_and(ended)
             || self.waiting.is_empty()
@@ -2374,7 +2532,8 @@ impl<B: Backend> Worker<B> {
             let fetch = !waiting.1.cancelled()
                 && !self.looked_up.contains(&waiting.2)
                 && self.begun_for(waiting).is_none()
-                && self.may_be_on_disk(&waiting.0.prompt);
+                && !self.too_long_yet(&waiting.0)
+                && self.may_be_on_disk(&waiting.0);
             match (fetch, &mut self.disk) {
                 (true, Some(disk)) => disk.queue.extend(self.waiting.remove(at)),
                 _ => at += 1,
@@ -2385,14 +2544,89 @@ impl<B: Backend> Worker<B> {
     /// Whether there is memory for a request beside all that the running ones were promised,
     /// idle conversations counted as free: else the prompt that stops could not go on.
     fn has_room_beside(&self, waiting: &Waiting) -> bool {
+        self.has_room_for(waiting, 0)
+    }
+
+    /// The same with `spare` tokens left.
+    fn has_room_for(&self, waiting: &Waiting, spare: u64) -> bool {
         let core = self.core.borrow();
         let (_, promised) = promises(&self.jobs, &core);
         let idle = core.convs.values().filter(|rec| !rec.busy);
         let idle: usize = idle.map(|rec| rec.tokens.len()).sum();
         let answer = answer_room(&waiting.0, waiting.1.written());
-        let need = waiting.0.prompt.len() as u64 + u64::from(answer);
-        let there = core.backend.tokens_left_reading();
+        let need = waiting.0.prompt.len() as u64 + u64::from(answer) + spare;
+        let there = core
+            .backend
+            .tokens_left_to_read(waiting.0.prompt.len() as u64);
         there.saturating_add(idle as u64) >= promised.saturating_add(need)
+    }
+
+    /// Requests other than those in the background that have a place. With
+    /// [`EngineConfig::fetch_ahead`] one that waits for the disk counts: it was next, and nobody is
+    /// to take its place while its conversation comes.
+    fn places_taken(&self) -> usize {
+        let front = |r: &Request| !(self.config.background && r.background);
+        let jobs = self.jobs.iter().filter(|j| !j.background).count();
+        let at_disk = self.disk.iter().filter(|_| self.config.fetch_ahead);
+        let at_disk = at_disk.flat_map(|d| d.fetching.iter().map(|f| &f.request).chain(&d.queue));
+        jobs + at_disk.filter(|w| front(&w.0)).count()
+    }
+
+    /// Looks on disk for the conversation of the request that is next, while all places are taken
+    /// ([`EngineConfig::fetch_ahead`]). Only one at a time, and only if it fits beside what the
+    /// running requests hold and may still write: they do not pause for it, and what was fetched
+    /// does not have to go again before it is used.
+    fn look_ahead(&mut self) {
+        if !self.config.fetch_ahead
+            || self.blocked.is_some()
+            || self.asks_the_disk()
+            || self.places_taken() < self.config.max_active.max(1)
+        {
+            return;
+        }
+        let Some(next) = self.waiting.front() else {
+            return;
+        };
+        if (self.looked_ahead).is_some_and(|at| at.elapsed() < LOOK_EVERY) {
+            return;
+        }
+        self.looked_ahead = Some(Instant::now());
+        if next.1.cancelled()
+            || self.looked_up.contains(&next.2)
+            || self.begun_for(next).is_some()
+            // It stays in front until the proof of its length ([`Worker::prove_wanted`]).
+            || self.too_long_yet(&next.0)
+            || !self.may_be_on_disk(&next.0)
+            || !self.has_room_ahead(next)
+        {
+            return;
+        }
+        self.next_up = Some((next.2, None));
+        if let Some(disk) = &mut self.disk {
+            disk.queue.extend(self.waiting.pop_front());
+        }
+    }
+
+    /// [`Worker::has_room_beside`], and for what the answers that run may write beyond their
+    /// promise.
+    fn has_room_ahead(&self, waiting: &Waiting) -> bool {
+        let more = |j: &Job| {
+            j.request
+                .max_tokens
+                .saturating_sub(j.promised)
+                .min(AHEAD_SPARE)
+        };
+        let spare = self.jobs.iter().map(|j| u64::from(more(j))).sum();
+        self.has_room_for(waiting, spare)
+    }
+
+    /// Whether what was fetched for this request had to go again before there was a place for it:
+    /// then it is worth another look. Forgets it.
+    fn lost_ahead(&mut self, submitted: Instant) -> bool {
+        let Some((_, conv)) = self.next_up.take_if(|a| a.0 == submitted) else {
+            return false;
+        };
+        conv.is_some_and(|conv| !self.core.borrow().convs.contains_key(&conv))
     }
 
     /// Of those that wait, one that is read much sooner than the first goes before it.
@@ -2476,7 +2710,11 @@ impl<B: Backend> Worker<B> {
         self.write_one(false, first);
         self.driver.set_paused(conv, true);
         for other in others {
-            self.driver.set_paused(other, false);
+            // One may have reached the end of its room meanwhile ([`Worker::keep_promises`]).
+            let halted = |j: &Job| j.conv == other && j.halted;
+            if !self.jobs.iter().any(halted) {
+                self.driver.set_paused(other, false);
+            }
         }
     }
 
@@ -2499,13 +2737,16 @@ impl<B: Backend> Worker<B> {
         Ok((conv, reuse))
     }
 
-    /// The longest prefix `prompt` shares with any conversation the backend holds (at most
+    /// The longest prefix `prompt` shares with any conversation `key` may know of (at most
     /// all but its last token), whether or not a checkpoint covers it.
-    fn longest_common(&self, prompt: &[u32]) -> usize {
+    fn longest_common(&self, prompt: &[u32], key: Option<u64>) -> usize {
+        let separate = self.config.separate_keys;
         let core = self.core.borrow();
         let limit = prompt.len().saturating_sub(1);
+        let parked = self.lot.parked.iter();
         core.convs
             .values()
+            .filter(|rec| visible(separate, rec.key, key))
             .map(|rec| {
                 rec.tokens
                     .iter()
@@ -2513,7 +2754,11 @@ impl<B: Backend> Worker<B> {
                     .take_while(|(a, b)| a == b)
                     .count()
             })
-            .chain(self.lot.parked.iter().map(|p| p.image.common(prompt)))
+            .chain(
+                parked
+                    .filter(|p| visible(separate, p.key, key))
+                    .map(|p| p.image.common(prompt)),
+            )
             .max()
             .unwrap_or(0)
             .min(limit)
@@ -2527,8 +2772,12 @@ impl<B: Backend> Worker<B> {
         // The last prompt token is the input of the first writing row.
         let limit = prompt.len() - 1;
         let min_reuse = self.config.min_reuse.max(1);
+        let separate = self.config.separate_keys;
         let mut candidates: Vec<Candidate> = Vec::new();
         for (&id, rec) in &core.convs {
+            if !visible(separate, rec.key, key) {
+                continue;
+            }
             // With exact reuse also one that writes: its prompt is read and does not change
             // any more. None is being read when a request is placed ([`Worker::admit`]).
             if rec.busy && !core.exact {
@@ -2574,7 +2823,9 @@ impl<B: Backend> Worker<B> {
                     parked.last_used = clock;
                     let mut rec = ConvRec::new(key, clock);
                     rec.tokens = prompt[..reuse].to_vec();
-                    save_checkpoint(&mut core.backend, id, &mut rec, reuse)?;
+                    if let Err(e) = save_checkpoint(&mut core.backend, id, &mut rec, reuse) {
+                        return Err(lost(core, id, e));
+                    }
                     core.convs.insert(id, rec);
                     core.counters.loads += 1;
                     core.counters.cache_hits += 1;
@@ -2592,7 +2843,7 @@ impl<B: Backend> Worker<B> {
             let owned_by_other = core
                 .convs
                 .get(&source)
-                .is_some_and(|rec| rec.key.is_some() && rec.key != key);
+                .is_some_and(|rec| (separate || rec.key.is_some()) && rec.key != key);
             if checkpoint.is_none()
                 && !owned_by_other
                 && let Some(rec) = core.convs.get_mut(&source)
@@ -2624,9 +2875,9 @@ impl<B: Backend> Worker<B> {
                 && !self.begun.iter().any(|b| b.conv == source)
                 && (i + 1 == rec.checkpoints.len() || rec.asked > 0 && reuse + near >= rec.asked)
             {
-                core.backend
-                    .rollback(source, &rec.checkpoints[i].1)
-                    .map_err(checked)?;
+                if let Err(e) = core.backend.rollback(source, &rec.checkpoints[i].1) {
+                    return Err(lost(core, source, e));
+                }
                 rec.cut(source, reuse, &mut core.on_disk);
                 rec.checkpoints.truncate(i + 1);
                 rec.busy = true;
@@ -2663,7 +2914,9 @@ impl<B: Backend> Worker<B> {
                     begun: false,
                     ended: Instant::now(),
                 };
-                save_checkpoint(&mut core.backend, id, &mut copy, reuse)?;
+                if let Err(e) = save_checkpoint(&mut core.backend, id, &mut copy, reuse) {
+                    return Err(lost(core, id, e));
+                }
                 core.convs.insert(id, copy);
                 core.counters.forks += 1;
                 core.counters.cache_hits += 1;
@@ -2733,14 +2986,15 @@ impl<B: Backend> Worker<B> {
         // The full reserve again, unless it is still needed.
         core.backend.dip_into_reserve(false);
         let (held, promised) = promises(&self.jobs, core);
-        while core.backend.tokens_left_reading() < need.saturating_add(promised) {
+        let end = request.prompt.len() as u64;
+        while core.backend.tokens_left_to_read(end) < need.saturating_add(promised) {
             if free_one(core, &mut self.lot, self.clock, true, true) {
                 continue;
             }
             if fetching || waits_to_be_saved(core).is_some() {
                 return Room::Later;
             }
-            let left = core.backend.tokens_left_reading();
+            let left = core.backend.tokens_left_to_read(end);
             // The request in the background gives way ([`Worker::drop_background`]), also one that
             // was broken off while it was read. Then this is asked again.
             let gives_way = !request.background
@@ -2793,11 +3047,12 @@ impl<B: Backend> Worker<B> {
         self.blocked = Some(self.jobs.len());
     }
 
-    /// Tokens of `prompt` a conversation here can be continued from.
-    fn held_reuse(&self, prompt: &[u32]) -> usize {
+    /// Tokens of `prompt` a conversation here that `key` may know of can be continued from.
+    fn held_reuse(&self, prompt: &[u32], key: Option<u64>) -> usize {
         let core = self.core.borrow();
         core.convs
             .values()
+            .filter(|rec| visible(self.config.separate_keys, rec.key, key))
             .map(|rec| {
                 let common = rec
                     .tokens
@@ -2815,8 +3070,9 @@ impl<B: Backend> Worker<B> {
             .unwrap_or(0)
     }
 
-    /// Whether looking on the disk for the beginning of `prompt` could save a longer read.
-    fn may_be_on_disk(&self, prompt: &[u32]) -> bool {
+    /// Whether looking on the disk for the beginning of the prompt could save a longer read.
+    fn may_be_on_disk(&self, request: &Request) -> bool {
+        let prompt = &request.prompt;
         if self
             .disk
             .as_ref()
@@ -2828,7 +3084,7 @@ impl<B: Backend> Worker<B> {
         let Some(min) = core.on_disk.as_ref().map(|d| d.min_tokens) else {
             return false;
         };
-        prompt.len() > min && prompt.len() > self.held_reuse(prompt) + min
+        prompt.len() > min && prompt.len() > self.held_reuse(prompt, request.cache_key) + min
     }
 
     /// Whether a request waits until it is known what of its conversation is on disk, or until
@@ -2836,6 +3092,12 @@ impl<B: Backend> Worker<B> {
     fn asks_the_disk(&self) -> bool {
         let asks = |d: &Disk<Waiting>| d.fetching.is_some() || !d.queue.is_empty();
         self.disk.as_ref().is_some_and(asks)
+    }
+
+    /// Whether nothing can be done before the disk answers, although requests wait: the place that
+    /// is free belongs to one whose conversation comes ([`EngineConfig::fetch_ahead`]).
+    fn only_the_disk_works(&self) -> bool {
+        self.config.fetch_ahead && self.jobs.is_empty() && self.asks_the_disk()
     }
 
     /// Whether the disk needs the worker again soon.
@@ -2976,6 +3238,9 @@ impl<B: Backend> Worker<B> {
             return;
         };
         stage::at_disk(stage::AtDisk::Looks);
+        if let Some(on_disk) = &mut self.core.borrow_mut().on_disk {
+            on_disk.forgive();
+        }
         let begun = Instant::now();
         let others = self.driver.active() > 0;
         while let Some(answer) = disk.answer() {
@@ -3020,10 +3285,11 @@ impl<B: Backend> Worker<B> {
                 .as_ref()
                 .map_or(0, |d| d.min_tokens);
             disk.send(Order::Find {
+                owner: request.0.cache_key.filter(|_| self.config.separate_keys),
                 prompt: prompt.clone(),
                 // The last prompt token is the input of the first writing row.
                 limit: prompt.len() - 1,
-                above: self.held_reuse(prompt) + min,
+                above: self.held_reuse(prompt, request.0.cache_key) + min,
             });
             disk.fetching = Some(Fetching::new(request));
         }
@@ -3048,7 +3314,7 @@ impl<B: Backend> Worker<B> {
         let Some(f) = disk.fetching.as_ref().filter(|f| f.len > 0) else {
             return;
         };
-        if !f.request.1.cancelled() || self.another_waits_for(disk, &f.request.0.prompt[..f.len]) {
+        if !f.request.1.cancelled() || self.another_waits_for(disk, &f.request.0, f.len) {
             return;
         }
         if let Some(conv) = f.conv {
@@ -3064,20 +3330,23 @@ impl<B: Backend> Worker<B> {
         release_fetched(disk, &mut self.waiting, looked_up, &mut self.blocked);
     }
 
-    /// Whether a request that is still to be looked for on the disk goes on from `tokens` and has
-    /// not nearly as much in memory.
-    fn another_waits_for(&self, disk: &Disk<Waiting>, tokens: &[u32]) -> bool {
+    /// Whether a request that is still to be looked for on the disk goes on from the first `len`
+    /// tokens of the one that `left` and has not nearly as much in memory.
+    fn another_waits_for(&self, disk: &Disk<Waiting>, left: &Request, len: usize) -> bool {
+        let tokens = &left.prompt[..len];
+        let separate = self.config.separate_keys;
         let min = (self.core.borrow().on_disk.as_ref()).map_or(0, |d| d.min_tokens);
         let looks = |w: &&Waiting| !self.looked_up.contains(&w.2) && self.begun_for(w).is_none();
         (disk.queue.iter())
             .chain(self.waiting.iter().filter(looks))
             .chain(&self.background)
             .filter(|w| !w.1.cancelled())
-            .map(|w| &w.0.prompt)
-            .any(|p| {
-                p.len() > tokens.len()
-                    && p.starts_with(tokens)
-                    && self.held_reuse(p) + min < tokens.len()
+            .map(|w| &w.0)
+            .filter(|r| !separate || r.cache_key == left.cache_key)
+            .any(|r| {
+                r.prompt.len() > tokens.len()
+                    && r.prompt.starts_with(tokens)
+                    && self.held_reuse(&r.prompt, r.cache_key) + min < tokens.len()
             })
     }
 
@@ -3200,10 +3469,14 @@ impl<B: Backend> Worker<B> {
             *next_conv += 1;
             match core.backend.fill_begin(conv, &f.request.0.prompt[..f.len]) {
                 Ok(true) => {
-                    f.conv = Some(conv);
-                    f.begun = true;
-                    f.asked = Some(Instant::now());
+                    // Before it is marked as begun: the disk owed nothing while this waited for
+                    // memory, so its silence counts from here.
                     disk.fetch(conv);
+                    if let Some(f) = &mut disk.fetching {
+                        f.conv = Some(conv);
+                        f.begun = true;
+                        f.asked = Some(Instant::now());
+                    }
                     return;
                 }
                 Ok(false) => {}
@@ -3217,6 +3490,7 @@ impl<B: Backend> Worker<B> {
     /// Hands one page to the disk, or begins with a conversation. `false`: nothing to do now.
     fn save_step(&mut self, disk: &mut Disk<Waiting>) -> bool {
         let next = self.next_to_save();
+        let separate = self.config.separate_keys;
         let Worker { core, blocked, .. } = self;
         let mut guard = core.borrow_mut();
         let core = &mut *guard;
@@ -3246,6 +3520,7 @@ impl<B: Backend> Worker<B> {
             };
             disk.send(Order::Plan {
                 conv,
+                owner: rec.key.filter(|_| separate),
                 alive: core.convs.keys().copied().collect(),
                 tokens: rec.tokens[..len].to_vec(),
             });
@@ -3365,6 +3640,8 @@ impl<B: Backend> Worker<B> {
             waiting,
             looked_up,
             blocked,
+            jobs,
+            next_up,
             ..
         } = self;
         let mut guard = core.borrow_mut();
@@ -3463,6 +3740,13 @@ impl<B: Backend> Worker<B> {
                             }
                             stage::at_disk(stage::AtDisk::Places);
                             disk.counters.fetched += 1;
+                            if let Some((_, there)) = next_up
+                                .as_mut()
+                                .filter(|a| a.0 == request.2 && !jobs.is_empty())
+                            {
+                                *there = Some(conv);
+                                disk.counters.fetched_ahead += 1;
+                            }
                             disk.counters.fetched_tokens += len as u64;
                         }
                         Err(e) => {
@@ -3491,15 +3775,11 @@ impl<B: Backend> Worker<B> {
     /// Moves waiting requests into free places.
     fn admit(&mut self) {
         self.stop_waiting_for_nobody();
-        while self.jobs.iter().filter(|j| !j.background).count() < self.config.max_active.max(1) {
+        while self.places_taken() < self.config.max_active.max(1) {
             if self.blocked.is_some_and(|n| self.jobs.len() >= n) {
                 break;
             }
             self.blocked = None;
-            // Behind the first one the next may need a length that is not proven yet.
-            if self.wants_longer() {
-                break;
-            }
             // With exact reuse one prompt after the other: the backend's prompt path holds
             // one, and the next request may begin with what this one is reading.
             if self.config.exact_reuse.is_some()
@@ -3509,6 +3789,11 @@ impl<B: Backend> Worker<B> {
                 break;
             }
             self.choose_next();
+            // Behind the first one the next may need a length that is not proven yet, and so may
+            // one that was let past others because most of it is read.
+            if self.wants_longer() {
+                break;
+            }
             let Some(waiting) = self.waiting.pop_front() else {
                 break;
             };
@@ -3516,10 +3801,12 @@ impl<B: Backend> Worker<B> {
             // conversation may need.
             self.park_rest();
             let looked_up = self.looked_up.iter().position(|t| *t == waiting.2);
-            if looked_up.map(|i| self.looked_up.swap_remove(i)).is_none()
+            let looked_up = looked_up.map(|i| self.looked_up.swap_remove(i)).is_some();
+            let lost = self.lost_ahead(waiting.2);
+            if (!looked_up || lost)
                 && !waiting.1.cancelled()
                 && self.begun_for(&waiting).is_none()
-                && self.may_be_on_disk(&waiting.0.prompt)
+                && self.may_be_on_disk(&waiting.0)
             {
                 if let Some(disk) = &mut self.disk {
                     disk.queue.push_back(waiting);
@@ -3547,6 +3834,7 @@ impl<B: Backend> Worker<B> {
             }
             if sink.cancelled() {
                 self.totals.cancelled += 1;
+                self.close_nameless(request.cache_key);
                 continue;
             }
             let seed = match request.seed {
@@ -3569,9 +3857,40 @@ impl<B: Backend> Worker<B> {
                 let (held, bytes) = (self.held_limit(), self.config.max_held_bytes);
                 evict(&mut self.core.borrow_mut(), held, bytes, self.clock);
             }
-            let common = self.longest_common(&request.prompt);
+            let common = self.longest_common(&request.prompt, request.cache_key);
             let first_new = self.next_conv;
-            match self.place(&request.prompt, request.cache_key) {
+            let mut placed = self.place(&request.prompt, request.cache_key);
+            let full = |placed: &Result<_, String>| placed.as_ref().is_err_and(|m| no_room(m));
+            // No memory for one more state: it takes that of an idle conversation.
+            while full(&placed)
+                && free_one(
+                    &mut self.core.borrow_mut(),
+                    &mut self.lot,
+                    self.clock,
+                    true,
+                    true,
+                )
+            {
+                placed = self.place(&request.prompt, request.cache_key);
+            }
+            if full(&placed) && (!self.jobs.is_empty() || self.disk_makes_room()) {
+                // Or that of a running one when it has ended, as if it had not been looked at yet.
+                self.totals.requests -= 1;
+                self.totals.prompt_tokens -= u64::from(total);
+                if request.seed.is_none() {
+                    self.totals.seeds_chosen -= 1;
+                }
+                self.begun.extend(begun);
+                self.waiting.push_front((request, sink, submitted));
+                self.queued.fetch_add(1, Ordering::Relaxed);
+                self.blocked = Some(self.jobs.len());
+                if self.drop_background() {
+                    self.blocked = None;
+                    continue;
+                }
+                break;
+            }
+            match placed {
                 Ok((conv, reuse)) => {
                     let made = conv >= first_new;
                     if let Some(rec) = self.core.borrow_mut().convs.get_mut(&conv) {
@@ -3699,9 +4018,7 @@ impl<B: Backend> Worker<B> {
     /// Ends the job at `index`. With `keep_state` the conversation stays in the backend for
     /// prefix reuse; without, it is closed (after a failure its state is unknown).
     fn finish(&mut self, index: usize, finish: Finish, keep_state: bool) {
-        if let Finish::Error(ref e) = finish
-            && !e.starts_with(NO_ROOM)
-        {
+        if let Finish::Error(ref e) = finish {
             audit_failure(e);
         }
         self.finish_job(index, finish, keep_state);
@@ -3725,11 +4042,7 @@ impl<B: Backend> Worker<B> {
                 if committed > job.request.prompt.len() {
                     return false;
                 }
-                rec.tokens.clear();
-                rec.tokens
-                    .extend_from_slice(&job.request.prompt[..committed]);
-                rec.checkpoints.retain(|(p, _)| *p <= committed);
-                settle_checkpoints(rec, true);
+                broken_at(rec, &job.request.prompt[..committed]);
                 true
             }
             Err(e) => {
@@ -3746,11 +4059,14 @@ impl<B: Backend> Worker<B> {
         }
         self.driver.remove(job.conv);
         self.shared.picks.borrow_mut().remove(&job.conv);
+        self.shared.masks.forget(job.conv);
         self.shared.predictions.borrow_mut().remove(&job.conv);
         self.shared.shortlist.borrow_mut().forget(job.conv);
         let held = self.held_limit();
         self.clock += 1;
-        let keep_state = self.stop_reading(&mut job) && keep_state;
+        // Nobody can go on with a conversation that has no key.
+        let nameless = self.close_nameless(job.request.cache_key);
+        let keep_state = self.stop_reading(&mut job) && keep_state && !nameless;
         {
             let mut guard = self.core.borrow_mut();
             let core = &mut *guard;
@@ -3843,6 +4159,13 @@ impl<B: Backend> Worker<B> {
                 }
                 step.done
             }
+            Err(e) if no_room(&e.to_string()) => {
+                // The conversation stays as far as it was read before.
+                drop(guard);
+                self.settle_for(None);
+                self.publish();
+                return false;
+            }
             Err(e) => {
                 audit_failure(&e);
                 core.convs.remove(&settling.conv);
@@ -3882,7 +4205,9 @@ impl<B: Backend> Worker<B> {
         let Some((_, last)) = rec.checkpoints.last() else {
             return Ok(None);
         };
-        core.backend.rollback(conv, last).map_err(checked)?;
+        if let Err(e) = core.backend.rollback(conv, last) {
+            return Err(lost(core, conv, e));
+        }
         let tokens = rec.tokens[..end].to_vec();
         rec.cut(conv, from, &mut core.on_disk);
         rec.busy = true;
@@ -3914,11 +4239,16 @@ impl<B: Backend> Worker<B> {
 
     /// A request is there: goes on with an answer being read if the request continues it (it
     /// would read the same rows itself), else gives up at once.
-    fn settle_for(&mut self, prompt: Option<&[u32]>) {
+    fn settle_for(&mut self, request: Option<&Request>) {
         let Some(settling) = &self.settling else {
             return;
         };
-        if prompt.is_some_and(|p| p.starts_with(&settling.tokens)) {
+        let owner = (self.core.borrow().convs.get(&settling.conv)).and_then(|rec| rec.key);
+        let goes_on = |r: &Request| {
+            visible(self.config.separate_keys, owner, r.cache_key)
+                && r.prompt.starts_with(&settling.tokens)
+        };
+        if request.is_some_and(goes_on) {
             while self.settle_step() {}
             return;
         }
@@ -3972,11 +4302,13 @@ impl<B: Backend> Worker<B> {
             let Some(&(end, _)) = rec.checkpoints.last() else {
                 return;
             };
-            if lot.covers(&rec.tokens[..end], clock) {
+            if lot.covers(&rec.tokens[..end], rec.key, clock) {
                 return;
             }
             let started = Instant::now();
-            let known: Vec<_> = lot.parked.iter().map(|p| &p.image).collect();
+            let known = lot.parked.iter();
+            let known = known.filter(|p| visible(lot.separate, p.key, rec.key));
+            let known: Vec<_> = known.map(|p| &p.image).collect();
             let points = worth_parking(&rec.checkpoints);
             match core.backend.save_image(id, &points, &known) {
                 Ok(Some(image)) => {
@@ -3998,8 +4330,82 @@ impl<B: Backend> Worker<B> {
         });
     }
 
+    /// Takes those out of the queues who left them: nobody waits behind them, and they take no
+    /// place of [`EngineConfig::max_queue`].
+    fn drop_left(&mut self) {
+        let mut at = 0;
+        while at < self.waiting.len() {
+            if !self.waiting[at].1.cancelled() {
+                at += 1;
+            } else if let Some((request, _, submitted)) = self.waiting.remove(at) {
+                if at == 0 {
+                    self.blocked = None;
+                }
+                self.forget(submitted, request.cache_key, request.background);
+            }
+        }
+        // What was broken off belongs to the one that waits already, else to the first one here.
+        let mut first = !self.waiting.iter().any(|w| w.0.background);
+        let mut at = 0;
+        while at < self.background.len() {
+            if !self.background[at].1.cancelled() {
+                at += 1;
+                first = false;
+            } else if let Some((request, _, submitted)) = self.background.remove(at) {
+                self.forget(submitted, request.cache_key, first);
+            }
+        }
+    }
+
+    /// Books a request that left before it was let in. What was read for it is idle from now on;
+    /// `background`: also what [`Worker::break_off`] kept.
+    fn forget(&mut self, submitted: Instant, key: Option<u64>, background: bool) {
+        self.queued.fetch_sub(1, Ordering::Relaxed);
+        self.totals.requests += 1;
+        self.totals.cancelled += 1;
+        self.looked_up.retain(|t| *t != submitted);
+        let mut core = self.core.borrow_mut();
+        self.begun.retain(|b| {
+            if b.submitted == submitted
+                && let Some(rec) = core.convs.get_mut(&b.conv)
+            {
+                rec.begun = false;
+            }
+            b.submitted != submitted
+        });
+        if background && self.config.background {
+            self.background_cached = None;
+            if let Some(conv) = self.broken_off.take()
+                && let Some(rec) = core.convs.get_mut(&conv)
+            {
+                rec.busy = false;
+                rec.last_used = self.clock;
+            }
+        }
+        drop(core);
+        self.close_nameless(key);
+    }
+
+    /// The request with this key has ended. If it came without one, nobody can go on with what was
+    /// read for it before it was set back ([`EngineConfig::separate_keys`]).
+    fn close_nameless(&mut self, key: Option<u64>) -> bool {
+        let Some(key) = key.filter(|key| self.nameless.remove(key)) else {
+            return false;
+        };
+        let mut core = self.core.borrow_mut();
+        let left = core.convs.iter();
+        let left = left.filter(|(_, rec)| !rec.busy && rec.key == Some(key));
+        let left: Vec<u64> = left.map(|(&id, _)| id).collect();
+        for id in left {
+            core.convs.remove(&id);
+            let _ = core.backend.close(id).inspect_err(|e| audit_failure(e));
+        }
+        true
+    }
+
     /// Ends every job whose receiver asked to stop or went away.
     fn drop_cancelled(&mut self) {
+        self.drop_left();
         for index in (0..self.jobs.len()).rev() {
             // While its rows are read together with others its pages are still being written: it
             // ends with them.
@@ -4102,11 +4508,15 @@ impl<B: Backend> Worker<B> {
             return false;
         }
         let left = |prompt: &[u32], read: usize| (prompt.len() - 1).saturating_sub(read);
-        let known = self.longest_common(&request.prompt);
+        let known = self.longest_common(&request.prompt, request.cache_key);
         let own = left(&request.prompt, known);
         let others = unread.iter().map(|j| left(&j.request.prompt, j.read));
         let small = own <= JOIN_PROMPT && others.clone().all(|n| n <= JOIN_PROMPT);
         let shared = |j: &&Job| {
+            let separate = self.config.separate_keys;
+            if !visible(separate, j.request.cache_key, request.cache_key) {
+                return 0;
+            }
             let common = j.request.prompt.iter().zip(&request.prompt);
             common.take_while(|(a, b)| a == b).count()
         };
@@ -4441,7 +4851,28 @@ impl<B: Backend> Worker<B> {
                     Turn::Given { step, seconds } => (step, seconds),
                     _ => {
                         let started = Instant::now();
-                        let step = core.backend.prefill_step(task).map_err(checked)?;
+                        let step = match core.backend.prefill_step(task) {
+                            Ok(step) => step,
+                            Err(e) => {
+                                let message = checked(e);
+                                let Some(task) = job.prefill.take_if(|_| no_room(&message)) else {
+                                    return Err(message);
+                                };
+                                // This reading has ended. It begins again from what is there.
+                                let there = core.backend.prefill_abort(task).map_err(checked)?;
+                                let there = usize::try_from(there).unwrap_or(usize::MAX);
+                                let there = prompt.get(..there).ok_or_else(|| message.clone())?;
+                                broken_at(rec, there);
+                                job.read = there.len();
+                                let can_wait = !core.urgent;
+                                if free_one(core, lot, *clock, true, can_wait)
+                                    || waits_to_be_saved(core).is_some()
+                                {
+                                    return Ok(None);
+                                }
+                                return Err(message);
+                            }
+                        };
                         (step, started.elapsed().as_secs_f64())
                     }
                 };
@@ -4518,6 +4949,11 @@ impl<B: Backend> Worker<B> {
                 logprobs: job.request.logprobs,
             },
         );
+        if let Some(mask) = &job.request.mask {
+            let vocab = core.borrow().backend.desc().vocab;
+            let next = prompt.len() as u64;
+            (shared.masks).start(job.conv, mask, vocab, &config.eos, next);
+        }
         if !job.request.prediction.is_empty() {
             shared.predictions.borrow_mut().insert(
                 job.conv,
@@ -4542,6 +4978,7 @@ impl<B: Backend> Worker<B> {
             .start_with_texts(job.conv, prompt, &job.request.copy_texts, rules)
             .map_err(checked)?;
         driver.set_draft(job.conv, job.request.draft);
+        driver.set_opening(job.conv, job.request.opening);
         job.prompt_time = job.admitted.elapsed();
         job.writing_since = Some(Instant::now());
         // Only with `max_tokens` 0: the driver ends the conversation before the first pass.
@@ -4567,7 +5004,13 @@ impl<B: Backend> Worker<B> {
                 self.config.read_pause
             };
             let step = Instant::now();
+            let before = self.core.borrow().counters.prefill_steps;
             self.prefill_one();
+            // Nothing was read, and the disk is only looked after between two rounds.
+            let waits = {
+                let core = self.core.borrow();
+                core.counters.prefill_steps == before && waits_to_be_saved(&core).is_some()
+            };
             // Read together the prompts are done so much sooner that the others can write twice
             // as often meanwhile.
             let pause = match self.joint.is_empty() {
@@ -4584,7 +5027,7 @@ impl<B: Backend> Worker<B> {
             // With exact reuse the next prompt is let in only now that this one is read.
             self.admit();
             first = self.first_token_due();
-            if first || over {
+            if first || over || waits {
                 break;
             }
         }
@@ -4824,7 +5267,11 @@ impl<B: Backend> Worker<B> {
         // A block only where the backend can take it now: not beside a prompt being read.
         let mut blocks = self.config.copy.blocks;
         if blocks > 0 {
-            let takes = alone && {
+            // Of a masked answer every row would bring its logits to the host.
+            let writes = |j: &&Job| j.writing_since.is_some() && !self.driver.is_paused(j.conv);
+            let mut writing = self.jobs.iter().filter(writes);
+            let masked = writing.any(|j| self.shared.masks.holds(j.conv));
+            let takes = alone && !masked && {
                 let backend = &mut self.core.borrow_mut().backend;
                 matches!(backend.takes_chain(blocks), Ok(true))
             };
@@ -4873,7 +5320,12 @@ impl<B: Backend> Worker<B> {
             // A writing pass between two steps of a prefill.
             self.core.borrow_mut().counters.prefill_interleaved_passes += 1;
         }
+        // Whose mask leaves no token: the pass holds an end token in its place.
+        let mut broken = self.shared.masks.take_failed();
         for (conv, token) in tokens {
+            if broken.contains_key(&conv) && self.config.eos.contains(&token) {
+                continue;
+            }
             let Some(job) = self
                 .jobs
                 .iter_mut()
@@ -4901,8 +5353,16 @@ impl<B: Backend> Worker<B> {
         }
         self.shared.logprobs.borrow_mut().clear();
         for (conv, reason) in finished {
-            if let Some(index) = self.jobs.iter().position(|j| j.conv == conv) {
+            if let Some(index) = self.jobs.iter().position(|j| j.conv == conv)
+                && !broken.contains_key(&conv)
+            {
                 self.finish(index, finish_of(reason), true);
+            }
+        }
+        for (conv, message) in broken.drain() {
+            if let Some(index) = self.jobs.iter().position(|j| j.conv == conv) {
+                // What was computed is right; no fault of the backend.
+                self.finish_job(index, Finish::Error(message), true);
             }
         }
         self.hand_out_shortlists();
@@ -5039,18 +5499,9 @@ impl<B: Backend> Worker<B> {
             self.waiting.append(&mut disk.queue);
         }
         self.waiting.append(&mut self.background);
-        while let Some((request, mut sink, _)) = self.waiting.pop_front() {
+        while let Some((request, sink, _)) = self.waiting.pop_front() {
             self.queued.fetch_sub(1, Ordering::Relaxed);
-            sink.send(Event::End(Summary {
-                finish: Finish::Error(message.to_owned()),
-                prompt_tokens: u32::try_from(request.prompt.len()).unwrap_or(u32::MAX),
-                cached_tokens: 0,
-                completion_tokens: 0,
-                prompt_time: Duration::ZERO,
-                generation_time: Duration::ZERO,
-                first_token_time: None,
-                seed: request.seed.unwrap_or(0),
-            }));
+            end_unread(&request, sink, message);
         }
     }
 
@@ -5126,6 +5577,7 @@ impl<B: Backend> Worker<B> {
             disk_saved: disk.saved,
             disk_pages_written: disk.pages_written,
             disk_fetched: disk.fetched,
+            disk_fetched_ahead: disk.fetched_ahead,
             disk_fetched_tokens: disk.fetched_tokens,
             disk_errors: disk.save_errors + disk.fetch_errors,
             disk_bytes_written: disk.bytes_written,
@@ -5166,6 +5618,7 @@ impl<B: Backend> Worker<B> {
             shortlists_off: core.counters.shortlists_off,
             fruitless_passes: driver.fruitless_passes,
             copied: driver.copy.clone(),
+            openings: driver.opening,
             sure_passes: driver.sure_passes,
             prompt_tokens: self.totals.prompt_tokens,
             cached_tokens: self.totals.cached_tokens,
@@ -5314,26 +5767,38 @@ pub(crate) fn run<B: Backend>(
             // Who waited for the server asks at once and should not meet a round of the proof.
             let mut quiet = worker.config.prove_after;
             let mut spare_after = worker.config.spare_after;
+            // Without memory for the proof it comes later, and everything else goes on.
+            let mut prove_at = Instant::now();
             let command = loop {
                 if let Some(command) = early {
                     break command;
                 }
                 if !worker.settle_step() {
                     // A request whose conversation comes from the disk is not idleness.
-                    if !stopping && worker.proven_limit().is_some() && !worker.disk_active() {
+                    let unproven = worker.proven_limit().is_some();
+                    if !stopping && unproven && !worker.disk_active() && Instant::now() >= prove_at
+                    {
                         match stage::recv_timeout(&rx, quiet) {
                             Ok(command) => break Some(command),
                             Err(RecvTimeoutError::Disconnected) => break None,
                             Err(RecvTimeoutError::Timeout) => {}
                         }
                         quiet = Duration::ZERO;
-                        if let Err(message) = worker.prove_round() {
-                            worker.proof_failed(&message);
-                            break 'serve;
+                        match worker.prove_round(true) {
+                            Ok(true) => {}
+                            Ok(false) => prove_at = Instant::now() + PROVE_AGAIN,
+                            Err(message) => {
+                                worker.proof_failed(&message);
+                                break 'serve;
+                            }
                         }
                         continue;
                     }
-                    if !stopping && worker.core.borrow().backend.has_spare_work() {
+                    if !stopping
+                        && !unproven
+                        && worker.core.borrow().backend.has_spare_work()
+                        && !worker.disk_active()
+                    {
                         match stage::recv_timeout(&rx, spare_after) {
                             Ok(command) => break Some(command),
                             Err(RecvTimeoutError::Disconnected) => break None,
@@ -5353,7 +5818,7 @@ pub(crate) fn run<B: Backend>(
                         }
                         continue;
                     }
-                    if !tends {
+                    if !tends && !unproven {
                         break rx.recv().ok();
                     }
                     worker.publish();
@@ -5398,7 +5863,7 @@ pub(crate) fn run<B: Backend>(
             match command {
                 Some(Command::Generate(request, sink, at)) => {
                     let request = *request;
-                    worker.settle_for(Some(&request.prompt));
+                    worker.settle_for(Some(&request));
                     worker.enqueue(request, sink, at);
                     if !worker.gather(&rx) {
                         break;
@@ -5417,12 +5882,21 @@ pub(crate) fn run<B: Backend>(
         // A request that came back from disk ends the idle time as well: what was begun in it
         // would keep its conversation in use and its memory taken.
         if worker.settling.is_some() {
-            let prompt = worker.waiting.front().map(|w| w.0.prompt.clone());
-            worker.settle_for(prompt.as_deref());
+            let request = worker.waiting.front().map(|w| w.0.clone());
+            worker.settle_for(request.as_ref());
         }
         if let Err(message) = worker.rest(false) {
             worker.proof_failed(&message);
             break;
+        }
+        if worker.only_the_disk_works() {
+            // As in idle time, instead of turning round and round.
+            match stage::recv_timeout(&rx, Duration::from_micros(500)) {
+                Ok(Command::Generate(request, sink, at)) => worker.enqueue(*request, sink, at),
+                Ok(Command::SaveUntil(until)) => worker.save_before(until),
+                Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
         }
         loop {
             match rx.try_recv() {
@@ -5445,6 +5919,7 @@ pub(crate) fn run<B: Backend>(
         }
         worker.make_way();
         worker.admit();
+        worker.look_ahead();
         let first = worker.read();
         worker.write(first);
         worker.tend_memory();

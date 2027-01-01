@@ -1,5 +1,168 @@
 # Changelog
 
+## 0.3.2
+
+**This build has not run on a Radeon.** The [verification report](docs/verification-0.3.2.md) says what was checked without one and what
+is open. Most of this version is repairs. The new switches are off by default, except `prefill.even_rows` with `--accuracy close` in
+`scripts/serve.sh`.
+
+### Before you update from 0.3.1
+
+- **Use the kernel cache of this release.** The list of kernels has changed, and the two caches cannot be exchanged.
+- **If you use `--tuned`, run `moe tune` again.** The results of 0.3.1 are not used; the start says so and goes on without them.
+- **Conversations on disk are read again once.** With `--disk-keep restarts` the first request in each saved conversation reads it again from
+  its text. The old files stay until their space is needed.
+- **Packed weights stay** if they were made after the last change of the model files. The first start reads about 7 GB of the model once in
+  the background, to note what they were made from. Otherwise they are packed again.
+- **One directory, one setting:** a start with `--disk-keep run`, which is the default, removes what `--disk-keep restarts` had kept in the
+  same `--disk-dir`, and the other way round.
+
+### To go back to 0.3.1
+
+- **Run `scripts/install.sh --version 0.3.1`, or use its program together with its own kernel cache.** Its results of `moe tune` and its saved
+  conversations count again. It cannot use those of 0.3.2. Packed weights are used by both.
+- **If `scripts/serve.sh --unit` wrote your service, write it again after that,** with the same call. With `--disk` the service of 0.3.2
+  names `--disk-keep-free`, and 0.3.1 ends with exit code 2 at that option. With `--accuracy close` it names a file with `even_rows`, which
+  0.3.1 refuses there.
+- **Take every other option and profile key that is new here out of your own calls and profiles.** 0.3.1 does not start with them, whatever
+  their value.
+
+### Known problems
+
+- **A read error while the server starts can remove conversations kept with `--disk-keep restarts`,** even if it would have passed. They are then
+  read again from the text your client sends. The same in 0.3.1.
+- **With `--background auto`, `cached_tokens` can be too high** for a background request that was interrupted and then went on, if another one
+  left the queue meanwhile. It then counts tokens the request had read itself. No text of others is in it, and the answer is right. New in 0.3.2.
+
+### What changed
+
+- `scripts/serve.sh --disk` keeps long conversations on disk instead of reading them again: up to 262,144 tokens each, at most
+  100 GB and at most half of what is free, at most 200 GB written per day. It is off unless you name it, because the text of
+  conversations is then written, encrypted. `--clear-disk` removes it all. For the container there is `container/disk.yaml`.
+  None of this has run on a device.
+- With `--disk` a request waits up to an hour for its turn and not 60 seconds (`MOE_QUEUE_TIMEOUT_S`), because with long conversations
+  those before it can take many minutes. A value you have set wins, and `--unit` now writes it into the service. Your client
+  [has to wait as long](docs/server.md#limits-and-the-queue). Without `--disk` nothing changes.
+- [Computed on a CPU](docs/accuracy.md#conversations-kept-in-f16-or-fp8-computed-on-a-cpu-not-confirmed-on-the-device): what
+  `--conversation-format f16` and `fp8` cost in accuracy, in three texts of up to 95,684 tokens. The default stays `f32`.
+- `moe serve --disk-keep-free SIZE` leaves so much of the disk free, whoever fills it. Off by default.
+- A directory for `--disk-dir` that others can open or that cannot be written to is refused before the model is loaded. Until now
+  that was said after minutes of loading.
+- `moe serve --expect-reasoning on` checks the hidden marker that opens the reasoning as a draft in the first
+  writing pass, so that the first visible text comes a pass sooner. Off by default, not measured on the device.
+  `/v1/moe/stats` counts it under `expected_openings`.
+- The server can keep answers to a form: JSON by `response_format`, forced tool calls by `tool_choice`, and strict tool
+  arguments. Off by default (`MOE_STRUCTURED_OUTPUT=1`); without it such requests are refused as before. Requests that ask
+  for no form are computed as before. See [structured output](docs/server.md#structured-output).
+- `MOE_MESSAGES_API=1` also serves the Messages API (`/v1/messages`, `/v1/messages/count_tokens`), without stored state. Off by
+  default.
+- `GET /v1/models/{id}`.
+- `moe serve --fetch-ahead on` brings the conversation of the next request back from disk while the answers before it
+  are still written, if there is memory for it. Off by default; needs `--disk-dir`. The order of the requests and the
+  tokens stay the same. It has only been replayed with a cost model and tested without a device.
+- `moe tune --repeat` measures every winner a second time before it counts. In simulations at most 12 % of whole runs
+  then had a wrong winner; without it at most 41 %, and 50 % in 0.3.1. One user's writing is now compared at equal rows, so that gains
+  are found that were called unclear, and short prompts can make a switch win.
+- `moe tune --mixed --users 8` measures eight switches in 24 fixed rows of several at once instead of one after the other, and
+  then the winners as one set. In simulations it found about 65 % of what there was to gain, and one switch after the other 36 to 46 %
+  in the same time. No device has run it. Off by default.
+- `prefill.small_experts_rows` (768 or 3072) reads short chunks with small expert tiles, while longer ones keep `expert_space`.
+  Calculated 0.1 s less for a prompt of 540 tokens; not measured. It rounds differently up to the limit. Off by default;
+  `moe tune --allow-rounding` tries it.
+- `write.fast.draft_filter` = `free` proposes drafts for requests with `top_p` below 1 without that filter, from the
+  short list on the GPU. Every token is still verified with the settings of the request. Off by default, not measured
+  on a device. `moe tune --sampling` measures it.
+- `prefill.even_rows` now also goes with `--accuracy close`, with every pair of expert kernels and with every
+  combination of `pdense_wide`, `attn_merged` and `gdp_fold` the profile accepts. Before, `close` refused it and the others had no
+  kernels for it in the cache. Without a profile there is `--prefill-even-rows`. Off by default, the same bits, speed not measured.
+  `scripts/serve.sh` turns it on with `--accuracy close` too, as it does with the other weights. By a calculation reading prompts takes
+  up to about 12 % longer with it; `--switches-off` leaves it out.
+- `write.fast.weight_loads` = `stream` marks the loads of the weights of the write path as not needed again soon. Mesa 26.3.2 and
+  26.3.3 then keep them from staying in the inner caches of the GPU, but not in its memory-side cache of 32 MB; that takes a later
+  Mesa. The same bits. Off by default, speed not measured; with eight rows it may be slower. The kernels
+  of `mul_add`, which `scripts/serve.sh` turns on, have no such form yet. `moe tune` measures it.
+- `moe serve --separate-keys` reuses what was read before only for requests with the same `prompt_cache_key` (or `user`). Without
+  it whoever may use the server can find out by guessing how another conversation begins: `cached_tokens` and the time tell how
+  far a guess was right. No text of others is given out either way. Off by default.
+- `moe serve --grow-context --open-at 24576` serves conversations up to that length before the longer ones are proven, which took
+  about a minute of the start in old measurements. Off by default, not measured in this version.
+- `moe rehearse --memory` counts what a start asks the device for and compares it with the memory plan, without a device.
+
+### Fixed
+
+All of it is also in 0.3.1, and since 0.2.1-rc.1 where a line does not name another version. That is read from the code of each
+version, not tried with it.
+
+- With `--disk-keep restarts`, conversations saved with other weights went on with the new ones if the files had the same names
+  and sizes, and so did those saved with a recipe file that was edited since. The answers could be wrong.
+- With `join`, which `scripts/serve.sh` turns on, the server could end with exit code 3: with `--grow-context` when memory went
+  back to the machine between a draft and its pass, and possibly where a conversation grew into the next size of buffers. All
+  running answers were lost. Programs that use the backend without the strict checks of `moe serve` could get numbers of one
+  conversation into the state of another after a pass that failed.
+- With `--disk-dir` and `--draft off` or `--draft-sources lookup` the server ended with exit code 3 when it put the first long
+  conversation on disk, again after every start.
+- With `--disk-dir`: the count of bytes written per day was lost when the disk was full, a conversation too large for the limits
+  pushed out all others, a read error that passes deleted good files while the server ran (at the start it still can, see the known
+  problems), and what was refused once was never tried again. With
+  `--disk-keep restarts` an interrupted start could leave an empty key file, and a power cut pages without their end.
+- `moe generate` and programs without a guard took a healthy device for a lost one if several submissions together took longer
+  than `--fence-timeout`, and did not notice a single submission above the limit. In all versions before.
+- With `--grow-context`, `moe serve` ended with "safety stop" when memory was short for a moment. Now a finished conversation gives
+  up its place, or the request waits.
+- With `--disk-dir`, a conversation that had to come from disk could wait 20 seconds while the server had idle work to do, and beside
+  a long prompt it was not fetched at all (since 0.2.4).
+- With `--open-at` and two or more users, a request that overtook others could end the server. Since 0.2.4.
+- With several users: whoever leaves the queue no longer blocks those behind, a prompt that waits for the disk no longer holds up the
+  answers of others, and a paused background answer no longer takes memory promised to someone else.
+- `moe tune` took a damaged file of results for an empty one and lost all measurements, among them which switch had ended the
+  program. The file is kept now. A second Ctrl-C, a short call after a long one, and a change of the power settings no longer
+  spoil the result either.
+- Packed weights did not always notice another model in the same directory, for example one of which only some layers were trained
+  further, and old weights then ran together with new ones. A small file beside them now says what they were made from. After a
+  copy of the model the first start reads about 7 GB once more to compare, and says so.
+- `moe tune` measured with the unpacked weights if packing failed, and `moe logits` went on with another model of the same size
+  after an interruption. Both now notice. Since 0.2.6.
+- The cache for packed weights was too small for all three accuracies: the third one silently removed the first. It now holds
+  11 GB, 12.5 GB with the file for `--head-screen`, and names what it removes. Since 0.2.6, which brought the third.
+- `--plan-only` said that `near` and `close` do not fit where the server starts with `fast`. The plan now names the weights.
+  Since 0.2.6.
+- `moe tune` checks the matrix instruction with rows a multiple of 16 bytes apart. The old check broke the rule of Vulkan
+  it relies on (VUID 08986), so a correct driver could have failed it.
+- `moe kernels` and the tests refuse a new kernel that breaks this rule and has no twin that keeps it. In 0.3.1, 148 of
+  the 1,671 kernels break it; the built-in profile uses 30 of them to read prompts. Generating text uses none. Versions
+  up to 0.2.0 have such kernels too.
+- The memory plan with `--grow-context` was 1.3 to about 10 GB too small: the start was let in, loaded the model, and could end in
+  the warm-up for want of memory. With `--prompt-weights original` a check counted 6.8 GB twice and could refuse a start that
+  fits (since 0.2.2). `--keep-free` above 16 GB and `--park-bytes` now count from the beginning.
+- With `--grow-context` and little memory, long prompts were let in without room for their buffers. Their answers ended with an
+  error. Now they wait, or are refused at once.
+- One request with very many small values, tool calls or keys could take gigabytes of memory or hold up all others. In all versions
+  before. Now a body may have 262,144 JSON values (400 `too_many_values`), large bodies that arrive together wait for room and get 503
+  if there is none in time, and `X-MoE-Adjusted` names at most eight messages that were left out. Files of a model with sizes no model
+  has are refused when they are read.
+- A tool call with a name no function can have is now text. Before, it came back with the next turn and the conversation was
+  refused from then on. In all versions before.
+- Messages that client libraries build from a stream are accepted when they come back (`parsed`, `parsed_arguments`, `null`).
+  All versions before refused them.
+- With `--disk-dir`, a conversation that waited more than 30 seconds for memory is now fetched from disk. Before, the
+  server took that wait for a disk that hangs and read the whole conversation again. The answers were right either way. Since 0.2.4.
+- With `--copy-blocks`, a copied chain that reaches a picture stays within the usual write width; with `--max-pass-rows` from 8 to
+  30 the answer could end with an error there (since 0.3.0 at the latest). Block times no longer affect the price of drafts.
+- With `--copy-blocks --grow-context` and little memory, a copied chain could be let in without room for it, or fail when only its
+  first rows were right. The answer ended with an error.
+- Without `--grow-context`, every draft failed whose steps did not fit into one submission. They now run one by one.
+- With `join`, drafts and passes stayed apart until the next start once a draft had reached the length proven so far.
+- With `--disk-dir`, a file left by a start that was killed could stop the next one where every start has the same process number, as in
+  a container. Parts of a conversation that was gone on with while it was saved were written twice.
+- Packing weights in a container could fail on a leftover of an earlier start and remove the file of another one. `moe generate`,
+  `moe logits` and `moe tune` packed with too little free memory, which `moe prepare` and the server refuse.
+- `moe tune` could take a jump of the clock for a gain, and keep two switches together that were slower than one of them alone.
+- When waiting for the device failed for want of memory, the error said that there was no room, although the device was lost.
+- With `--background auto`, a request could report the `cached_tokens` of another one that had been interrupted and left.
+- Each time the driver refused one of the buffers for conversations above 131,072 tokens, those made before it were lost until the end
+  of the program.
+- The file of `--head-screen`, 0.5 GB, stayed in the memory of the server after it was on the device. Since 0.2.0.
+
 ## 0.3.1
 
 **This build has not run on a Radeon.** The [verification report](docs/verification-0.3.1.md) includes

@@ -54,7 +54,7 @@ pub use error::{Error, Result};
 pub use parser::{OutputEvent, OutputParser, ParsedOutput, ParsedToolCall};
 pub use prompt::{
     ChatRequest, ContentPart, ControlTokens, EncodedPrompt, ImageTokens, Message, PromptFormat,
-    ReasoningEffort, ResponseFormat, Tool, ToolCall,
+    ReasoningEffort, ResponseFormat, Tool, ToolCall, is_function_name,
 };
 pub use tekken::{
     ImageConfig, ModelSettingsSpec, ReasoningEffortSpec, SpecialToken, SpecialTokenPolicy, Tekken,

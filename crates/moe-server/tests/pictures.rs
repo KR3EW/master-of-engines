@@ -98,6 +98,52 @@ async fn pictures_become_numbered_places() {
     assert_eq!(again.pictures[0].first, b.first);
 }
 
+/// The same pictures through `/v1/messages` give the same prompt.
+#[tokio::test]
+async fn pictures_of_the_messages_api_are_the_same() {
+    let config = moe_server::Config {
+        messages_api: true,
+        ..test_config()
+    };
+    let server = start_with(ToyScript::default(), config, seeing(), Arc::new(ToyCodec)).await;
+    let red = url(80, 50, [200, 0, 0]);
+    let text = json!({"type": "text", "text": "x"});
+    let chat = ask(json!([{"role": "user", "content": [text, picture(&red)]}]));
+    assert_eq!(server.post(&chat).await.status, 200);
+    let wanted = server.engine.last_request().unwrap();
+
+    let send = async |source: Value| {
+        let image = json!({"type": "image", "source": source});
+        let body = ask(json!([{"role": "user", "content": [text, image]}])).to_string();
+        let path = "/v1/messages";
+        server.send("POST", path, &[], body.as_bytes()).await
+    };
+    let data = red.split_once(',').unwrap().1;
+    let source = json!({"type": "base64", "media_type": "image/png", "data": data});
+    let response = send(source).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    let sent = server.engine.last_request().unwrap();
+    assert_eq!(sent.prompt, wanted.prompt);
+    assert_eq!(sent.pictures[0].pixels, wanted.pictures[0].pixels);
+
+    // Never fetched, and damaged ones are named by their place.
+    let response = send(json!({"type": "url", "url": "https://example.com/a.png"})).await;
+    assert_eq!(response.status, 400);
+    assert!(
+        response.text().contains("does not fetch"),
+        "{}",
+        response.text()
+    );
+    let damaged = json!({"type": "base64", "media_type": "image/png", "data": "AAAA"});
+    let response = send(damaged).await;
+    assert_eq!(response.status, 400);
+    assert!(
+        response.text().contains("messages[0].content[1]"),
+        "{}",
+        response.text()
+    );
+}
+
 #[tokio::test]
 async fn what_is_no_picture_is_refused_with_its_place() {
     let server = start_with(

@@ -196,6 +196,9 @@ pub struct PrefillOptions {
     /// Expert tiles of at most [`super::f16::small::ROWS`] rows with the arithmetic of the write
     /// path. Needs a packed pair with a direct read. Rounds those tiles differently.
     pub small_experts: bool,
+    /// `small_experts` in chunks of at most this many rows only; longer ones have the experts the
+    /// other switches ask for. 0: as `small_experts` says. Not with it or `compact_experts`.
+    pub small_experts_rows: u32,
     pub pgdp8: bool,
     /// Convolution and preparation of the GDP projections in one pass
     /// ([`super::gdpseq::fold`]), then the state kernel with eight state
@@ -292,6 +295,7 @@ impl Default for PrefillOptions {
             moe_beside: false,
             experts_beside: false,
             small_experts: false,
+            small_experts_rows: 0,
             gdp_beside: false,
             pgdp8: false,
             pgdp_fold: false,
@@ -314,6 +318,13 @@ impl Default for PrefillOptions {
 }
 
 impl PrefillOptions {
+    /// The experts of a chunk of `rows` rows: with small tiles, and with spare values between the
+    /// packed inner rows. The kernels of the small tiles know the usual rows only.
+    fn expert_form(&self, rows: u32) -> (bool, bool) {
+        let short = rows <= self.small_experts_rows;
+        (self.small_experts || short, self.expert_space && !short)
+    }
+
     /// Words of the buffer between the two expert products, without the error flag: for the
     /// memory plan and for the allocation.
     pub(crate) fn inner_words(&self, pairs: u64, hidden: u64) -> u64 {
@@ -331,6 +342,7 @@ impl PrefillOptions {
         if self.compact_experts
             && (self.pair != Some(super::f16::pair::Choice::H128v)
                 || self.small_experts
+                || self.small_experts_rows > 0
                 || self.audit.is_some())
         {
             return Err(compact_err());
@@ -1495,10 +1507,19 @@ impl Prefill {
         }
         if !long.is_empty() {
             // Zeroed: the first long rows start from lists that give no floor.
-            let made: Vec<BufferId> = long
-                .iter()
-                .map(|b| gpu.create_buffer(*b))
-                .collect::<Result<_>>()?;
+            let mut made: Vec<BufferId> = Vec::with_capacity(long.len());
+            for bytes in long {
+                match gpu.create_buffer(bytes) {
+                    Ok(b) => made.push(b),
+                    Err(e) => {
+                        // Nobody else knows these yet.
+                        for b in made {
+                            gpu.destroy_buffer(b);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
             self.index_long = made.try_into().ok();
         }
         if let Some((key, bufs, products)) = &mut self.union {
@@ -2177,7 +2198,8 @@ impl Prefill {
         };
         let direct = self.opts.pair.is_some_and(super::f16::pair::Choice::direct);
         // The checks compare every tile with the sums of the pair.
-        let small = if o.small_experts && self.audit.is_none() {
+        let (small, space) = o.expert_form(rows);
+        let small = if small && self.audit.is_none() {
             if generation.is_standard() || self.pair != Some(true) || !direct || !f16 {
                 return Err(region_err("small expert tiles need the packed pair"));
             }
@@ -2213,7 +2235,6 @@ impl Prefill {
                 "expert activations in blocks need the pair h128v, its record and packed operands",
             ));
         }
-        let space = o.expert_space;
         if space
             && (generation.is_standard()
                 || o.small_experts
@@ -2968,6 +2989,7 @@ impl Prefill {
         };
         let result = (|| -> Result<ChunkRun> {
             let groups = self.groups(gpu, kernels, &cx, pool, &segs)?;
+            gpu.note_commands(groups.iter().flat_map(|g| &g.pieces).map(|p| &p.stage));
             let mut report = ChunkReport {
                 rows,
                 base: parts[0].base,
@@ -5131,6 +5153,8 @@ impl Prefill {
                         pc[1] = rt.mix();
                         pc[2] = 0;
                         pc[3] = r.latent;
+                        // Not read by the kernel: the rows, for the check of the barriers.
+                        pc[7] = o.max_rows;
                         pieces.push(Piece::plain(
                             work(
                                 format!("{label} experts mix"),

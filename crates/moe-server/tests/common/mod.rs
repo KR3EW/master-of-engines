@@ -2,6 +2,8 @@
 //! with the toy engine, and a small HTTP/1.1 client.
 #![allow(dead_code)]
 
+pub mod json_mask;
+
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};

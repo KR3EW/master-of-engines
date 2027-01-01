@@ -58,6 +58,34 @@ refuses to start. For those, put one of these lists in the place of the four lin
   first without and then with `--users 4` (not tried in a container yet): `docker compose -f container/compose.yaml run --rm moe
   tune --model /model --kernel-cache /opt/moe/kernel-cache`.
 
+## A disk for conversations
+
+Long conversations that do not fit into memory are read again when you go back to them, which can take minutes. With
+[disk.yaml](disk.yaml) they go to a disk and come back from there:
+
+```sh
+mkdir -p -m 700 /path/on/a/disk
+export DISK_DIR=/path/on/a/disk
+docker compose -f container/compose.yaml -f container/disk.yaml up
+```
+
+- **The text of your conversations is then in `DISK_DIR/moe`,** encrypted. The key is only in memory: after a stop nobody can read
+  the files, and the next start removes them.
+- **It takes at most 100 GB, and writes at most 200 GB per day.** `DISK_BYTES` and `DISK_BYTES_PER_DAY` set other limits. The
+  container does not look at how much is free: set `DISK_BYTES` to no more than half of that.
+- **A request waits up to an hour for its turn,** not one minute. Your client has to wait as long. `MOE_QUEUE_TIMEOUT_S` sets another
+  time ([why](../docs/server.md#limits-and-the-queue)).
+- **`DISK_DIR` has to be there** and writable for user 1000, or for the one in `MOE_UID`. If the disk is not mounted, the container
+  does not start.
+- **To go on after a restart,** take the `#` away from `--disk-keep=restarts` in the file. The key then lies beside the files, so
+  whoever can read `DISK_DIR`, or a backup of it, can read the conversations. Up to 0.3.1, delete `DISK_DIR/moe` before you
+  exchange the files of the model: the server does not notice, and the answers would be wrong.
+- **To remove everything,** stop the container and delete `DISK_DIR/moe`.
+- **The file brings its own list of options.** What you changed in `command` of compose.yaml, change there too. It starts the same
+  server as `scripts/serve.sh --disk`.
+
+More: [conversations on disk](../docs/server.md#conversations-on-disk).
+
 ## Good to know
 
 - **The kernel is always that of your machine.** What `moe doctor` says about its version holds in the container too.

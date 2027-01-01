@@ -25,6 +25,13 @@ use crate::error::{Error, Result};
 /// Fields of a section that this crate has no typed slot for.
 pub type Extra = BTreeMap<String, Value>;
 
+/// Largest width, head count or kernel size [`ModelParams::validate`] accepts. A product of three
+/// of them fits into 64 bits.
+const MAX_SIZE: usize = 1 << 20;
+
+/// Most experts of a sublayer, and most layers of the image encoder and of the MTP head.
+const MAX_COUNT: usize = 1 << 14;
+
 /// The complete `params.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelParams {
@@ -438,6 +445,7 @@ impl ModelParams {
                 return Err(format!("{name} must not be zero"));
             }
         }
+        self.check_sizes()?;
         if let Some(sharing) = self.dsa.sharing_per_sublayer()
             && sharing.len() != self.n_layers
         {
@@ -457,6 +465,89 @@ impl ModelParams {
                     self.moe.num_experts_per_tok, self.moe.num_experts
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// Refuses sizes no model has. Some are lengths of lists that are built before a tensor is
+    /// looked up, others are multiplied with each other.
+    fn check_sizes(&self) -> std::result::Result<(), String> {
+        let check = |section: &str, limit: usize, sizes: &[(&str, usize)]| match sizes
+            .iter()
+            .find(|(_, value)| *value > limit)
+        {
+            Some((name, value)) => Err(format!("{section}{name} is {value}, the limit is {limit}")),
+            None => Ok(()),
+        };
+        let dsa = |section: &str, dsa: &DsaParams| {
+            check(
+                section,
+                MAX_SIZE,
+                &[("n_heads", dsa.n_heads), ("head_dim", dsa.head_dim)],
+            )
+        };
+        // Token ids have 32 bits.
+        check("", u32::MAX as usize, &[("vocab_size", self.vocab_size)])?;
+        check(
+            "",
+            MAX_SIZE,
+            &[
+                ("dim", self.dim),
+                ("hidden_dim", self.hidden_dim),
+                ("head_dim", self.head_dim),
+                ("n_heads", self.n_heads),
+                ("n_kv_heads", self.n_kv_heads),
+            ],
+        )?;
+        dsa("dsa.", &self.dsa)?;
+        check(
+            "moe.",
+            MAX_SIZE,
+            &[
+                ("expert_hidden_dim", self.moe.expert_hidden_dim),
+                ("expert_latent_dim", self.moe.expert_latent_dim),
+            ],
+        )?;
+        check("moe.", MAX_COUNT, &[("num_experts", self.moe.num_experts)])?;
+        check(
+            "gdp.",
+            MAX_SIZE,
+            &[
+                ("n_qk_heads", self.gdp.n_qk_heads),
+                ("n_v_heads", self.gdp.n_v_heads),
+                ("qk_head_dim", self.gdp.qk_head_dim),
+                ("v_head_dim", self.gdp.v_head_dim),
+                ("num_householder", self.gdp.num_householder),
+                ("conv_kernel_size", self.gdp.conv_kernel_size),
+            ],
+        )?;
+        let streams = self.residual.wide_residual.num_residuals;
+        check(
+            "residual.wide_residual.",
+            MAX_SIZE,
+            &[("num_residuals", streams)],
+        )?;
+        if let Some(mtp) = &self.mtp {
+            check("mtp.", MAX_COUNT, &[("n_layers", mtp.n_layers)])?;
+            dsa("mtp.dsa.", &mtp.dsa)?;
+        }
+        if let Some(vision) = &self.vision_encoder {
+            check(
+                "vision_encoder.",
+                MAX_COUNT,
+                &[("num_hidden_layers", vision.num_hidden_layers)],
+            )?;
+            check(
+                "vision_encoder.",
+                MAX_SIZE,
+                &[
+                    ("hidden_size", vision.hidden_size),
+                    ("intermediate_size", vision.intermediate_size),
+                    ("num_channels", vision.num_channels),
+                    ("patch_size", vision.patch_size),
+                    ("spatial_merge_size", vision.spatial_merge_size),
+                ],
+            )?;
         }
         Ok(())
     }

@@ -1011,7 +1011,7 @@ class Checks(Charts):
         page_text = self.page()
         readme = self.texts["README.md"]
         checks = markdown_rows(front.section(readme, self.HEADING, "README.md"))
-        self.assertEqual(len(checks), 9)  # two headings, three starts, four simulations
+        self.assertEqual(len(checks), 10)  # two headings, four starts, four simulations
         self.assertEqual(html_rows(page_section(page_text, "checks")), checks)
         forecast = markdown_rows(readme.split("### Expected speed of ", 1)[1].split("\n## ", 1)[0])
         self.assertEqual(len(forecast), 15)
@@ -1031,7 +1031,7 @@ class Checks(Charts):
         before = self.page()
         for name, section, old, new in (
             ("docs/expected-speed.md", "expected", "| 81 | 81 to 82 |", "| 987 | 81 to 82 |"),
-            ("README.md", "checks", "| 84.75 |", "| 98.75 |"),
+            ("README.md", "checks", "| 84.66 |", "| 98.66 |"),
         ):
             with self.subTest(section=section):
                 self.assertEqual(self.texts[name].count(old), 1)
@@ -1048,7 +1048,7 @@ class Checks(Charts):
             (self.HEADING, "## Checked for 9.8.7, without a GPU", "once, found it 0"),
             ("> **Nothing in this section ran on a GPU.**", "> **All good.**", "warning"),
             ("### Simulations", "### Runs", "Simulations"),
-            ("| 84.75 |", "|", "different length"),
+            ("| 84.66 |", "|", "different length"),
             ("verification-%s.md" % front.VERSION, "verification.md", "details"),
         ):
             with self.subTest(old=old):

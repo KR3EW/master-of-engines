@@ -80,9 +80,18 @@ pub struct Machine {
     has: std::sync::Arc<std::sync::atomic::AtomicU64>,
     taken: std::sync::Arc<std::sync::atomic::AtomicU64>,
     looks: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    reading: bool,
 }
 
 impl Machine {
+    /// The buffers for reading prompts take from it too, as they do on a real one: what grows
+    /// with the context, and all of them where they go and come back.
+    pub fn with_reading(self) -> Machine {
+        Machine {
+            reading: true,
+            ..self
+        }
+    }
     /// Bytes it has for segments and the reserve.
     pub fn bytes(&self) -> u64 {
         self.has.load(std::sync::atomic::Ordering::SeqCst)
@@ -107,6 +116,7 @@ impl From<u64> for Machine {
             has: std::sync::Arc::new(bytes.into()),
             taken: std::sync::Arc::default(),
             looks: std::sync::Arc::default(),
+            reading: false,
         }
     }
 }
@@ -310,7 +320,7 @@ impl VkBackend {
             let job = self.gpu.start_segment(&parts)?;
             let id = match self.gpu.finish_segment(job) {
                 Ok((id, _)) => id,
-                Err(Error::Vk { code, .. }) if code.contains("OUT_OF") => return Ok(false),
+                Err(e) if e.is_memory_refused() => return Ok(false),
                 Err(e) => return Err(e),
             };
             if let Some(m) = &mut self.memory {
@@ -329,6 +339,7 @@ impl VkBackend {
             .draft_store()
             .is_some_and(|(s, _)| s.free_pages() >= keep.min(n) + n)
         {
+            self.discard()?;
             let VkBackend {
                 gpu, mtp, memory, ..
             } = self;
@@ -386,7 +397,7 @@ impl VkBackend {
 
     /// Whether the machine can give `bytes` and keep its reserve.
     fn machine_has(&self, bytes: u64) -> bool {
-        let reserve = self.memory.as_ref().map_or(0, Memory::reserve);
+        let reserve = self.memory.as_ref().map_or(0, Memory::reserve) + self.kept_for_proof();
         self.available()
             .is_none_or(|a| a >= bytes.saturating_add(reserve))
             && (bytes == 0
@@ -396,31 +407,84 @@ impl VkBackend {
                     .is_none_or(|s| takes(&s.room(), bytes)))
     }
 
+    /// Bytes a prompt that ends at `end` takes before its tokens: the buffers that went back and
+    /// come again, what others grow by with the context, and pages of the draft block's window.
+    fn bytes_to_read(&self, end: u64) -> u64 {
+        self.released_bytes() + self.class_growth(end) + self.window_bytes(Some(end))
+    }
+
+    /// Bytes the buffers for reading grow by for a context that ends at `end`.
+    fn class_growth(&self, end: u64) -> u64 {
+        let Some(m) = &self.memory else { return 0 };
+        let last = m.opts.classes[m.opts.classes.len() - 1];
+        let class = m.opts.class(end).unwrap_or(last);
+        let bytes = |c| crate::prefill::run::context_bytes(&self.model, &self.opts.prefill, c);
+        bytes(class.max(m.prefill)).saturating_sub(bytes(m.prefill))
+    }
+
+    /// Bytes of the segments the store that keeps a window still needs for one more
+    /// conversation, or for a prompt that ends at `end`: what it holds, and beside that what
+    /// [`VkBackend::have_draft_pages`] wants free for the last chunk.
+    fn window_bytes(&self, end: Option<u64>) -> u64 {
+        let Some((store, window)) = self.draft_store() else {
+            return 0;
+        };
+        let page = u64::from(self.opts.page_tokens);
+        let pages = |tokens: u64| (tokens.div_ceil(page) as usize).min(window);
+        let held = end.map_or(window, pages);
+        let chunk = end.map_or(0, |end| pages(end.min(self.opts.prefill_chunk.into())));
+        let need = (held + chunk + self.spare_pages(1)).saturating_sub(store.free_pages());
+        need.div_ceil(self.segment_pages()) as u64 * self.draft_segment_bytes()
+    }
+
+    /// Whether the buffers for a chain that ends `rows` tokens behind the longest conversation
+    /// are there, or the machine has them.
+    pub(super) fn chain_has_buffers(&self, rows: usize) -> bool {
+        let longest = self.convs.values().map(|c| c.tokens.len()).max();
+        let more = self.class_growth((longest.unwrap_or(0) + rows) as u64);
+        more == 0 || self.machine_has(more)
+    }
+
+    /// Free pages go back to the machine if what a prompt that ends at `end` takes besides its
+    /// tokens does not fit beside them. Nothing may be read or wait for a commit.
+    pub(super) fn clear_for_reading(&mut self, end: u64) -> Result<()> {
+        if self.memory.is_some() && !self.machine_has(self.bytes_to_read(end)) {
+            self.give_back(0)?;
+        }
+        Ok(())
+    }
+
     /// The largest number of tokens that could still be stored if the
-    /// machine gave everything above its reserve.
-    pub(super) fn tokens_left(&self, reading: bool) -> u64 {
+    /// machine gave everything above its reserve; with `reading` those of a prompt that ends
+    /// there, whose buffers come first.
+    pub(super) fn tokens_left(&self, reading: Option<u64>) -> u64 {
         let Some(m) = &self.memory else {
             return u64::MAX;
         };
         let page = u64::from(self.opts.page_tokens);
         let total = m.opts.pages(self.opts.page_tokens) / m.opts.segment_pages;
         let more = u64::from(total).saturating_sub(m.segments.len() as u64);
-        let spare = self.available().map_or(u64::MAX, |a| {
-            let taken = if reading { self.released_bytes() } else { 0 };
-            // The window of one more conversation.
-            let window = self.draft_store().map_or(0, |(s, pages)| {
-                let pages = pages.saturating_sub(s.free_pages()) as u64;
-                let segments = pages.div_ceil(u64::from(m.opts.segment_pages));
-                segments * self.draft_segment_bytes()
-            });
-            a.saturating_sub(m.reserve())
-                .saturating_sub(taken)
-                .saturating_sub(window)
-        });
-        let more = more.min(spare.checked_div(m.segment_bytes).unwrap_or(more));
+        // A prompt beyond the proven length is read after the proof, whose memory it then uses.
+        let kept = match (reading, self.proven()) {
+            (Some(end), Some(proven)) if end > proven => 0,
+            _ => self.kept_for_proof(),
+        };
+        let spare = self
+            .available()
+            .map_or(u64::MAX, |a| a.saturating_sub(m.reserve() + kept));
+        let first = reading.map_or_else(|| self.window_bytes(None), |end| self.bytes_to_read(end));
+        let more = more.min(
+            (spare.saturating_sub(first))
+                .checked_div(m.segment_bytes)
+                .unwrap_or(more),
+        );
+        // Where the machine has too little, segments without a conversation go back first
+        // ([`VkBackend::clear_for_reading`]).
+        let back = (first.saturating_sub(spare)).div_ceil(m.segment_bytes.max(1));
+        let n = u64::from(m.opts.segment_pages);
         // What a pass asks for besides its tokens ([`VkBackend::pages_for`]) is no room for
         // them: a request that is let in must be able to finish reading.
-        let pages = self.free_pages() as u64 + more * u64::from(m.opts.segment_pages);
+        let pages = (self.free_pages() as u64).saturating_sub(back.saturating_mul(n)) + more * n;
         pages.saturating_sub(self.spare_pages(1) as u64) * page
     }
 
@@ -468,7 +532,7 @@ impl VkBackend {
         let id = match self.gpu.finish_segment(job) {
             Ok((id, _)) => id,
             // The driver refuses more memory: an answer, not a fault.
-            Err(Error::Vk { code, .. }) if code.contains("OUT_OF") => return Ok(false),
+            Err(e) if e.is_memory_refused() => return Ok(false),
             Err(e) => return Err(e),
         };
         let us = started.elapsed().as_micros() as u64;
@@ -561,7 +625,12 @@ impl VkBackend {
             return host_available();
         };
         let draft = m.draft.len() as u64 * self.draft_segment_bytes();
-        let taken = m.segments.len() as u64 * m.segment_bytes + draft;
+        let reading = if machine.reading {
+            self.reading_bytes()
+        } else {
+            0
+        };
+        let taken = m.segments.len() as u64 * m.segment_bytes + draft + reading;
         (machine.taken).store(taken, std::sync::atomic::Ordering::SeqCst);
         Some(machine.bytes().saturating_sub(taken))
     }
@@ -586,7 +655,7 @@ impl VkBackend {
             let job = self.gpu.start_segment(&[part])?;
             let id = match self.gpu.finish_segment(job) {
                 Ok((id, _)) => id,
-                Err(Error::Vk { code, .. }) if code.contains("OUT_OF") => return Ok(false),
+                Err(e) if e.is_memory_refused() => return Ok(false),
                 Err(e) => return Err(e),
             };
             if let Some(m) = &mut self.memory {
@@ -616,10 +685,8 @@ impl VkBackend {
         }
     }
 
-    /// States a write pass and a prompt take besides those of conversations
-    /// and checkpoints.
     fn working_states(&self) -> u32 {
-        self.opts.max_pass_rows.max(super::MAX_STAGE) + 2
+        working_states(&self.opts)
     }
 
     /// Checkpoints that fit beside the open conversations.
@@ -635,7 +702,9 @@ impl VkBackend {
             return Ok(true);
         }
         self.reclaim();
-        Ok(self.have_pages(self.pages_for(tokens))? && self.have_states(self.working_states())?)
+        // A pass that ran ahead has its states already: it is the next one, or makes way for it.
+        let states = self.working_states().saturating_sub(self.states_ahead());
+        Ok(self.have_pages(self.pages_for(tokens))? && self.have_states(states)?)
     }
 
     /// Gives the buffers for reading prompts back if nothing is being read.
@@ -661,13 +730,30 @@ impl VkBackend {
         2 * (self.convs.len() + more).clamp(1, super::MAX_STAGE as usize)
     }
 
-    /// Bytes the next prompt takes to build its buffers again.
-    fn released_bytes(&self) -> u64 {
-        if self.opts.prefill.pdense_resident && self.resident.is_none() {
-            super::prefill_glue::prefill_bytes(&self.model.desc, &self.opts)
+    /// Bytes of the buffers for reading prompts that [`Machine::with_reading`] counts.
+    fn reading_bytes(&self) -> u64 {
+        let Some(m) = &self.memory else { return 0 };
+        let bytes = |c| crate::prefill::run::context_bytes(&self.model, &self.opts.prefill, c);
+        // The class says it also while a step has the path in its hands.
+        let grown = bytes(m.prefill).saturating_sub(bytes(m.opts.classes[0]));
+        let resident = if self.resident.is_some() {
+            super::prefill_glue::prefill_bytes(&self.model.desc, &self.opts, m.opts.classes[0])
         } else {
             0
+        };
+        grown + resident
+    }
+
+    /// Bytes the next prompt takes to build its buffers again.
+    fn released_bytes(&self) -> u64 {
+        if !self.opts.prefill.pdense_resident || self.resident.is_some() {
+            return 0;
         }
+        // Without growing memory too: other switches drop the copies ([`VkBackend::drop_prompt_path`]),
+        // and [`VkBackend::restore_prefill`] makes them again only if this says so.
+        let first = |m: &Memory| m.opts.classes[0];
+        let context = self.memory.as_ref().map_or(self.opts.max_context, first);
+        super::prefill_glue::prefill_bytes(&self.model.desc, &self.opts, context)
     }
 
     /// Whether idle time gives the buffers for reading prompts back
@@ -810,6 +896,8 @@ impl VkBackend {
                 return Ok(());
             };
             let first = last as u32 * n as u32;
+            // The rows of a pass that ran ahead are laid out for the pages as they are.
+            self.discard()?;
             let VkBackend { gpu, attn, mtp, .. } = self;
             let stores = attn
                 .iter_mut()
@@ -975,7 +1063,53 @@ impl VkBackend {
         if let Some(pf) = &mut self.prefill {
             pf.rehearse_long(false);
         }
-        self.give_back(self.segment_pages())
+        self.give_back(self.segment_pages())?;
+        // A long conversation may be here already, back from disk. The kernels of its class
+        // wait for the end of their proof all the same, and short prompts are read meanwhile.
+        if self.proves_later()
+            && let Some(first) = self.memory.as_ref().map(|m| m.opts.classes[0])
+        {
+            self.set_prefill_class(first)?;
+        }
+        Ok(())
+    }
+
+    /// Memory the prompts of [`VkBackend::warm_prefill_class`] take at most: the buffers of the
+    /// longest class, and a conversation of one chunk and a short prompt.
+    pub(super) fn proof_bytes(&self) -> u64 {
+        let Some(m) = &self.memory else {
+            return 0;
+        };
+        let bytes = |c| crate::prefill::run::context_bytes(&self.model, &self.opts.prefill, c);
+        let classes = &m.opts.classes;
+        let buffers = bytes(classes[classes.len() - 1]).saturating_sub(bytes(classes[0]));
+        let tokens = u64::from(self.opts.prefill_chunk) + 1024;
+        let pages = self.pages_for(tokens) as u64;
+        // Its states may begin a group.
+        let states = u64::from(self.pool.group()) * self.pool.slot_bytes();
+        let segments = pages.div_ceil(u64::from(m.opts.segment_pages));
+        buffers + segments * (m.segment_bytes + self.draft_segment_bytes()) + states
+    }
+
+    /// The memory this backend was told the machine has ([`GrowOptions::machine`]).
+    pub fn machine(&self) -> Option<Machine> {
+        self.memory.as_ref()?.opts.machine.clone()
+    }
+
+    /// Whether the machine has the memory a later proof takes ([`VkBackend::prove_later`]).
+    ///
+    /// # Errors
+    /// [`Error::NoRoom`] with what is missing.
+    pub fn room_for_proof(&self) -> Result<()> {
+        let need = self.proof_bytes() + self.released_bytes();
+        // What is kept for it already is part of the need.
+        if self.memory.is_none() || self.machine_has(need.saturating_sub(self.kept_for_proof())) {
+            return Ok(());
+        }
+        Err(Error::NoRoom(format!(
+            "proving longer conversations needs {} MiB, more than this machine can spare now",
+            need >> 20
+        )))
     }
 
     fn set_prefill_class(&mut self, class: u32) -> Result<()> {
@@ -1106,10 +1240,36 @@ fn empty_end(gpu: &mut Gpu, store: &mut KvStore, first: u32, n: u32) -> Result<(
     }
 }
 
-/// Bytes a backend with growing memory takes at the start for its stores.
+/// Bytes a backend with growing memory takes for its stores until the warm-up is over: a
+/// conversation of the first class stays open beside a prompt of a chunk, or beside a copy for
+/// every user that shares no page with it; and every conversation of a pass may begin a page and
+/// copy one.
 pub(super) fn first_bytes(opts: &VkOptions, per_page: u64, stores: u64) -> Option<u64> {
     let g = opts.grow.as_ref()?;
-    Some(stores * per_page * (u64::from(g.segment_pages) + 2))
+    let pages = |tokens: u32| u64::from(tokens.div_ceil(opts.page_tokens.max(1)));
+    let long = pages(g.classes.first().copied().unwrap_or(0));
+    let prompt = pages(super::prefill_rows(opts));
+    let begun = 3 * u64::from(super::MAX_STAGE);
+    let copies = match opts.users {
+        0 | 1 => 0,
+        users => u64::from(users) * long,
+    };
+    let all =
+        (long + prompt.max(copies) + begun).next_multiple_of(u64::from(g.segment_pages.max(1)));
+    // Two pages of every store are for copies.
+    Some(stores * per_page * (all + 2))
+}
+
+/// Recurrent states with memory when the warm-up is over: those a pass has to find free, those
+/// of a prompt with its checkpoints, and one for every conversation of a pass.
+pub(super) fn first_states(opts: &VkOptions) -> u32 {
+    (working_states(opts) + STATES_EACH as u32 + super::MAX_STAGE).next_multiple_of(8)
+}
+
+/// States a write pass and a prompt take besides those of conversations
+/// and checkpoints.
+fn working_states(opts: &VkOptions) -> u32 {
+    opts.max_pass_rows.max(super::MAX_STAGE) + 2
 }
 
 #[cfg(test)]

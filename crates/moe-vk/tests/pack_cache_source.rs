@@ -168,6 +168,38 @@ fn a_damaged_cache_is_packed_anew_and_none_is_needed() {
     let _ = std::fs::remove_dir_all(&cdir);
 }
 
+/// The same for a load that packs by itself: a copy of the model keeps the cache, one whose record
+/// is gone does not, because nobody can tell.
+#[test]
+fn a_copy_keeps_the_cache_if_it_can_be_told() {
+    let Some(dir) = Checkpoint::Tiny.dir() else {
+        return;
+    };
+    let recipe = moe_pack::Recipe::builtin("fast-v0").unwrap();
+    let cdir = scratch("copy");
+    let model = cdir.join("model");
+    std::fs::create_dir(&model).unwrap();
+    let copy = || {
+        for name in ["params.json", "consolidated.safetensors"] {
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            let _ = std::fs::remove_file(model.join(name));
+            std::fs::write(model.join(name), bytes).unwrap();
+        }
+        MistralCheckpoint::open(&model).unwrap()
+    };
+    let open = |c: &MistralCheckpoint, write| open_pack_cache(c, &recipe, &cdir, write);
+    let (_, written) = open(&copy(), true).unwrap().unwrap();
+    assert!(written);
+    let (cache, written) = open(&copy(), true).unwrap().unwrap();
+    assert!(!written && cache.has_record());
+    moe_pack::sources::forget(cache.paths().next().unwrap());
+    let other = copy();
+    assert!(open(&other, false).is_err());
+    let (_, written) = open(&other, true).unwrap().unwrap();
+    assert!(written);
+    let _ = std::fs::remove_dir_all(&cdir);
+}
+
 /// Old caches give way, the one used longest ago first; everything else in the directory stays.
 #[test]
 fn old_caches_give_way() {

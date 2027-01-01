@@ -34,12 +34,15 @@ fn request(prompt: &[u32], max_tokens: u32, sampler: SamplerParams, seed: u64) -
         logprobs: None,
         prediction: Vec::new(),
         copy_texts: Vec::new(),
+        opening: None,
         cache_key: None,
+        common: false,
         draft: None,
         pass_rule: None,
         background: false,
         urgent: false,
         pictures: Vec::new(),
+        mask: None,
     }
 }
 
@@ -469,7 +472,7 @@ fn cancelling_stops_the_work_and_keeps_the_engine_usable() {
     let generation = slow
         .generate(request(&prompt(1, 8), 20_000, SamplerParams::default(), 1))
         .unwrap();
-    let mut seen = 0;
+    let (mut seen, mut at_cancel) = (0, 0);
     let summary = loop {
         match generation
             .recv()
@@ -479,6 +482,8 @@ fn cancelling_stops_the_work_and_keeps_the_engine_usable() {
                 seen += 1;
                 if seen == 5 {
                     generation.cancel();
+                    // Of the engine: this thread may hear of the fifth token late.
+                    at_cancel = counters.passes.load(Ordering::Relaxed);
                 }
             }
             Event::End(summary) => break summary,
@@ -486,7 +491,9 @@ fn cancelling_stops_the_work_and_keeps_the_engine_usable() {
         }
     };
     assert_eq!(summary.finish, Finish::Cancelled);
-    assert!(seen < 200, "{seen} tokens after cancelling at 5");
+    // The pass that is under way ends, and one more may have begun meanwhile.
+    let passes = counters.passes.load(Ordering::Relaxed) - at_cancel;
+    assert!(passes <= 2, "{passes} passes after cancelling");
 
     // Cancel while reading: the prompt is long, the handle is dropped at once.
     let long = prompt(3, 20_000);
@@ -958,6 +965,39 @@ fn coupled_mtp_drafts_are_accepted_far_more_often_when_sampling() {
             assert!(rate(greedy_total) < 0.4, "greedy {greedy_total:?}");
             assert!(rate(coupled_total) > 2.0 * rate(greedy_total));
         }
+    }
+}
+
+/// A pass is announced to the backend only as it will be asked for. With log probabilities it
+/// hands out its logits, and one computed ahead without them would be computed for nothing.
+#[test]
+fn no_pass_is_announced_that_will_ask_for_logits() {
+    for (backend_picks, logprobs, announced) in [
+        (true, None, true),
+        (true, Some(2), false),
+        (false, None, false),
+    ] {
+        let backend = ToyBackend::new(VOCAB, 1);
+        let counters = backend.counters();
+        let engine = Engine::start(
+            backend,
+            EngineConfig {
+                draft: Policy::FixedDepth(1),
+                lookup: false,
+                backend_picks,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let mut r = request(&prompt(7, 20), 40, SamplerParams::greedy(), 3);
+        r.logprobs = logprobs;
+        run(&engine, r);
+        let pairs = counters.pairs.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            pairs > 0,
+            announced,
+            "{backend_picks}, {logprobs:?}: {pairs}"
+        );
     }
 }
 

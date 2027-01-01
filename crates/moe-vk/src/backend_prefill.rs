@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::prefill::plan::Interruption;
-use crate::prefill::run::{ChunkReport, Prefill, PromptRun};
+use crate::prefill::run::{ChunkReport, MAX_SNAPSHOTS, Prefill, PromptRun};
 use moe_core::prefill::{PrefillOutput, PrefillRowOutput};
 
 /// What runs between two submissions of a stepwise prefill.
@@ -84,8 +84,19 @@ impl PrefillDone {
 }
 
 impl VkBackend {
-    /// Refuses operations on a conversation a stepwise prefill is reading.
+    /// Refuses operations on a conversation a stepwise prefill is reading, and on one that lost
+    /// a row.
     pub(super) fn check_idle(&self, c: ConversationId) -> Result<()> {
+        if self.damaged.contains(&c) {
+            return Err(Error::Check(format!(
+                "a submission failed with a row of conversation {c}: it can only be closed"
+            )));
+        }
+        self.check_unread(c)
+    }
+
+    /// Refuses operations on a conversation a stepwise prefill is reading.
+    pub(super) fn check_unread(&self, c: ConversationId) -> Result<()> {
         if self.prefill_busy.contains(&c) {
             Err(Error::Range(format!(
                 "conversation {c} is being read by the prefill path"
@@ -201,7 +212,7 @@ impl VkBackend {
         self.ensure_prefill()?;
         self.flush_commits()?;
         self.prefill_reach(base + tokens.len() as u64)?;
-        if !self.have_pages(self.pages_for(tokens.len() as u64))? {
+        if !self.have_pages(self.pages_for(tokens.len() as u64))? && !self.in_place {
             return Err(Error::NoRoom("a prompt needs new pages".into()));
         }
         let mut pf = self
@@ -713,6 +724,7 @@ impl VkBackend {
                     .into(),
             ));
         }
+        self.clear_for_reading(end)?;
         self.ensure_prefill()?;
         self.prefill_reach(end)?;
         let dst = self.take_state()?;
@@ -802,13 +814,19 @@ impl VkBackend {
             }
             // Checkpoints dropped since the last chunk gave theirs back.
             self.reclaim();
-            let wanted: Vec<u64> = st
+            let mut wanted: Vec<u64> = st
                 .request
                 .checkpoints_at
                 .iter()
                 .copied()
                 .filter(|at| *at > first && *at <= first + n as u64)
                 .collect();
+            // A chunk has room for so many; the later ones save more reading.
+            if !st.strict {
+                let over = wanted.len().saturating_sub(MAX_SNAPSHOTS as usize);
+                wanted.drain(..over);
+                st.skipped_checkpoints += over as u32;
+            }
             for at in wanted {
                 let room = st.strict || self.states_left() > self.opts.max_pass_rows.max(MAX_STAGE);
                 let slot = if room {
@@ -1247,6 +1265,12 @@ impl VkBackend {
         self.opts.prefill_threshold
     }
 
+    /// Rows up to which a chunk has expert kernels of its own
+    /// ([`crate::prefill::run::PrefillOptions::small_experts_rows`]); 0: every chunk has the same.
+    pub fn small_experts_rows(&self) -> u32 {
+        self.opts.prefill.small_experts_rows
+    }
+
     /// The largest context of a conversation.
     pub fn max_context(&self) -> u32 {
         self.opts.max_context
@@ -1270,21 +1294,15 @@ impl VkBackend {
     }
 }
 
-/// Device bytes of the prefill path's buffers for these options (`0` when
-/// the path is off): work regions for a chunk, the copy of the context, the
+/// Device bytes of the prefill path's buffers for these options and prompts of up to `context`
+/// tokens (`0` when the path is off): work regions for a chunk, the copy of the context, the
 /// scores of a query batch, the inner values of the routed experts.
-pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
+pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions, context: u32) -> u64 {
     if opts.prefill_threshold == 0 {
         return 0;
     }
     let r = u64::from(prefill_rows(opts));
-    // With growing memory the buffers start at the first class.
-    let context = opts
-        .grow
-        .as_ref()
-        .and_then(|g| g.classes.first().copied())
-        .unwrap_or(opts.max_context)
-        .max(1);
+    let context = context.max(1);
     let ctx = u64::from(context);
     let d = desc.dim as u64;
     let s = desc.streams as u64;

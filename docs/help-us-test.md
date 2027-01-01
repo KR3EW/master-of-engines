@@ -4,7 +4,7 @@
 not turn on any more. Since then we have built switches that should make MoE faster, and nobody knows whether they do. If you
 have the right machine, an hour of it would tell us more than we can compute.
 
-The version to test is **0.3.1**. It has never run on a real device. [What was checked without one, and what is open](verification-0.3.1.md).
+The version to test is **0.3.2**. It has never run on a real device. [What was checked without one, and what is open](verification-0.3.2.md).
 
 ## Read this first
 
@@ -53,7 +53,7 @@ Every step alone is already useful. Stop wherever you like.
 If you have more time:
 
 - `moe tune` with `--users 8 --quick` measures the switch we expect most of.
-- **What is new in 0.3.1 is not in `moe tune`.** For `prefill.compact_experts` and `prefill.direct_kv` the first question is whether the
+- **What came with 0.3.1 is not in `moe tune`.** For `prefill.compact_experts` and `prefill.direct_kv` the first question is whether the
   output stays the same, then the time: [how to try them](device-profile.md#trying-compact_experts-and-direct_kv). For `--probe-widths` we need
   a server with several people writing, with and without it, and `width_probes` from
   [`/v1/moe/stats`](server.md#engine-counters).

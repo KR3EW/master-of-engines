@@ -126,6 +126,9 @@ state, also while the first is still being written. A cache key is not needed. P
 first and what differs, such as the name of the user, at the end. Reuse begins
 at a whole group of rows, so a few tokens before the difference are read again.
 
+This also means that a user can find out whether somebody else has sent a certain beginning. If your users must
+not, see [who can learn what from reuse](server.md#who-can-learn-what-from-reuse) and `--separate-keys`.
+
 ## Who waits for whom
 
 Prompts are read one after the other. While others write, reading stops at least every 200 ms
@@ -159,6 +162,24 @@ What to expect of it:
 - **A group may need several passes.** If the answers do not all fit in one pass, the server normally schedules
   more passes before it reads again. A background request that becomes due can take one of those later passes.
   With `--read-pause-ms 0` the server reserves no extra passes for the rest of the group.
+
+### The first visible text
+
+With reasoning on, an answer begins with the marker `[THINK]`, which is never shown. The text behind it needs a second
+writing pass, and when other prompts wait the server reads up to `--read-pause-ms` of them between the two.
+
+`--expect-reasoning on` (default `off`) expects the marker and checks it as a draft in the first pass. If the model
+does begin with it, the first visible text comes out of the same pass. Not measured on the device yet; what we calculated
+is on [Expected speed](expected-speed.md#--expect-reasoning-on).
+
+- **The answers are the same.** The model still decides the first token. If it begins otherwise, the guess cost one row.
+  With `--copy-blocks`, changes in scheduling can change individual tokens, and this is one.
+- **It works for one user as well,** where it saves a single pass.
+- **Nobody is expected to begin with reasoning** where the client has already begun the answer (`prefix`).
+- **It needs drafts:** the start is refused with `--draft off`, and a request with `"draft": false` goes without.
+- **A pass has eight rows at most.** If eight answers begin in one pass, nothing is gained and nothing lost.
+- **It goes with `--first-token-first on`.** That option removes the pause before the first token, this one the pause
+  behind it.
 
 ### Trying wider passes
 

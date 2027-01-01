@@ -1748,6 +1748,7 @@ fn a_prompt_that_stopped_goes_to_disk_and_comes_back() {
                     keep: moe_engine::shelf::Keep::Run,
                     max_bytes,
                     max_bytes_per_day: 1 << 40,
+                    keep_free: 0,
                     page: PAGE,
                     origin: "test".into(),
                 },
@@ -1885,6 +1886,10 @@ struct Limits {
     pieces: bool,
     /// Milliseconds between two signs of life for those who wait.
     tell: u64,
+    /// Nothing is shared between cache keys.
+    separate: bool,
+    /// The next conversation comes from disk while all places are taken.
+    ahead: bool,
 }
 
 impl Default for Limits {
@@ -1902,6 +1907,8 @@ impl Default for Limits {
             background: false,
             pieces: false,
             tell: 10_000,
+            separate: false,
+            ahead: false,
         }
     }
 }
@@ -1927,6 +1934,7 @@ fn setup_disk_on(
             keep: limits.keep,
             max_bytes: limits.bytes,
             max_bytes_per_day: limits.per_day,
+            keep_free: 0,
             page: PAGE,
             origin: limits.origin.into(),
         },
@@ -1949,7 +1957,9 @@ fn setup_disk_on(
         max_held: moe_engine::HOLD_ALL,
         exact_reuse: Some(exact()),
         disk,
+        fetch_ahead: limits.ahead,
         disk_silence: std::time::Duration::from_millis(limits.silence),
+        separate_keys: limits.separate,
         ..EngineConfig::default()
     };
     let engine = match stage {
@@ -2024,9 +2034,22 @@ impl Played {
 
 /// Three chats in turn with memory for one and a half: every answer is that of a cold read. `each`
 /// runs before a turn, when nothing is asked of the engine.
-fn three_chats(s: &Setup, turns: u64, mut each: impl FnMut(u64)) {
-    let mut chats: Vec<Vec<u32>> = (0..3).map(|c| chat(&text(70 + c, 3000), c, 40)).collect();
-    for n in 0..turns {
+fn three_chats(s: &Setup, turns: u64, each: impl FnMut(u64)) {
+    go_on(s, &mut three_begun(), 0..turns, each);
+}
+
+fn three_begun() -> Vec<Vec<u32>> {
+    (0..3).map(|c| chat(&text(70 + c, 3000), c, 40)).collect()
+}
+
+/// These turns of [`three_chats`].
+fn go_on(
+    s: &Setup,
+    chats: &mut [Vec<u32>],
+    turns: std::ops::Range<u64>,
+    mut each: impl FnMut(u64),
+) {
+    for n in turns {
         for (c, prompt) in chats.iter_mut().enumerate() {
             each(n);
             let (answer, ..) = s.ask(prompt);
@@ -2153,41 +2176,37 @@ fn conversations_outlive_a_restart_only_with_the_same_origin() {
     assert!(run("one") >= 2900);
 }
 
-/// A disk that does not answer: files are pipes nobody writes to, so opening them blocks.
+/// A disk that does not answer: files are pipes nobody writes to, so opening them blocks. It
+/// answers while the first turns are written, however slowly: only then is there something to wait
+/// for, so the silence that counts as hanging is short for the later ones alone.
 #[cfg(unix)]
 #[test]
 fn a_disk_that_hangs_is_not_waited_for() {
     let dir = Shelved::new("hangs");
-    let limits = Limits {
-        silence: 300,
+    let limits = |silence| Limits {
+        keep: moe_engine::shelf::Keep::Restarts,
+        silence,
         ..Limits::default()
     };
-    let s = setup_disk(6000, Some(&dir), &limits);
-    let mut pipes = Vec::new();
+    let mut chats = three_begun();
+    let s = setup_disk(6000, Some(&dir), &limits(30_000));
+    go_on(&s, &mut chats, 0..2, |_| {});
+    assert_eq!(s.engine.stats().disk_errors, 0);
+    drop(s);
+    let s = setup_disk(6000, Some(&dir), &limits(300));
+    let pipes = Pipes::instead_of(dir.records("p-"));
+    assert!(!pipes.0.is_empty());
     let begun = std::time::Instant::now();
-    three_chats(&s, 4, |turn| {
-        if turn != 2 || !pipes.is_empty() {
-            return;
-        }
-        for file in dir.records("p-") {
-            std::fs::remove_file(&file).unwrap();
-            let made = std::process::Command::new("mkfifo").arg(&file).status();
-            assert!(made.unwrap().success());
-            pipes.push(file);
-        }
-    });
-    assert!(!pipes.is_empty() && begun.elapsed().as_secs() < 60);
+    go_on(&s, &mut chats, 2..4, |_| {});
+    assert!(begun.elapsed().as_secs() < 60);
     let stats = s.engine.stats();
-    assert!(stats.disk_fetch_slow >= 1 && stats.read_again_tokens > 0);
+    assert!(
+        stats.disk_fetch_slow >= 1 && stats.read_again_tokens > 0,
+        "{stats:?}"
+    );
     assert_eq!(stats.failed, 0);
     // The disk is back: the thread finds nothing usable and goes on.
-    for pipe in &pipes {
-        let open = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe);
-        drop(open);
-    }
+    drop(pipes);
 }
 
 /// Files that nobody writes to or reads from: whoever opens one waits.
@@ -2331,35 +2350,45 @@ fn a_disk_that_hangs_on_another_conversation_is_not_waited_for() {
     drop(pipes);
 }
 
-/// Three requests wait for the disk when it hangs: they are served in the order they came.
-#[cfg(unix)]
+/// Three requests wait for the disk when it hangs, before it has said what is there or while the
+/// first one is on its way: they are served in the order they came. How long the disk takes to
+/// write what they go on from is not left to the machine: one that is slower than the silence that
+/// counts as hanging would rightly be given up before the test begins.
 #[test]
 fn those_that_waited_for_the_disk_keep_their_order() {
-    let dir = Shelved::new("order");
-    let limits = Limits {
-        silence: 300,
-        ..Limits::default()
-    };
-    let s = setup_disk(3900, Some(&dir), &limits);
-    let chats: Vec<Vec<u32>> = (0..4).map(|c| text(740 + c, 3000)).collect();
-    let next: Vec<Vec<u32>> = (chats.iter().enumerate())
-        .map(|(c, chat)| turn(chat, &s.ask(chat).0, c as u64, 300 + 100 * c))
-        .collect();
-    until(&s, "they are written", |e| {
-        e.disk_saved >= 3 && e.room_evictions >= 3
-    });
-    let pipes = Pipes::instead_of(dir.records("p-"));
-    s.counters.begun.lock().unwrap().clear();
-    let answers: Vec<_> = (next.iter().take(3))
-        .map(|prompt| begin(&s, prompt, |_| {}))
-        .collect();
-    for (answer, prompt) in answers.into_iter().zip(&next) {
-        let (got, end) = answer.collect().unwrap();
-        assert_eq!((got, end.finish), (cold(prompt), Finish::Length));
+    for (case, orders) in [("asked", 0), ("on its way", 1)] {
+        let dir = Shelved::new(&format!("order-{orders}"));
+        let limits = Limits {
+            silence: 300,
+            ..Limits::default()
+        };
+        let mut p = play_disk(3900, &dir, &limits);
+        let chats: Vec<Vec<u32>> = (0..4).map(|c| text(740 + c, 3000)).collect();
+        let next: Vec<Vec<u32>> = (chats.iter().enumerate())
+            .map(|(c, chat)| turn(chat, &p.answer(chat, 24), c as u64, 300 + 100 * c))
+            .collect();
+        p.until("they are written", |p| {
+            p.stats().disk_saved == 4 && p.stats().room_evictions == 3
+        });
+        // Orders the disk still takes: the question, and not the pages.
+        p.stage.let_disk(orders);
+        p.s.counters.begun.lock().unwrap().clear();
+        let from = p.stage.time();
+        let answers: Vec<_> = (next.iter().take(3))
+            .map(|prompt| begin(&p.s, prompt, |_| {}))
+            .collect();
+        p.until("the disk is given up", |p| p.stats().disk_fetch_slow > 0);
+        let waited = p.stage.time() - from;
+        assert!(waited.as_millis() >= 300, "{case}: {waited:?}");
+        assert_eq!(p.stage.fetches_asked(), orders, "{case}");
+        for (answer, prompt) in answers.iter().zip(&next) {
+            assert_eq!(p.rest_of(answer, case), cold(prompt), "{case}");
+        }
+        let order = p.s.order_of(&[&next[0], &next[1], &next[2]]);
+        assert_eq!(order, [0, 1, 2], "{case}");
+        let stats = p.stats();
+        assert_eq!((stats.failed, stats.disk_fetched), (0, 0), "{case}");
     }
-    assert_eq!(s.order_of(&[&next[0], &next[1], &next[2]]), [0, 1, 2]);
-    assert!(s.engine.stats().disk_fetch_slow > 0);
-    drop(pipes);
 }
 
 /// Room on disk for one of two conversations: what had to go there is not taken for saved when
@@ -2395,6 +2424,35 @@ fn what_the_disk_dropped_is_written_again_only_when_it_has_to_go() {
     let got = p.answer(&next, 24);
     assert_eq!(got, cold(&next));
     assert!(p.stats().disk_fetched_tokens >= 2900, "{:?}", p.stats());
+}
+
+/// The disk took nothing for a while: it was full, or the limit of the day was reached. A
+/// conversation that stayed in memory meanwhile is written when an hour has passed.
+#[test]
+fn what_the_disk_refused_is_tried_again_later() {
+    let dir = Shelved::new("refused");
+    let mut p = play_disk(u64::MAX, &dir, &Limits::default());
+    // The shelf is open once the worker does its first round.
+    p.round();
+    // Nothing can be written to a directory that is not there.
+    let away = Shelved::new("refused-away");
+    std::fs::rename(&dir.0, &away.0).unwrap();
+    p.answer(&text(765, 3000), 24);
+    p.until("it is refused", |p| p.stats().disk_errors == 1);
+    std::fs::rename(&away.0, &dir.0).unwrap();
+    for _ in 0..1000 {
+        p.round();
+    }
+    assert_eq!(
+        (p.stats().disk_errors, p.stats().disk_saved),
+        (1, 0),
+        "not at once"
+    );
+    for _ in 0..61 {
+        p.rounds.go(std::time::Duration::from_secs(60));
+    }
+    p.until("it is written", |p| p.stats().disk_saved == 1);
+    assert_eq!(p.stats().disk_errors, 1);
 }
 
 /// A conversation rests before it is written, unless its memory is needed.
@@ -2888,17 +2946,22 @@ fn conversations_are_written_beside_the_last_answers() {
         users: 2,
         ..outliving()
     };
-    let s = setup_disk(u64::MAX, Some(&dir), &limits);
+    // On a stage: a slow disk would not be done before the answer is.
+    let mut p = play_disk(u64::MAX, &dir, &limits);
     let (idle, busy) = (text(830, 3000), text(831, 3000));
-    let (answer, ..) = s.ask(&idle);
-    let long = begin(&s, &busy, |r| r.max_tokens = 40_000);
-    while !matches!(long.recv(), Some(Event::Token { .. })) {}
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(600);
-    s.engine.save_until(end);
-    until(&s, "the idle one is written", |e| e.disk_saved == 1);
-    let stats = s.engine.stats();
+    let answer = p.answer(&idle, 24);
+    let long = begin(&p.s, &busy, |r| r.max_tokens = 40_000);
+    p.until("it writes", |_| {
+        matches!(long.try_recv(), Ok(Event::Token { .. }))
+    });
+    let end = p.stage.now() + std::time::Duration::from_secs(600);
+    p.s.engine.save_until(end);
+    p.until("the idle one is written", |p| p.stats().disk_saved == 1);
+    let stats = p.stats();
     assert_eq!((stats.active, stats.failed), (1, 0), "the answer goes on");
-    s.engine.shutdown();
+    p.s.engine.ask_to_stop();
+    // From here on it runs freely.
+    drop(p);
     let (_, summary) = long.collect().unwrap();
     assert!(matches!(summary.finish, Finish::Error(_)));
     assert!(after_restart(&dir, &turn(&idle, &answer, 1, 20)) >= 2900);
@@ -3270,11 +3333,13 @@ fn who_waits_for_the_disk_gets_a_sign_of_life() {
         grammar: None,
         prediction: Vec::new(),
         copy_texts: Vec::new(),
+        opening: None,
         draft: None,
         pass_rule: None,
         background: false,
         urgent: false,
         pictures: Vec::new(),
+        mask: None,
     };
     let mut stream = moe_server::Engine::generate(&s.engine, request).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -3448,4 +3513,389 @@ fn nothing_is_fetched_for_a_client_that_left() {
             assert!(e.disk_fetched_tokens >= 1900, "{case}: {e:?}");
         }
     }
+}
+
+/// Nothing is shared between cache keys ([`EngineConfig::separate_keys`]).
+fn setup_separate(held: usize, exact_reuse: Option<ExactReuse>, max_parked_bytes: u64) -> Setup {
+    let counters = Arc::new(Counters::default());
+    let engine = Engine::start(
+        Rounding::new(counters.clone(), (held + 1).max(3), CAPACITY.max(8 * held)),
+        EngineConfig {
+            draft: Policy::Off,
+            prefill_chunk: 10_240,
+            context_length: 49_152,
+            max_active: 1,
+            max_held: held,
+            exact_reuse,
+            max_parked_bytes,
+            separate_keys: true,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    Setup { engine, counters }
+}
+
+impl Setup {
+    /// The answer, the reused and the computed prompt tokens of a request under `key`.
+    fn ask_as(&self, key: Option<u64>, prompt: &[u32]) -> (Vec<u32>, usize, u64) {
+        self.ask_with(prompt, |r| r.cache_key = key)
+    }
+
+    fn ask_with(&self, prompt: &[u32], more: impl FnOnce(&mut Request)) -> (Vec<u32>, usize, u64) {
+        let before = self.counters.prompt_rows.load(Relaxed);
+        let (tokens, summary) = begin(self, prompt, more).collect().unwrap();
+        assert_eq!(summary.finish, Finish::Length);
+        let rows = self.counters.prompt_rows.load(Relaxed) - before;
+        (tokens, summary.cached_tokens as usize, rows)
+    }
+}
+
+/// Whoever sends the prompt of another key learns nothing: no token is reused and all of them are
+/// computed. Each key goes on with its own.
+#[test]
+fn separate_keys_find_nothing_of_each_other() {
+    let prompt = chat(&text(900, 6000), 901, 200);
+    let all = prompt.len() as u64 - 1;
+    let right = cold(&prompt);
+    for (exact_reuse, parked) in [(Some(exact()), 0), (Some(exact()), 1 << 30), (None, 0)] {
+        let rounds = exact_reuse.is_some();
+        // Room for all: a turn may be a copy.
+        let s = setup_separate(8, exact_reuse, parked);
+        for key in [1, 2, 3] {
+            let (tokens, cached, rows) = s.ask_as(Some(key), &prompt);
+            assert_eq!((cached, rows), (0, all), "key {key} saw another one");
+            assert_eq!(tokens, right);
+        }
+        for key in [2, 1, 3] {
+            let (tokens, cached, _) = s.ask_as(Some(key), &prompt);
+            assert!(cached >= 6000, "key {key} lost its own: {cached}");
+            assert!(!rounds || tokens == right);
+        }
+        assert_eq!(s.engine.stats().fork_errors, 0);
+    }
+}
+
+/// Without a key nothing is reused, not even what came without a key before, and nothing stays.
+#[test]
+fn a_request_without_a_key_reuses_nothing_and_leaves_nothing() {
+    let prompt = chat(&text(910, 3000), 911, 100);
+    let s = setup_separate(4, Some(exact()), 1 << 30);
+    for key in [None, None, Some(1), None] {
+        let (tokens, cached, rows) = s.ask_as(key, &prompt);
+        assert_eq!((cached, rows), (0, prompt.len() as u64 - 1), "{key:?}");
+        assert_eq!(tokens, cold(&prompt));
+    }
+    assert_eq!(s.engine.stats().held, 1);
+}
+
+/// A beginning of the operator is there for every key and is never taken over or changed; what a
+/// key adds to it stays its own.
+#[test]
+fn a_common_beginning_is_shared_and_stays_common() {
+    let system = text(920, 6000);
+    for parked in [0, 1 << 30] {
+        let s = setup_separate(6, Some(exact()), parked);
+        s.ask_with(&chat(&system, 921, 1), |r| r.common = true);
+        for key in [1, 2, 3] {
+            let prompt = chat(&system, 930, 300);
+            let (tokens, cached, _) = s.ask_as(Some(key), &prompt);
+            assert_eq!(cached, 6000, "key {key}");
+            assert_eq!(tokens, cold(&prompt));
+            assert!(s.ask_as(Some(key), &prompt).1 > 6200);
+        }
+        // The operator's own prompts do not see what the keys have added either.
+        let (_, cached, _) = s.ask_with(&chat(&system, 930, 300), |r| r.common = true);
+        assert_eq!(cached, 6000);
+    }
+}
+
+/// The same in host memory: one place on the device, so that all but the last one are parked.
+#[test]
+fn separate_keys_find_nothing_of_each_other_in_host_memory() {
+    let prompt = chat(&text(940, 3000), 941, 100);
+    let other = chat(&text(942, 3000), 943, 100);
+    let s = setup_separate(1, Some(exact()), 1 << 30);
+    s.ask_as(Some(1), &prompt);
+    s.ask_as(Some(2), &other);
+    s.ask_as(Some(2), &chat(&text(944, 3000), 945, 100));
+    assert!(s.engine.stats().parks >= 1);
+    assert_eq!(s.ask_as(Some(3), &prompt).1, 0);
+    // The one of key 3 goes there too and replaces nothing.
+    s.ask_as(Some(2), &chat(&text(946, 3000), 947, 100));
+    for key in [1, 3] {
+        assert!(s.ask_as(Some(key), &prompt).1 >= 3000, "key {key}");
+    }
+    assert_eq!(s.ask_as(Some(4), &prompt).1, 0);
+}
+
+/// And on disk. What another key holds in memory does not keep a request from its own files.
+#[test]
+fn separate_keys_find_nothing_of_each_other_on_disk() {
+    let dir = Shelved::new("separate");
+    let limits = Limits {
+        separate: true,
+        ..Limits::default()
+    };
+    let s = setup_disk(6000, Some(&dir), &limits);
+    let prompt = chat(&text(950, 3000), 951, 100);
+    let right = cold(&prompt);
+    let away = |seed: u64| {
+        for i in 0..2 {
+            let filler = chat(&text(seed + i, 3000), i, 100);
+            assert_eq!(s.ask_as(Some(9), &filler).1, 0);
+        }
+    };
+    s.ask_as(Some(1), &prompt);
+    away(960);
+    let (tokens, cached, _) = s.ask_as(Some(2), &prompt);
+    assert_eq!((tokens, cached), (right.clone(), 0));
+    assert_eq!(s.engine.stats().disk_fetched, 0);
+    // Key 2 has it in memory now, key 1 only on disk.
+    let (tokens, cached, _) = s.ask_as(Some(1), &prompt);
+    assert_eq!(tokens, right);
+    assert!(cached >= 3000, "key 1 did not find its own: {cached}");
+    assert_eq!(s.engine.stats().disk_fetched, 1);
+    away(970);
+    assert_eq!(s.ask_as(Some(3), &prompt).1, 0);
+    assert_eq!(s.ask_as(None, &prompt).1, 0);
+}
+
+/// The numbers of the places of a picture are the same for everybody, and so are its vectors.
+#[test]
+fn separate_keys_do_not_go_with_pictures() {
+    let started = Engine::start(
+        Rounding::new(Arc::new(Counters::default()), 3, CAPACITY),
+        EngineConfig {
+            separate_keys: true,
+            pictures: true,
+            ..EngineConfig::default()
+        },
+    );
+    assert!(started.is_err());
+}
+
+/// Whatever another key asks, a key sees the same as if it were alone: the reused tokens of every
+/// request are equal, also of those that part from earlier ones at any place, so that the points
+/// a prompt leaves for later do not follow a stranger's text either.
+#[test]
+fn a_key_sees_the_same_with_and_without_others() {
+    let base = text(980, 3000);
+    let prompts: Vec<Vec<u32>> = (0..24u64)
+        .map(|i| {
+            let mut p = base[..500 + (mix(981, i) % 2400) as usize].to_vec();
+            p.extend(text(990 + i, 150));
+            p
+        })
+        .collect();
+    for (exact_reuse, held) in [(Some(exact()), 100), (None, 100)] {
+        let seen = |others: bool| -> Vec<usize> {
+            let s = setup_separate(held, exact_reuse.clone(), 0);
+            let ask = |i: usize| {
+                if others {
+                    // What comes next, and something that goes on from it.
+                    s.ask_as(Some(1), &prompts[i]);
+                    s.ask_as(Some(1), &turn(&prompts[i], &[7; 9], i as u64, 90));
+                }
+                s.ask_as(Some(2), &prompts[i]).1
+            };
+            (0..prompts.len()).map(ask).collect()
+        };
+        let alone = seen(false);
+        assert_eq!(seen(true), alone);
+        assert!(alone.iter().filter(|c| **c > 0).count() > 8, "{alone:?}");
+    }
+}
+
+/// Three chats of 8,000 tokens with memory for two and a half. The first one is on disk only, the
+/// last one writes a long answer, and the next turn of the first one waits.
+struct Ahead {
+    p: Played,
+    chats: Vec<Vec<u32>>,
+    long: Generation,
+    next: Generation,
+}
+
+/// Tokens of the long answer.
+const LONG_ANSWER: u32 = 600;
+
+fn one_waits_for_the_disk(dir: &Shelved, room: u64, limits: &Limits) -> Ahead {
+    one_waits_behind(LONG_ANSWER, dir, room, limits)
+}
+
+fn one_waits_behind(max: u32, dir: &Shelved, room: u64, limits: &Limits) -> Ahead {
+    let mut p = play_disk(room, dir, limits);
+    let mut chats: Vec<Vec<u32>> = (0..3).map(|c| text(1200 + c, 8000)).collect();
+    for (c, chat) in chats.iter_mut().enumerate() {
+        let answer = p.answer(chat, 24);
+        *chat = turn(chat, &answer, 1300 + c as u64, 20);
+        p.until("it is written", |p| p.stats().disk_saved == c as u64 + 1);
+    }
+    assert_eq!((p.stats().held, p.stats().disk_fetched), (2, 0));
+    let long = begin(&p.s, &chats[2], |r| r.max_tokens = max);
+    p.until("the long answer begins", |p| p.stats().active == 1);
+    let next = begin(&p.s, &chats[0], |r| r.max_tokens = 24);
+    Ahead {
+        p,
+        chats,
+        long,
+        next,
+    }
+}
+
+fn cold_long(prompt: &[u32], max: u32) -> Vec<u32> {
+    let s = setup(0, Some(exact()), 0);
+    let answer = begin(&s, prompt, |r| r.max_tokens = max);
+    answer.collect().unwrap().0
+}
+
+/// The conversation of the one that waits is here before the answer that runs has ended, and only
+/// with the switch.
+#[test]
+fn the_next_conversation_is_fetched_while_an_answer_is_written() {
+    for ahead in [true, false] {
+        let dir = Shelved::new(&format!("ahead-{ahead}"));
+        let limits = Limits {
+            ahead,
+            ..Limits::default()
+        };
+        let Ahead {
+            mut p,
+            chats,
+            long,
+            next,
+        } = one_waits_for_the_disk(&dir, 20_000, &limits);
+        p.until("it is fetched", |p| p.stats().disk_fetched == 1);
+        assert_eq!(p.stats().completed, if ahead { 3 } else { 4 }, "{ahead}");
+        let got = p.rest_of(&long, "the long one");
+        assert_eq!(got, cold_long(&chats[2], LONG_ANSWER));
+        assert_eq!(p.rest_of(&next, "the next one"), cold(&chats[0]));
+        let stats = p.stats();
+        assert_eq!((stats.disk_fetched, stats.read_again_tokens), (1, 0));
+        assert_eq!((stats.failed, stats.disk_errors), (0, 0));
+    }
+}
+
+/// Other programs take the memory of what was fetched before its turn came: it comes from disk once
+/// more and is not read again.
+#[test]
+fn what_was_fetched_too_early_is_fetched_again() {
+    let dir = Shelved::new("ahead-lost");
+    let limits = Limits {
+        ahead: true,
+        ..Limits::default()
+    };
+    let Ahead {
+        mut p,
+        chats,
+        long,
+        next,
+    } = one_waits_for_the_disk(&dir, 20_000, &limits);
+    p.until("it is fetched", |p| p.stats().disk_fetched_ahead == 1);
+    p.s.counters.short.store(1, Relaxed);
+    p.until("it goes again", |p| p.stats().held == 0);
+    p.s.counters.short.store(0, Relaxed);
+    assert_eq!((p.stats().active, p.stats().completed), (1, 3));
+    let got = p.rest_of(&long, "the long one");
+    assert_eq!(got, cold_long(&chats[2], LONG_ANSWER));
+    assert_eq!(p.rest_of(&next, "the next one"), cold(&chats[0]));
+    let stats = p.stats();
+    assert_eq!((stats.disk_fetched, stats.read_again_tokens), (2, 0));
+}
+
+/// Nobody takes the place of the one whose conversation is on its way, however soon the other one
+/// could begin.
+#[test]
+fn the_one_that_is_fetched_keeps_its_turn() {
+    let dir = Shelved::new("ahead-order");
+    let limits = Limits {
+        ahead: true,
+        ..Limits::default()
+    };
+    let Ahead {
+        mut p,
+        chats,
+        long,
+        next,
+    } = one_waits_for_the_disk(&dir, 20_000, &limits);
+    // It is looked for, and the disk takes its time.
+    p.stage.let_disk(0);
+    p.rest_of(&long, "the long one");
+    let short = text(1400, 300);
+    let last = begin(&p.s, &short, |r| r.max_tokens = 24);
+    for _ in 0..200 {
+        p.round();
+    }
+    assert_eq!((p.stats().active, p.stats().completed), (0, 4));
+    assert!(last.try_recv().is_err(), "it has not begun");
+    p.stage.let_disk(u64::MAX);
+    assert_eq!(p.rest_of(&next, "the next one"), cold(&chats[0]));
+    assert_eq!(p.stats().completed, 5, "the last one is not done yet");
+    assert_eq!(p.rest_of(&last, "the last one"), cold(&short));
+    assert_eq!(p.stats().read_again_tokens, 0);
+}
+
+/// There is room for both as far as the running answer was promised some, but not for all it may
+/// still write: nothing is fetched that would have to go again.
+#[test]
+fn nothing_is_fetched_ahead_without_room_for_it() {
+    let dir = Shelved::new("ahead-room");
+    let limits = Limits {
+        ahead: true,
+        pieces: true,
+        ..Limits::default()
+    };
+    let Ahead {
+        mut p,
+        chats,
+        long,
+        next,
+    } = one_waits_behind(3000, &dir, 18_000, &limits);
+    let got = p.rest_of(&long, "the long one");
+    assert_eq!(got, cold_long(&chats[2], 3000));
+    let stats = p.stats();
+    assert_eq!((stats.disk_fetched_ahead, stats.room_pauses), (0, 0));
+    assert_eq!(p.rest_of(&next, "the next one"), cold(&chats[0]));
+    assert_eq!(
+        (p.stats().disk_fetched, p.stats().read_again_tokens),
+        (1, 0)
+    );
+}
+
+/// A conversation was found on disk and waits for memory longer than a disk may be silent. That is
+/// not the fault of the disk: it is asked then and waited for. The answer before is too short to be
+/// written, so the disk has nothing to say meanwhile.
+#[test]
+fn waiting_for_memory_is_not_the_silence_of_the_disk() {
+    let dir = Shelved::new("silence");
+    let limits = Limits {
+        users: 2,
+        ..Limits::default()
+    };
+    let mut p = play_disk(8300, &dir, &limits);
+    let first = text(1500, 8000);
+    let answer = p.answer(&first, 24);
+    p.until("it is written", |p| p.stats().disk_saved == 1);
+    let short = text(1501, 100);
+    let runs = begin(&p.s, &short, |r| r.max_tokens = 380);
+    p.until("the short one begins", |p| p.stats().active == 1);
+    assert_eq!(p.stats().held, 0, "the first one had to go");
+    let turn = turn(&first, &answer, 1502, 20);
+    let next = begin(&p.s, &turn, |_| {});
+    for _ in 0..300 {
+        p.rounds.go(std::time::Duration::from_millis(150));
+    }
+    assert_eq!((p.stats().active, p.stats().disk_fetched), (1, 0));
+    // From now on the disk takes a moment for its first page.
+    p.stage.let_disk(0);
+    assert_eq!(p.rest_of(&runs, "the short one"), cold_long(&short, 380));
+    p.until("it is asked", |p| p.stage.fetches_asked() == 1);
+    for _ in 0..5 {
+        p.round();
+    }
+    p.stage.let_disk(u64::MAX);
+    assert_eq!(p.rest_of(&next, "the next one"), cold(&turn));
+    let stats = p.stats();
+    assert_eq!((stats.disk_fetched, stats.disk_fetch_slow), (1, 0));
+    assert_eq!(stats.read_again_tokens, 0);
 }

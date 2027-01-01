@@ -64,6 +64,8 @@ pub enum CacheError {
         /// What the file contains.
         found: String,
     },
+    /// The cache was made from other weights than the files hold now, or nobody can tell.
+    Sources(String),
     /// A part of a multi-part cache is inconsistent with the first part.
     Part(String),
     /// The stored bytes of a tensor do not match their checksum.
@@ -96,6 +98,7 @@ impl fmt::Display for CacheError {
                 f,
                 "cache was built for a different {field}: expected {expected}, found {found}"
             ),
+            CacheError::Sources(message) => write!(f, "not used: {message}"),
             CacheError::Part(message) => write!(f, "inconsistent cache part: {message}"),
             CacheError::DataChecksum { tensor } => {
                 write!(f, "data of tensor `{tensor}` does not match its checksum")

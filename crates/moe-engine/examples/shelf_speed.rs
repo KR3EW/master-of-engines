@@ -13,6 +13,7 @@ fn main() {
         keep: Keep::Run,
         max_bytes: 1 << 40,
         max_bytes_per_day: 1 << 50,
+        keep_free: 0,
         page: 256,
         origin: String::new(),
     })
@@ -46,6 +47,7 @@ fn main() {
         keep: Keep::Run,
         max_bytes: 1,
         max_bytes_per_day: 1,
+        keep_free: 0,
         page: 256,
         origin: String::new(),
     }));

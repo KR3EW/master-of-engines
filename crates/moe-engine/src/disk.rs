@@ -166,8 +166,10 @@ pub struct DiskOptions {
 pub(crate) enum Order {
     /// What of a conversation is missing on disk? Holds the state until `State` or `Leave`.
     /// `alive`: the conversations in memory; only of these [`Answer::Gone`] tells.
+    /// `owner`: only questions of the same one find it.
     Plan {
         conv: u64,
+        owner: Option<u64>,
         tokens: Vec<u32>,
         alive: Vec<u64>,
     },
@@ -177,8 +179,10 @@ pub(crate) enum Order {
     State { words: Vec<u32> },
     /// Ends the plan without a state.
     Leave,
-    /// The longest beginning of `prompt[..limit]` that is there and longer than `above`.
+    /// The longest beginning of `prompt[..limit]` of this owner that is there and longer than
+    /// `above`.
     Find {
+        owner: Option<u64>,
         prompt: Vec<u32>,
         limit: usize,
         above: usize,
@@ -204,9 +208,9 @@ pub(crate) enum Answer {
     State(Vec<u32>, Traffic),
     /// A record is damaged or gone.
     Failed,
-    /// The states of these conversations are not on disk any more: others needed the space, or a
-    /// longer conversation with the same beginning replaced them. Comes before the answer to the
-    /// order that did it.
+    /// The states of these conversations are not on disk any more: others needed the space, a
+    /// longer conversation with the same beginning replaced them, or a page was damaged. Comes
+    /// before the answer to the order that did it.
     Gone(Vec<u64>),
 }
 
@@ -293,6 +297,8 @@ pub(crate) struct DiskCounters {
     pub(crate) save_errors: u64,
     pub(crate) fetched: u64,
     pub(crate) fetched_tokens: u64,
+    /// Of `fetched` those that were here before there was a place for their request.
+    pub(crate) fetched_ahead: u64,
     pub(crate) fetch_errors: u64,
     /// Bytes of files.
     pub(crate) bytes_written: u64,
@@ -339,8 +345,10 @@ pub(crate) struct OnDisk {
     pub(crate) min_tokens: usize,
     /// Conversation and the length of the state that is there.
     pub(crate) saved: HashMap<u64, usize>,
-    /// Lengths that could not be written; not tried again.
+    /// Lengths that could not be written; not tried again for [`REFUSED_FOR`].
     pub(crate) refused: HashMap<u64, usize>,
+    /// Since when there are any.
+    pub(crate) refused_since: Option<Instant>,
     /// Lengths that were on disk and had to go. They are written again only when their memory is
     /// needed: ahead of time two conversations could push each other out for ever.
     pub(crate) gone: HashMap<u64, usize>,
@@ -353,7 +361,25 @@ pub(crate) struct OnDisk {
     pub(crate) pace: (f64, f64),
 }
 
+/// How long what could not be written is left alone. Then the disk may have room again, or a new
+/// day has begun.
+const REFUSED_FOR: Duration = Duration::from_secs(3600);
+
 impl OnDisk {
+    /// A conversation could not be written at this length.
+    pub(crate) fn refuse(&mut self, conv: u64, len: usize) {
+        self.refused.insert(conv, len);
+        self.refused_since.get_or_insert_with(Instant::now);
+    }
+
+    /// Lets everything be tried again that was refused long enough ago.
+    pub(crate) fn forgive(&mut self) {
+        if (self.refused_since).is_some_and(|since| since.elapsed() >= REFUSED_FOR) {
+            self.refused.clear();
+            self.refused_since = None;
+        }
+    }
+
     /// Whether a conversation with its last checkpoint at `len` should be written first.
     pub(crate) fn wants(&self, conv: u64, len: usize) -> bool {
         len >= self.min_tokens
@@ -622,7 +648,7 @@ fn wrote(before: Traffic, now: Traffic) -> Traffic {
 
 fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answer>, gate: &Gate) {
     let mut reports = Reports::default();
-    let mut writing: Option<(Point, Vec<u32>)> = None;
+    let mut writing: Option<(Point, Vec<u32>, Option<u64>)> = None;
     let mut found: Option<Point> = None;
     let mut waiting: VecDeque<Order> = VecDeque::new();
     // What the engine believes to be there: conversation and state.
@@ -648,12 +674,13 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answe
         let answer = match order {
             Order::Plan {
                 conv,
+                owner,
                 tokens,
                 alive,
             } => {
                 known.retain(|id, _| alive.contains(id));
                 planned = conv;
-                let point = shelf.point(&tokens);
+                let point = shelf.point_of(owner, &tokens);
                 let there = shelf.has_point(&point.name);
                 let missing = (0..point.pages.len())
                     .filter(|&i| !shelf.has_page(&point.pages[i]))
@@ -662,18 +689,18 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answe
                 if there {
                     known.insert(conv, point.clone());
                 }
-                writing = Some((point, tokens));
+                writing = Some((point, tokens, owner));
                 Answer::Plan { missing, there }
             }
             Order::Page { index, words } => {
                 let before = shelf.traffic();
                 let result = match &writing {
-                    Some((point, _)) => shelf.put_page(&point.pages[index], &words).map(|_| ()),
+                    Some((point, ..)) => shelf.put_page(&point.pages[index], &words).map(|_| ()),
                     // The plan failed before; this page was under way.
                     None => Err(ShelfError::Limit),
                 };
                 if let Err(e) = &result
-                    && let Some((point, _)) = writing.take()
+                    && let Some((point, ..)) = writing.take()
                 {
                     reports.say("conversation_not_saved", e);
                     shelf.release(&point.name);
@@ -687,11 +714,11 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answe
             Order::State { words } => {
                 let before = shelf.traffic();
                 let result = match writing.take() {
-                    Some((point, tokens)) => {
+                    Some((point, tokens, owner)) => {
                         let result = shelf.put_point(&point, &words);
                         shelf.release(&point.name);
                         if result.is_ok() {
-                            shelf.drop_superseded(&point, &tokens);
+                            shelf.drop_superseded_of(owner, &point, &tokens);
                             known.insert(planned, point);
                         }
                         result
@@ -707,17 +734,20 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answe
                 }
             }
             Order::Leave => {
-                if let Some((point, _)) = writing.take() {
+                if let Some((point, ..)) = writing.take() {
                     shelf.release(&point.name);
                 }
                 continue;
             }
             Order::Find {
+                owner,
                 prompt,
                 limit,
                 above,
             } => {
-                found = shelf.best(&prompt, limit).filter(|p| p.len > above);
+                found = shelf
+                    .best_of(owner, &prompt, limit)
+                    .filter(|p| p.len > above);
                 if let Some(point) = &found {
                     shelf.hold(point);
                 }
@@ -780,7 +810,11 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answe
                 }
             }
         };
-        if matches!(answer, Answer::Wrote { .. } | Answer::Kept { .. }) {
+        // A damaged page may have been a part of others too.
+        if matches!(
+            answer,
+            Answer::Wrote { .. } | Answer::Kept { .. } | Answer::Failed
+        ) {
             let there = |point: &Point| shelf.has_point(&point.name);
             let gone: Vec<u64> = (known.iter())
                 .filter(|(_, point)| !there(point))
@@ -842,6 +876,7 @@ mod tests {
             min_tokens: 8192,
             saved: HashMap::from([(1, 490_000), (2, 60_000)]),
             refused: HashMap::new(),
+            refused_since: None,
             gone: HashMap::new(),
             urgent: None,
             page_bytes: 5_900_000,
@@ -914,6 +949,7 @@ mod tests {
             keep: crate::shelf::Keep::Run,
             max_bytes: 1 << 24,
             max_bytes_per_day: 1 << 24,
+            keep_free: 0,
             page: 2,
             origin: "x".into(),
         })
@@ -926,6 +962,7 @@ mod tests {
             shelf.release(&p.name);
         }
         let find = |t: [u32; 3]| Order::Find {
+            owner: None,
             prompt: t.to_vec(),
             limit: 3,
             above: 0,
@@ -950,6 +987,62 @@ mod tests {
         assert!(matches!(next(), Some(Answer::State(..))));
         // Nothing was found for this one: that has to be said, for somebody waits.
         orders.send(vec![Order::Fetch { conv: 2 }]).unwrap();
+        assert!(matches!(next(), Some(Answer::Failed)));
+        drop(orders);
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A page two conversations share turns out to be damaged when one of them comes back. The other
+    /// one is in memory and believed to be on disk: its memory would be given away for nothing.
+    #[test]
+    fn a_damaged_page_is_told_of_all_that_need_it() {
+        let dir = std::env::temp_dir().join(format!("moe-disk-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut shelf = Shelf::open(ShelfConfig {
+            dir: dir.clone(),
+            keep: crate::shelf::Keep::Run,
+            max_bytes: 1 << 24,
+            max_bytes_per_day: 1 << 24,
+            keep_free: 0,
+            page: 2,
+            origin: "x".into(),
+        })
+        .unwrap();
+        for tokens in [[1, 2, 3], [1, 2, 4]] {
+            let p = shelf.point(&tokens);
+            shelf.hold(&p);
+            shelf.put_page(&p.pages[0], &[7, 8]).unwrap();
+            shelf.put_point(&p, &[11]).unwrap();
+            shelf.release(&p.name);
+        }
+        let (orders, inbox) = channel();
+        let (outbox, answers) = channel();
+        let thread = std::thread::spawn(move || serve(shelf, &inbox, &outbox, &Gate::new(AHEAD)));
+        let next = || answers.recv_timeout(Duration::from_secs(5)).ok();
+        let plan = Order::Plan {
+            conv: 1,
+            tokens: vec![1, 2, 3],
+            owner: None,
+            alive: vec![1],
+        };
+        orders.send(vec![plan]).unwrap();
+        assert!(matches!(next(), Some(Answer::Plan { there: true, .. })));
+        orders.send(vec![Order::Leave]).unwrap();
+        for file in std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap()) {
+            if file.file_name().to_string_lossy().starts_with("p-") {
+                std::fs::write(file.path(), "damaged").unwrap();
+            }
+        }
+        let find = Order::Find {
+            prompt: vec![1, 2, 4, 5],
+            owner: None,
+            limit: 3,
+            above: 0,
+        };
+        orders.send(vec![find, Order::Fetch { conv: 2 }]).unwrap();
+        assert!(matches!(next(), Some(Answer::Found(3))));
+        assert!(matches!(next(), Some(Answer::Gone(convs)) if convs == [1]));
         assert!(matches!(next(), Some(Answer::Failed)));
         drop(orders);
         thread.join().unwrap();

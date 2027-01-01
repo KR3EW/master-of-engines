@@ -189,6 +189,9 @@ pub struct LoadOptions {
     /// Device bytes the caller needs besides the weights (state, stores,
     /// work buffers); part of the check before the load.
     pub reserve_bytes: u64,
+    /// System memory that has to be left beside all of that: for the rest of the machine, and for
+    /// what the process will take there itself.
+    pub host_margin: u64,
     /// A precision recipe of `moe-pack`. When set, it decides the format of
     /// every dense tensor (and [`LoadOptions::precision`] only names the
     /// tier).
@@ -238,6 +241,7 @@ impl Default for LoadOptions {
             chunk_limit: None,
             max_device_bytes: None,
             reserve_bytes: 0,
+            host_margin: crate::headroom::HOST_MARGIN,
             recipe: None,
             pack_cache: None,
             pack: None,
@@ -827,7 +831,8 @@ pub fn pack_view_from_cache(
 /// load then packs as without a cache. The cache is checked against
 /// the checkpoint through the key in its file name and header (recipe hash,
 /// format and codec revision, quick fingerprints of `params.json` and the
-/// weight files), and its data against the checksums in its header. With
+/// weight files), then against the weights it was made from
+/// ([`moe_pack::PackCache::check_sources`]), and its data against the checksums in its header. With
 /// `write` a damaged cache is packed anew, and other caches in `dir` give way
 /// while all take more than [`moe_pack::tidy::KEEP_BYTES`].
 pub fn open_pack_cache(
@@ -837,6 +842,11 @@ pub fn open_pack_cache(
     write: bool,
 ) -> Result<Option<(moe_pack::PackCache, bool)>> {
     use moe_pack::{CacheError, Error as PackError, PackCache};
+    let tidy = |cache: &PackCache| {
+        for (file, _) in cache.tidy_others(moe_pack::tidy::KEEP_BYTES) {
+            eprintln!("pack cache {}: removed, unused for longest", file.display());
+        }
+    };
     let foreign = |e: &PackError| {
         let PackError::Cache { kind, .. } = e else {
             return false;
@@ -848,13 +858,22 @@ pub fn open_pack_cache(
         moe_pack::CacheKey::for_checkpoint(checkpoint, recipe, moe_pack::FingerprintMode::Quick)
             .map_err(err)?;
     let found = PackCache::find(dir, recipe, &key).and_then(|cache| {
-        cache.as_ref().map_or(Ok(()), PackCache::read_and_verify)?;
+        if let Some(cache) = &cache {
+            cache.check_sources(checkpoint, &mut |why, bytes| {
+                eprintln!(
+                    "pack cache {}: {why}; reading {:.1} GB of the weight files to compare them",
+                    dir.display(),
+                    bytes as f64 / 1e9
+                );
+            })?;
+            cache.read_and_verify()?;
+        }
         Ok(cache)
     });
     match found {
         Ok(Some(cache)) => {
             if write {
-                cache.tidy_others(moe_pack::tidy::KEEP_BYTES);
+                tidy(&cache);
             }
             return Ok(Some((cache, false)));
         }
@@ -889,7 +908,7 @@ pub fn open_pack_cache(
         Err(e) => return Err(err(e)),
     }
     let cache = PackCache::open(dir, recipe, &key).map_err(err)?;
-    cache.tidy_others(moe_pack::tidy::KEEP_BYTES);
+    tidy(&cache);
     Ok(Some((cache, true)))
 }
 
@@ -1856,7 +1875,7 @@ impl DeviceModel {
         }
         // A small model keeps a small distance.
         let margin = crate::headroom::DEVICE_MARGIN.min(need / 2);
-        gpu.wait_for_room(need)?;
+        gpu.wait_for_room(need, opts.host_margin)?;
         let (room, heaps) = device_room(gpu);
         if need + margin > room {
             return Err(Error::Plan(format!(

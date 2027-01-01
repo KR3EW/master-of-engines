@@ -1,10 +1,15 @@
-# Expected speed of 0.3.1
+# Expected speed of 0.3.2
 
-> **Calculated, not measured.** Nothing new in 0.2.2 or later has run on a device, 0.3.1 included.
+> **Calculated, not measured.** Nothing new in 0.2.2 or later has run on a device, 0.3.2 included.
 > Measured values exist only for older versions. They are listed separately below the projections.
 
-**We do not claim that 0.3.1 is faster than 0.3.0.** Both tables are those of 0.3.0, and nothing new in 0.3.1 is counted in them. The
-section on 0.3.1 below says why. The first table goes back to 0.2.6, except for the row on code, which is new. Reading 8k tokens was calculated again for 0.3.0.
+**We do not claim that 0.3.2 is faster than 0.3.1.** Both tables are unchanged, and nothing new in 0.3.2 is counted in them. The
+section on 0.3.2 below says why. The first table goes back to 0.2.6, except for the row on code, which came with 0.3.1. Reading 8k tokens was
+calculated again for 0.3.0.
+
+**Rather expect less.** We compared 54 older calculations of ours with what the device showed later: the median gain was 77 % of the
+calculated one, and 25 of the 54 gave between two thirds and one and a half times of it. New kernels that were only calculated, without a
+test of the kernel on the device, gave about a quarter. Most switches in the tables are of that kind. The tables are not reduced by this.
 
 ## Scenario projections (calculated, not measured)
 
@@ -29,11 +34,13 @@ range of measurements.
   English text unless a row says otherwise.
 - **How we got there:** times measured on the device with 0.1.x and 0.2.0, counts of what newer parts save, and minus 0.4 to 1.1 % for
   `--accuracy fast`. Every value is a calculation of its own. **Do not add gains up:** the switches overlap.
+- **Reasoning and free prose are separate rows.** A long answer is mostly reasoning, and that is easier to draft than prose. Do not take the
+  81 for prose.
 - **"Out of the box"** is `moe serve` with the device profile and no other switch.
 - **"Best switches"** are off in the program. `scripts/serve.sh` and the container turn nearly all of them on, those of the last column
   too, without having measured anything. [`moe tune`](tuning.md) measures them on your machine and keeps what helps. The last column needs
   `--allow-rounding` there, the last two rows `--long`.
-- **Writing code is new here, replayed on December 31, 2026.** The draft rule of 0.3.1 ran on a processor over ten given texts, mostly source
+- **Writing code was replayed on December 31, 2026.** The draft rule of 0.3.1 ran on a processor over ten given texts, mostly source
   code, with the times per pass measured on the device with 0.2.0. Lookup and copying were off. It is code the model
   was given, not code it made up, so your own can be slower or faster.
 - **Other accuracy modes, also calculated:** `plain`, which a server uses until the weights are packed, writes about 1 % faster. `near` is
@@ -64,10 +71,27 @@ One user, tokens per second:
 - **This replaces the 1,970 on the page of 0.2.6.** It assumed that unconfirmed gains arrive in full.
 - We draw no ranking against other engines from these values.
 
-## What is new in 0.3.1: no value for its speed
+## What is new in 0.3.2: no value for its speed
 
-The three new switches are off by default, also in `scripts/serve.sh`. The GPU programs of 0.3.0 are unchanged, byte for byte. Nine new
-ones run only with the first two switches.
+Most of 0.3.2 is repairs. Its new switches are off by default, also in `scripts/serve.sh`, except for one with `--accuracy close`. None has run on a
+device. Calculated or replayed, each alone; **do not add them to the tables:**
+
+| | What it is about | Calculated |
+|---|---|---|
+| `write.fast.draft_filter` = `free` | writing with `top_p` below 1 | 2.2 to 2.4 ms less per round of drafts |
+| `prefill.small_experts_rows` | waiting for the first token of a short prompt | 0.1 s less at 540 tokens |
+| `--fetch-ahead on` | waiting for a long conversation on disk | 12 to 14 % less with a hard disk, 7 % with an SSD, replayed with recorded requests |
+| `write.fast.weight_loads` = `stream` | writing | no value; with eight rows it may be slower |
+| `prefill.even_rows` with `--accuracy close` | keeps to a rule of Vulkan; on in `scripts/serve.sh` | reading takes up to about 12 % longer |
+
+- **The repairs of `join` and of conversations on disk are about answers and crashes, not about speed.**
+- `moe tune --repeat` and `--mixed` change how switches are measured, not how fast they are.
+
+What we could check without a GPU is on [a page of its own](verification-0.3.2.md).
+
+## What came with 0.3.1: no value for its speed
+
+The three switches are off by default, also in `scripts/serve.sh`. Nine GPU programs came with them and run only with the first two.
 
 - **`prefill.compact_experts`** makes a buffer smaller. That frees memory. The chunks stay as large as before, so we expect no speedup from
   the switch alone.
@@ -77,11 +101,11 @@ ones run only with the first two switches.
 - **One change works by itself:** at temperature zero and without logit bias, a valid `top_p` below 1 no longer forces a
   transfer of all target logits to the CPU. We have not measured the time saved.
 
-What we could check without a GPU, memory and correctness, is on [a page of its own](verification-0.3.1.md).
+What we could check without a GPU then: [verification of 0.3.1](verification-0.3.1.md).
 
 ## What came with 0.3.0, replayed on a processor
 
-Both options are off by default, also in `scripts/serve.sh`. The replays below are those of 0.3.0, not repeated for 0.3.1. They ran without
+Both options are off by default, also in `scripts/serve.sh`. The replays below are those of 0.3.0, not repeated since. They ran without
 the model and without a GPU. **They give no tokens per second, and none can be derived from them.**
 
 ### `--copy-numbered`
@@ -123,6 +147,23 @@ This is about waiting, not about tokens per second. Several users send short pro
 - The other users get their first text 21 to 35 ms later, and the whole round takes about as long as before (−0.2 to +0.1 %), also
   calculated. For eight users the replay is too far off for the later ones, so we give no row.
 - The measured times are medians of 12 rounds each on December 23, 2026, from sending the request to the first text at the client.
+
+### `--expect-reasoning on`
+
+Also about waiting. The same rounds of version 0.1.2 as above, and the chat test with one user:
+
+| First visible text of the first user | Measured, 0.1.2 | Calculated with the option |
+|---|---:|---:|
+| 1 user, about 1,050 tokens | 0.99 s | 0.96 s |
+| 2 users | 0.90 s | 0.68 s |
+| 4 users | 0.89 s | 0.67 s |
+
+- **How it is calculated:** the measured time between the hidden marker and the first text (27 ms alone, 224 and 222 ms with two and
+  four users) goes away, and the first pass gets one more row (2 ms, from the measured times of passes with one and two rows).
+- **It assumes that the answer begins with the marker.** It did in all 644 stored answers with token ids.
+- **For several users this holds for `--join-prompts 1`.** Prompts that are read together begin together, and then it saves about a pass
+  or less.
+- Reading the prompt is by far the largest part for one user, and this option does not change it.
 
 ### Shortened copy blocks
 

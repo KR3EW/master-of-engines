@@ -11,12 +11,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
-use moe_tokenizer::OutputEvent;
+use moe_sample::OutputMask;
+use moe_tokenizer::{ChatRequest, EncodedPrompt, Message, OutputEvent, is_function_name};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -26,16 +27,31 @@ use crate::codec::{ChatCodec, CodecError, OutputSplitter};
 use crate::config::Config;
 use crate::config::Defaults;
 use crate::engine::{
-    Engine, EngineError, Event, EventStream, Finish, FinishReason, GenerateRequest, ModelInfo,
-    SamplingParams,
+    Capabilities, Engine, EngineError, Event, EventStream, Finish, FinishReason, GenerateRequest,
+    ModelInfo, Picture, SamplingParams,
 };
+use crate::messages::{self, Stop, Usage, Writer};
 use crate::paced::{self, Paced};
+use crate::shape::OutputShape;
 
 /// Receives finished log lines (JSON objects without a newline).
 pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// How long a client has for the end of its answer if the server is to end at once.
 const LAST_WORDS: Duration = Duration::from_millis(500);
+
+/// Bodies of the largest size that are read and turned into prompts at the same time. More of
+/// them wait before they are read, so that they do not take memory.
+const LARGE_AT_ONCE: usize = 16;
+
+/// A body up to this size neither waits for others nor is worth a thread of its own.
+const SMALL_BODY: usize = 64 << 10;
+
+/// Longest silence in a stream of the Messages API; clients take a longer one for a dead line.
+const PING_AFTER: Duration = Duration::from_secs(5);
+
+/// Where the Messages API lives.
+const MESSAGES: &str = "/v1/messages";
 
 /// Header a client may set to name its request; echoed as `X-Request-Id`.
 const CLIENT_REQUEST_ID: &str = "x-client-request-id";
@@ -61,6 +77,8 @@ struct Inner {
     log: LogSink,
     stats: Stats,
     slots: Arc<Semaphore>,
+    /// Kilobytes left for bodies above [`SMALL_BODY`] that are not prompts yet.
+    unparsed: Arc<Semaphore>,
     /// Kilobytes left for finished answers that nobody has fetched yet.
     unread: Arc<Semaphore>,
     /// The slot of the one request in the background.
@@ -146,6 +164,11 @@ impl Server {
             inner: Arc::new(Inner {
                 engine,
                 codec,
+                unparsed: Arc::new(Semaphore::new(
+                    (kilobytes(config.max_body_bytes) as usize)
+                        .saturating_mul(LARGE_AT_ONCE)
+                        .min(Semaphore::MAX_PERMITS),
+                )),
                 unread: Arc::new(Semaphore::new(config.max_unread_bytes / 1024)),
                 config,
                 log,
@@ -170,9 +193,18 @@ impl Server {
 
     /// The routes, for embedding into another axum application.
     pub fn router(&self) -> Router {
+        let messages_api = if self.inner.config.messages_api {
+            Router::new()
+                .route(MESSAGES, post(messages_route))
+                .route("/v1/messages/count_tokens", post(count_tokens))
+        } else {
+            Router::new()
+        };
         Router::new()
+            .merge(messages_api)
             .route("/v1/chat/completions", post(chat))
             .route("/v1/models", get(models))
+            .route("/v1/models/{*id}", get(model))
             .route("/health", get(health))
             .route("/v1/moe/stats", get(stats))
             .fallback(not_found)
@@ -267,6 +299,8 @@ impl Server {
             "background": config.background,
             "priority": config.priority,
             "copy_numbered": config.copy_numbered,
+            "expect_reasoning": config.expect_reasoning,
+            "messages_api": config.messages_api,
             "max_queue": config.max_queue,
             "queue_timeout_s": config.queue_timeout.as_secs_f64(),
             "idle_timeout_s": config.idle_timeout.map(|d| d.as_secs_f64()),
@@ -589,12 +623,21 @@ async fn front_door(State(inner): State<Arc<Inner>>, mut request: Request, next:
     let asks = origin.is_some()
         && request.method() == Method::OPTIONS
         && (request.headers()).contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let messages_api = inner.config.messages_api;
+    let for_messages = messages_api && path.starts_with(MESSAGES);
     let authorized = match &inner.config.api_key {
-        Some(key) if path != "/health" => request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
-            .is_some_and(|given| constant_time_eq(given, key.0.as_bytes())),
+        Some(key) if path != "/health" => {
+            let headers = request.headers();
+            let bearer = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
+            // Clients of the Messages API send the key in a header of its own.
+            let named = headers.get("x-api-key").filter(|_| messages_api);
+            [bearer, named.map(HeaderValue::as_bytes)]
+                .into_iter()
+                .flatten()
+                .any(|given| constant_time_eq(given, key.0.as_bytes()))
+        }
         _ => true,
     };
     let mut response = if asks {
@@ -602,18 +645,28 @@ async fn front_door(State(inner): State<Arc<Inner>>, mut request: Request, next:
     } else if authorized {
         next.run(request).await
     } else {
-        let mut response = error_response(&ApiError::new(
+        let error = ApiError::new(
             401,
             "authentication_error",
             "invalid_api_key",
             "Missing or wrong API key. Send it as 'Authorization: Bearer <key>'.",
-        ));
+        );
+        let mut response = if for_messages {
+            messages_error(&error, &id)
+        } else {
+            error_response(&error)
+        };
         response
             .headers_mut()
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         response
     };
     if let Ok(value) = HeaderValue::from_str(&id) {
+        if for_messages {
+            // Under this name its clients look for it.
+            let name = HeaderName::from_static("request-id");
+            response.headers_mut().insert(name, value.clone());
+        }
         response
             .headers_mut()
             .insert(HeaderName::from_static("x-request-id"), value);
@@ -650,12 +703,21 @@ async fn front_door(State(inner): State<Arc<Inner>>, mut request: Request, next:
     response
 }
 
-async fn not_found() -> Response {
+async fn not_found(State(inner): State<Arc<Inner>>, request: Request) -> Response {
+    let off = !inner.config.messages_api && request.uri().path().starts_with(MESSAGES);
+    let hint = if off {
+        " The Messages API is switched off; start the server with MOE_MESSAGES_API=1."
+    } else if inner.config.messages_api {
+        " And POST /v1/messages, POST /v1/messages/count_tokens."
+    } else {
+        ""
+    };
+    let known = "Unknown route. Available: POST /v1/chat/completions, GET /v1/models, GET /v1/models/{id}, GET /health, GET /v1/moe/stats.";
     error_response(&ApiError::new(
         404,
         "invalid_request_error",
         "unknown_route",
-        "Unknown route. Available: POST /v1/chat/completions, GET /v1/models, GET /health, GET /v1/moe/stats.",
+        format!("{known}{hint}"),
     ))
 }
 
@@ -668,6 +730,52 @@ async fn method_not_allowed() -> Response {
     ))
 }
 
+/// What engine, codec and configuration can do together.
+fn capabilities(inner: &Inner, model: &ModelInfo) -> Capabilities {
+    let codec = inner.codec.as_ref();
+    let masks = codec.masks().is_some() && codec.output_tokens().is_some();
+    Capabilities {
+        grammar: model.capabilities.grammar && inner.config.structured_output && masks,
+        ..model.capabilities
+    }
+}
+
+/// The mask of an answer that must have a form. Making it can take a while.
+async fn output_mask(
+    inner: &Arc<Inner>,
+    shape: &OutputShape,
+    prompt: &EncodedPrompt,
+    chat: &ChatRequest,
+) -> Result<OutputMask, ApiError> {
+    // The mask begins with the answer. What the client wrote of it is not known to follow it.
+    let inside = match chat.messages.last() {
+        Some(Message::Assistant { tool_calls, .. }) if !prompt.ends_in_thinking => {
+            shape.grammar.is_some() || shape.must_call || !tool_calls.is_empty()
+        }
+        _ => false,
+    };
+    if prompt.continues_assistant && inside {
+        return Err(ApiError::unsupported(
+            "continue_final_message",
+            "An answer that must have a form (JSON, a forced or a strict tool call) cannot go on from one the client began.",
+        ));
+    }
+    let shared = Arc::clone(inner);
+    let shape = shape.clone();
+    let in_thinking = prompt.ends_in_thinking;
+    tokio::task::spawn_blocking(move || shape.mask(shared.codec.as_ref(), in_thinking))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                500,
+                "server_error",
+                "internal_error",
+                "Preparing the form of the answer failed.",
+            )
+        })?
+        .map_err(|e| ApiError::invalid(e.param, e.message))
+}
+
 fn model_json(inner: &Inner, model: &ModelInfo) -> Value {
     json!({
         "id": model.id,
@@ -676,7 +784,7 @@ fn model_json(inner: &Inner, model: &ModelInfo) -> Value {
         "owned_by": "moe",
         "context_length": model.context_length,
         "capabilities": {
-            "grammar": model.capabilities.grammar,
+            "grammar": capabilities(inner, model).grammar,
             "logprobs": model.capabilities.logprobs,
             "max_top_logprobs": model.capabilities.max_top_logprobs,
             "pictures": model.capabilities.pictures.is_some(),
@@ -695,6 +803,31 @@ async fn models(State(inner): State<Arc<Inner>>) -> Response {
         .map(|model| model_json(&inner, model))
         .collect();
     json_response(StatusCode::OK, &json!({"object": "list", "data": data}))
+}
+
+async fn model(State(inner): State<Arc<Inner>>, Path(id): Path<String>) -> Response {
+    let models = inner.engine.models();
+    match models.iter().find(|model| model.id == id) {
+        Some(model) => json_response(StatusCode::OK, &model_json(&inner, model)),
+        None => error_response(&unknown_model(&id, &models)),
+    }
+}
+
+fn unknown_model(id: &str, models: &[ModelInfo]) -> ApiError {
+    let known: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    ApiError {
+        param: Some("model".to_owned()),
+        ..ApiError::new(
+            404,
+            "invalid_request_error",
+            "model_not_found",
+            format!(
+                "The model '{}' does not exist. Available: {}.",
+                id.chars().take(80).collect::<String>(),
+                known.join(", ")
+            ),
+        )
+    }
 }
 
 async fn health(State(inner): State<Arc<Inner>>) -> Response {
@@ -774,6 +907,7 @@ async fn stats(State(inner): State<Arc<Inner>>) -> Response {
 struct RequestLog {
     inner: Arc<Inner>,
     id: String,
+    api: Api,
     started: Instant,
     status: u16,
     stream: bool,
@@ -808,6 +942,7 @@ impl RequestLog {
         RequestLog {
             inner,
             id,
+            api: Api::Chat,
             started: Instant::now(),
             status: 0,
             stream: false,
@@ -889,7 +1024,7 @@ impl Drop for RequestLog {
             .map(|time| {
                 (f64::from(self.completion_tokens) / time.as_secs_f64() * 100.0).round() / 100.0
             });
-        self.inner.log(json!({
+        let mut line = json!({
             "event": "chat",
             "id": self.id,
             "status": self.status,
@@ -914,7 +1049,11 @@ impl Drop for RequestLog {
             "error": self.engine_error,
             "alone": alone,
             "engine_delta": engine_delta,
-        }));
+        });
+        if self.api == Api::Messages {
+            line["api"] = json!("messages");
+        }
+        self.inner.log(line);
     }
 }
 
@@ -1119,6 +1258,53 @@ async fn acquire_slot(inner: &Inner, background: bool) -> Result<OwnedSemaphoreP
     }
 }
 
+/// Kilobytes that hold `bytes`.
+fn kilobytes(bytes: usize) -> u32 {
+    u32::try_from(bytes / 1024 + 1).unwrap_or(u32::MAX)
+}
+
+/// Waits until there is room for a body of up to `bytes`; `None`: a small one needs none.
+async fn room_for_body(
+    inner: &Inner,
+    bytes: usize,
+) -> Result<Option<OwnedSemaphorePermit>, ApiError> {
+    if bytes <= SMALL_BODY {
+        return Ok(None);
+    }
+    let room = Arc::clone(&inner.unparsed).acquire_many_owned(kilobytes(bytes));
+    match tokio::time::timeout(inner.config.queue_timeout, room).await {
+        Ok(Ok(permit)) => Ok(Some(permit)),
+        _ => Err(ApiError {
+            retry_after: Some(1),
+            ..ApiError::new(
+                503,
+                "server_error",
+                "engine_busy",
+                "Too many large requests arrive at the same time.",
+            )
+        }),
+    }
+}
+
+/// Runs `work`, for a large request beside the threads that serve connections: they would all
+/// wait for it.
+async fn beside<T: Send + 'static>(
+    large: bool,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    if !large {
+        return Ok(work());
+    }
+    tokio::task::spawn_blocking(work).await.map_err(|_| {
+        ApiError::new(
+            500,
+            "server_error",
+            "internal_error",
+            "Reading the request failed.",
+        )
+    })
+}
+
 fn engine_error(error: EngineError) -> ApiError {
     match error {
         EngineError::UnknownModel(model) => ApiError {
@@ -1167,6 +1353,10 @@ struct Job {
     ends_in_thinking: bool,
     /// The prompt offered tools. Without them a call the model writes anyway is text.
     offers_tools: bool,
+    /// The answer ends after its first tool call.
+    single_call: bool,
+    /// The end of the context comes before the limit of the request.
+    context_full: bool,
     _held: Held,
 }
 
@@ -1225,6 +1415,14 @@ enum Sink {
         /// asked for them.
         token_ids: Option<Vec<u32>>,
     },
+    /// The Messages API.
+    Messages {
+        /// Where the events go; `None`: the answer is sent in one piece.
+        tx: Option<mpsc::Sender<Bytes>>,
+        writer: Writer,
+        /// When something was sent last.
+        last: Instant,
+    },
 }
 
 impl Sink {
@@ -1232,22 +1430,53 @@ impl Sink {
     /// whose future is dropped instead).
     async fn closed(&self) {
         match self {
-            Sink::Collect { .. } => std::future::pending().await,
-            Sink::Stream { tx, .. } => tx.closed().await,
+            Sink::Collect { .. } | Sink::Messages { tx: None, .. } => std::future::pending().await,
+            Sink::Stream { tx, .. } | Sink::Messages { tx: Some(tx), .. } => tx.closed().await,
         }
     }
 
-    async fn send_raw(&self, text: String) -> Result<(), Gone> {
+    async fn send_raw(&mut self, text: String) -> Result<(), Gone> {
+        let tx = match self {
+            Sink::Collect { .. } | Sink::Messages { tx: None, .. } => return Ok(()),
+            Sink::Stream { tx, .. } => tx,
+            Sink::Messages {
+                tx: Some(tx), last, ..
+            } => {
+                // While a block is held back there is nothing to send, and that is silence.
+                if text.is_empty() {
+                    return Ok(());
+                }
+                *last = Instant::now();
+                tx
+            }
+        };
+        tx.send(Bytes::from(text)).await.map_err(|_| Gone)
+    }
+
+    /// Completes when a stream of the Messages API was silent for too long; for the others never.
+    async fn quiet(&self) {
         match self {
-            Sink::Collect { .. } => Ok(()),
-            Sink::Stream { tx, .. } => tx.send(Bytes::from(text)).await.map_err(|_| Gone),
+            Sink::Messages {
+                tx: Some(_), last, ..
+            } => tokio::time::sleep(PING_AFTER.saturating_sub(last.elapsed())).await,
+            _ => std::future::pending().await,
         }
+    }
+
+    /// Shows a waiting client that the answer is still coming.
+    async fn sign_of_life(&mut self) -> Result<(), Gone> {
+        let text = match self {
+            Sink::Messages { .. } => messages::ping(),
+            _ => ": waiting\n\n".to_owned(),
+        };
+        self.send_raw(text).await
     }
 
     /// Remembers a generated token for the next chunk (or the answer).
     fn note_token(&mut self, id: u32) {
-        let (Sink::Collect { token_ids, .. } | Sink::Stream { token_ids, .. }) = self;
-        if let Some(ids) = token_ids {
+        if let Sink::Collect { token_ids, .. } | Sink::Stream { token_ids, .. } = self
+            && let Some(ids) = token_ids
+        {
             ids.push(id);
         }
     }
@@ -1315,6 +1544,18 @@ impl Sink {
                 }
                 Ok(())
             }
+            Sink::Messages { writer, .. } => {
+                let events = match delta {
+                    Delta::Reasoning(text) => writer.thinking(&text),
+                    Delta::Content(text) => writer.text(&text),
+                    Delta::ToolStart { id, name, .. } => writer.call(&id, name),
+                    Delta::ToolArguments { text, .. } => {
+                        writer.arguments(&text);
+                        return Ok(());
+                    }
+                };
+                self.send_raw(events).await
+            }
             Sink::Stream { .. } => {
                 let delta = match delta {
                     Delta::Reasoning(text) => json!({"reasoning_content": text}),
@@ -1338,6 +1579,8 @@ enum Outcome {
     Finished {
         reason: &'static str,
         finish: Option<Finish>,
+        /// The stop string that was found.
+        sequence: Option<String>,
     },
     Failed(ApiError),
     Gone,
@@ -1348,6 +1591,8 @@ enum Outcome {
 struct StopFilter {
     stops: Vec<String>,
     held: String,
+    /// The one that was found.
+    found: Option<String>,
 }
 
 impl StopFilter {
@@ -1361,15 +1606,19 @@ impl StopFilter {
         let found = self
             .stops
             .iter()
-            .filter_map(|stop| self.held.find(stop.as_str()))
-            .min();
-        if let Some(position) = found {
+            // The search prepares the whole stop string, however little there is to search.
+            .filter(|stop| stop.len() <= self.held.len())
+            .filter_map(|stop| Some((self.held.find(stop.as_str())?, stop)))
+            .min_by_key(|(position, _)| *position);
+        if let Some((position, stop)) = found {
+            self.found = Some(stop.clone());
             self.held.truncate(position);
             return (std::mem::take(&mut self.held), true);
         }
         let mut keep = 0;
         for stop in &self.stops {
-            for length in (1..stop.len()).rev() {
+            // No longer than what there is: a stop string can be as long as a request.
+            for length in (1..stop.len().min(self.held.len() + 1)).rev() {
                 if length > keep
                     && stop.is_char_boundary(length)
                     && self.held.ends_with(&stop[..length])
@@ -1425,24 +1674,35 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
     let mut stop = StopFilter {
         stops: std::mem::take(&mut job.params.stop),
         held: String::new(),
+        found: None,
     };
     let mut calls = Calls {
         offered: job.offers_tools,
+        single: job.single_call,
         ..Calls::default()
     };
     let request_started = log.started;
 
     let (reason, finish) = loop {
-        let wait = async {
-            match inner.config.idle_timeout {
-                Some(limit) => tokio::time::timeout(limit, job.events.next()).await.ok(),
-                None => Some(job.events.next().await),
+        let event = {
+            let wait = async {
+                match inner.config.idle_timeout {
+                    Some(limit) => tokio::time::timeout(limit, job.events.next()).await.ok(),
+                    None => Some(job.events.next().await),
+                }
+            };
+            let mut wait = std::pin::pin!(wait);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = sink.closed() => return Outcome::Gone,
+                    () = sink.quiet() => {}
+                    event = &mut wait => break event,
+                }
+                if sink.sign_of_life().await.is_err() {
+                    return Outcome::Gone;
+                }
             }
-        };
-        let event = tokio::select! {
-            biased;
-            () = sink.closed() => return Outcome::Gone,
-            event = wait => event,
         };
         let (id, logprob) = match event {
             None => {
@@ -1478,7 +1738,7 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
                 continue;
             }
             Some(Some(Event::Waiting)) => {
-                if sink.send_raw(": waiting\n\n".to_owned()).await.is_err() {
+                if sink.sign_of_life().await.is_err() {
                     return Outcome::Gone;
                 }
                 continue;
@@ -1579,6 +1839,12 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
             }
         }
     }
+    if calls.misnamed > 0 {
+        log.adjusted.push(format!(
+            "{} tool call(s) of the model passed on as text (not a function name)",
+            calls.misnamed
+        ));
+    }
     let reason = if reason == "stop" && calls.count > 0 {
         "tool_calls"
     } else {
@@ -1594,7 +1860,11 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
     if let Sink::Collect { logprobs: all, .. } = sink {
         all.append(&mut logprobs);
     }
-    Outcome::Finished { reason, finish }
+    Outcome::Finished {
+        reason,
+        finish,
+        sequence: stop.found,
+    }
 }
 
 /// Tool calls of an answer.
@@ -1602,14 +1872,22 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
 struct Calls {
     /// See [`Job::offers_tools`].
     offered: bool,
+    /// See [`Job::single_call`].
+    single: bool,
     count: usize,
     /// The current call has no arguments so far.
     blank: bool,
+    /// The current call has a name no function can have, so it is text.
+    nameless: bool,
+    /// How many of those there were.
+    misnamed: usize,
 }
 
-/// Turns parser events into deltas. `Ok(true)` means a stop string ended
-/// the answer. A call that ends without arguments gets an empty object, which clients can
-/// parse, unless the answer was cut off there (`whole` is `false`).
+/// Turns parser events into deltas. `Ok(true)` means the answer ends here: a stop string, or a
+/// second tool call where only one is wanted. A call that ends without arguments gets an empty
+/// object, which clients can parse, unless the answer was cut off there (`whole` is `false`). A
+/// call whose name no function can have is text: nobody offered that function, and a conversation
+/// with such a call in it would be refused from then on.
 async fn forward(
     inner: &Inner,
     parsed: &mut Vec<OutputEvent>,
@@ -1620,12 +1898,15 @@ async fn forward(
     whole: bool,
 ) -> Result<bool, Gone> {
     for event in parsed.drain(..) {
+        if let OutputEvent::ToolCallStart { name, .. } = &event {
+            calls.nameless = calls.offered && !is_function_name(name.trim());
+            calls.misnamed += usize::from(calls.nameless);
+        }
+        let as_text = !calls.offered || calls.nameless;
         let event = match event {
-            OutputEvent::ToolCallStart { name, .. } if !calls.offered => OutputEvent::Text(name),
-            OutputEvent::ToolCallArguments { delta, .. } if !calls.offered => {
-                OutputEvent::Text(delta)
-            }
-            OutputEvent::ToolCallEnd { .. } if !calls.offered => continue,
+            OutputEvent::ToolCallStart { name, .. } if as_text => OutputEvent::Text(name),
+            OutputEvent::ToolCallArguments { delta, .. } if as_text => OutputEvent::Text(delta),
+            OutputEvent::ToolCallEnd { .. } if as_text => continue,
             other => other,
         };
         let delta = match event {
@@ -1640,7 +1921,10 @@ async fn forward(
                 }
                 continue;
             }
-            OutputEvent::ToolCallStart { index, name } => {
+            OutputEvent::ToolCallStart { .. } if calls.single && calls.count > 0 => {
+                return Ok(true);
+            }
+            OutputEvent::ToolCallStart { name, .. } => {
                 let held = std::mem::take(&mut stop.held);
                 if !held.is_empty() {
                     sink.delta(Delta::Content(held), logprobs).await?;
@@ -1648,17 +1932,21 @@ async fn forward(
                 calls.count += 1;
                 calls.blank = true;
                 Delta::ToolStart {
-                    index,
+                    // Not the parser's number, which also counts calls that became text.
+                    index: calls.count - 1,
                     id: tool_call_id(inner),
-                    name,
+                    name: name.trim().to_owned(),
                 }
             }
-            OutputEvent::ToolCallArguments { index, delta } => {
+            OutputEvent::ToolCallArguments { delta, .. } => {
                 calls.blank &= delta.trim().is_empty();
-                Delta::ToolArguments { index, text: delta }
+                Delta::ToolArguments {
+                    index: calls.count - 1,
+                    text: delta,
+                }
             }
-            OutputEvent::ToolCallEnd { index } if calls.blank && whole => Delta::ToolArguments {
-                index,
+            OutputEvent::ToolCallEnd { .. } if calls.blank && whole => Delta::ToolArguments {
+                index: calls.count - 1,
                 text: "{}".to_owned(),
             },
             OutputEvent::ToolCallEnd { .. } | OutputEvent::End => continue,
@@ -1728,14 +2016,53 @@ fn note_headers(response: &mut Response, log: &RequestLog) {
     }
 }
 
+/// Whose requests and answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Api {
+    Chat,
+    Messages,
+}
+
+fn messages_error(error: &ApiError, request_id: &str) -> Response {
+    let mut response = error_response(error);
+    *response.body_mut() = Body::from(messages::error_json(error, request_id).to_string());
+    response
+}
+
 /// `POST /v1/chat/completions`
 async fn chat(State(inner): State<Arc<Inner>>, request: Request) -> Response {
+    respond(inner, request, Api::Chat).await
+}
+
+/// `POST /v1/messages`
+async fn messages_route(State(inner): State<Arc<Inner>>, request: Request) -> Response {
+    respond(inner, request, Api::Messages).await
+}
+
+/// `POST /v1/messages/count_tokens`
+async fn count_tokens(State(inner): State<Arc<Inner>>, request: Request) -> Response {
+    let id = (request.extensions().get::<RequestId>()).map_or_else(String::new, |id| id.0.clone());
+    let count = async {
+        let body = read_body(&inner, request).await?;
+        prepare(&inner, body, Api::Messages, None).await
+    };
+    match count.await {
+        Ok(prepared) => {
+            let tokens = prepared.prompt.tokens.len();
+            json_response(StatusCode::OK, &json!({"input_tokens": tokens}))
+        }
+        Err(error) => messages_error(&error, &id),
+    }
+}
+
+async fn respond(inner: Arc<Inner>, request: Request, api: Api) -> Response {
     let id = request
         .extensions()
         .get::<RequestId>()
         .map_or_else(|| request_id(&inner, request.headers()), |id| id.0.clone());
     let mut log = RequestLog::new(Arc::clone(&inner), id);
-    let mut response = match chat_inner(&inner, request, &mut log).await {
+    log.api = api;
+    let mut response = match chat_inner(&inner, request, api, &mut log).await {
         Ok(Reply::Json(response)) => response,
         Ok(Reply::Stream(job, mut sink, rx)) => {
             let mut response = Response::new(Body::from_stream(ChannelBody(rx)));
@@ -1762,7 +2089,10 @@ async fn chat(State(inner): State<Arc<Inner>>, request: Request) -> Response {
         }
         Err(error) => {
             log.fail(&error);
-            error_response(&error)
+            match api {
+                Api::Chat => error_response(&error),
+                Api::Messages => messages_error(&error, &log.id),
+            }
         }
     };
     note_headers(&mut response, &log);
@@ -1775,7 +2105,102 @@ enum Reply {
     Stream(Box<Job>, Sink, mpsc::Receiver<Bytes>),
 }
 
+fn messages_usage(log: &RequestLog) -> Usage {
+    Usage {
+        prompt: log.prompt_tokens,
+        cached: log.cached_tokens,
+        completion: log.completion_tokens,
+        reasoning: log.reasoning_tokens,
+    }
+}
+
+/// The answer of the Messages API in one piece.
+fn messages_answer(
+    job: &Job,
+    sink: Sink,
+    outcome: Outcome,
+    log: &mut RequestLog,
+) -> Result<Response, ApiError> {
+    let (reason, finish, sequence) = match outcome {
+        Outcome::Finished {
+            reason,
+            finish,
+            sequence,
+        } => (reason, finish, sequence),
+        Outcome::Failed(error) => return Err(error),
+        // Not reachable without a stream: its future is dropped.
+        Outcome::Gone => {
+            return Err(ApiError::new(
+                499,
+                "invalid_request_error",
+                "client_closed_request",
+                "The client closed the connection.",
+            ));
+        }
+    };
+    let Sink::Messages { mut writer, .. } = sink else {
+        return Err(ApiError::new(500, "server_error", "internal", "wrong sink"));
+    };
+    writer.finish(reason != "length");
+    usage_json(job, finish.as_ref(), log);
+    log.adjusted.append(&mut writer.notes);
+    log.status = 200;
+    log.end = reason;
+    let stop = Stop {
+        reason,
+        sequence,
+        context_full: job.context_full,
+    };
+    let mut response = json_response(StatusCode::OK, &Value::Null);
+    *response.body_mut() = Body::from(writer.answer(&stop, messages_usage(log)));
+    Ok(response)
+}
+
+/// A stream of the Messages API, from its first event to its last.
+async fn stream_messages(
+    inner: &Inner,
+    job: &mut Job,
+    sink: &mut Sink,
+    log: &mut RequestLog,
+) -> Result<(), Gone> {
+    if let Sink::Messages { writer, .. } = &*sink {
+        let first = writer.start(messages_usage(log));
+        sink.send_raw(first).await?;
+    }
+    match drive(inner, job, sink, log).await {
+        Outcome::Gone => Err(Gone),
+        Outcome::Failed(error) => {
+            log.fail(&error);
+            sink.send_raw(messages::error_event(&error, &log.id)).await
+        }
+        Outcome::Finished {
+            reason,
+            finish,
+            sequence,
+        } => {
+            usage_json(job, finish.as_ref(), log);
+            let stop = Stop {
+                reason,
+                sequence,
+                context_full: job.context_full,
+            };
+            if let Sink::Messages { writer, .. } = sink {
+                let mut end = writer.finish(reason != "length");
+                end.push_str(&writer.stop(&stop, messages_usage(log)));
+                log.adjusted.append(&mut writer.notes);
+                sink.send_raw(end).await?;
+            }
+            log.end = reason;
+            Ok(())
+        }
+    }
+}
+
 async fn stream_job(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestLog) {
+    if log.api == Api::Messages {
+        let _ = stream_messages(inner, job, sink, log).await;
+        return;
+    }
     let first = json!({"role": "assistant", "content": ""});
     if sink.chunk(first, None, &mut Vec::new()).await.is_err() {
         return;
@@ -1790,7 +2215,7 @@ async fn stream_job(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut Req
                 .await;
             let _ = sink.send_raw("data: [DONE]\n\n".to_owned()).await;
         }
-        Outcome::Finished { reason, finish } => {
+        Outcome::Finished { reason, finish, .. } => {
             let (usage, timings) = usage_json(job, finish.as_ref(), log);
             if let Sink::Stream {
                 base,
@@ -1813,11 +2238,7 @@ async fn stream_job(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut Req
     }
 }
 
-async fn chat_inner(
-    inner: &Arc<Inner>,
-    request: Request,
-    log: &mut RequestLog,
-) -> Result<Reply, ApiError> {
+async fn read_body(inner: &Inner, request: Request) -> Result<ReadBody, ApiError> {
     let limit = inner.config.max_body_bytes;
     let too_large = || {
         ApiError::new(
@@ -1835,8 +2256,12 @@ async fn chat_inner(
     if declared.is_some_and(|length| length > limit as u64) {
         return Err(too_large());
     }
+    // Without a length it may become as large as any.
+    let expected = declared.map_or(limit, |length| length as usize);
+    // The work goes on when the client hangs up, so it holds its share itself.
+    let room = Arc::new(room_for_body(inner, expected).await?);
     let reading = axum::body::to_bytes(request.into_body(), limit);
-    let body = match inner.config.read_timeout {
+    let bytes = match inner.config.read_timeout {
         Some(limit) => tokio::time::timeout(limit, reading).await.map_err(|_| {
             ApiError::new(
                 408,
@@ -1852,49 +2277,95 @@ async fn chat_inner(
     }
     .map_err(|_| too_large())?;
 
-    let raw = RawBody::parse(&body)?;
+    Ok(ReadBody { bytes, room })
+}
+
+/// The body of a request, and its share of the memory for large ones.
+struct ReadBody {
+    bytes: Bytes,
+    room: Arc<Option<OwnedSemaphorePermit>>,
+}
+
+/// A request that was read and checked, up to the tokens of its prompt.
+struct Prepared {
+    model: ModelInfo,
+    params: ChatParams,
+    /// Only for the Messages API.
+    options: Option<messages::Options>,
+    prompt: EncodedPrompt,
+    pictures: Vec<Picture>,
+}
+
+async fn prepare(
+    inner: &Arc<Inner>,
+    body: ReadBody,
+    api: Api,
+    mut log: Option<&mut RequestLog>,
+) -> Result<Prepared, ApiError> {
+    let ReadBody { bytes, room } = body;
+    let large = bytes.len() > SMALL_BODY;
+    let share = Arc::clone(&room);
+    let mut raw = beside(large, move || {
+        let _share = share;
+        RawBody::parse(&bytes)
+    })
+    .await??;
     let models = inner.engine.models();
     let model = match raw.model()? {
-        Some(id) => models.iter().find(|model| model.id == id).ok_or_else(|| {
-            let known: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
-            ApiError {
-                param: Some("model".to_owned()),
-                ..ApiError::new(
-                    404,
-                    "invalid_request_error",
-                    "model_not_found",
-                    format!(
-                        "The model '{}' does not exist. Available: {}.",
-                        id.chars().take(80).collect::<String>(),
-                        known.join(", ")
-                    ),
-                )
-            }
-        })?,
+        Some(id) => models
+            .iter()
+            .find(|model| model.id == id)
+            .ok_or_else(|| unknown_model(&id, &models))?,
         None => models
             .first()
             .ok_or_else(|| ApiError::new(503, "server_error", "no_model", "No model is loaded."))?,
     };
-    log.model = Some(model.id.clone());
+    if let Some(log) = log.as_deref_mut() {
+        log.model = Some(model.id.clone());
+    }
+    let options = match api {
+        Api::Chat => None,
+        Api::Messages => {
+            let pictures = model.capabilities.pictures.is_some();
+            let share = Arc::clone(&room);
+            let options;
+            (raw, options) = beside(large, move || {
+                let _share = share;
+                let options = messages::translate(&mut raw, pictures)?;
+                Ok::<_, ApiError>((raw, options))
+            })
+            .await??;
+            Some(options)
+        }
+    };
 
     let efforts = inner.codec.reasoning_efforts();
     let default_effort = inner.codec.default_reasoning_effort();
     let (defaults, _) = resolve_defaults(inner, Some(&model.id));
-    let mut params = raw.into_params(&ParseContext {
-        capabilities: model.capabilities,
-        background: inner.config.background,
-        priority: inner.config.priority,
-        reasoning_efforts: &efforts,
-        default_reasoning_effort: default_effort.as_deref(),
-        defaults: &defaults,
-    })?;
-    log.stream = params.stream;
-    log.ignored.clone_from(&params.ignored);
-    log.adjusted.clone_from(&params.adjusted);
-    log.reasoning_effort = params
-        .reasoning_effort
-        .clone()
-        .or_else(|| inner.codec.default_reasoning_effort());
+    let capabilities = capabilities(inner, model);
+    let (background, priority) = (inner.config.background, inner.config.priority);
+    let share = Arc::clone(&room);
+    let mut params = beside(large, move || {
+        let _share = share;
+        raw.into_params(&ParseContext {
+            capabilities,
+            background,
+            priority,
+            reasoning_efforts: &efforts,
+            default_reasoning_effort: default_effort.as_deref(),
+            defaults: &defaults,
+        })
+    })
+    .await??;
+    if let Some(log) = log {
+        log.stream = params.stream;
+        log.ignored.clone_from(&params.ignored);
+        log.adjusted.clone_from(&params.adjusted);
+        log.reasoning_effort = params
+            .reasoning_effort
+            .clone()
+            .or_else(|| inner.codec.default_reasoning_effort());
+    }
 
     let mut pictures = Vec::new();
     if let (Some(shape), false) = (model.capabilities.pictures, params.pictures.is_empty()) {
@@ -1917,7 +2388,16 @@ async fn chat_inner(
         })??;
     }
 
-    let prompt = inner.codec.encode_chat(&params.chat).map_err(|error| {
+    let chat = std::mem::take(&mut params.chat);
+    let shared = Arc::clone(inner);
+    let (chat, prompt) = beside(large, move || {
+        let _share = room;
+        let prompt = shared.codec.encode_chat(&chat);
+        (chat, prompt)
+    })
+    .await?;
+    params.chat = chat;
+    let prompt = prompt.map_err(|error| {
         let (status, kind, code) = match &error {
             CodecError::Invalid(_) => (400, "invalid_request_error", "invalid_conversation"),
             CodecError::Unsupported(_) => (400, "invalid_request_error", "unsupported_content"),
@@ -1928,19 +2408,49 @@ async fn chat_inner(
             ..ApiError::new(status, kind, code, error.to_string())
         }
     })?;
+    Ok(Prepared {
+        model: model.clone(),
+        params,
+        options,
+        prompt,
+        pictures,
+    })
+}
+
+async fn chat_inner(
+    inner: &Arc<Inner>,
+    request: Request,
+    api: Api,
+    log: &mut RequestLog,
+) -> Result<Reply, ApiError> {
+    let body = read_body(inner, request).await?;
+    let Prepared {
+        model,
+        mut params,
+        options,
+        prompt,
+        pictures,
+    } = prepare(inner, body, api, Some(log)).await?;
     let prompt_tokens = u32::try_from(prompt.tokens.len()).unwrap_or(u32::MAX);
     log.prompt_tokens = prompt_tokens;
     if prompt_tokens >= model.context_length {
+        let context = model.context_length;
+        let message = match api {
+            Api::Chat => format!(
+                "The prompt has {prompt_tokens} tokens; the context length of the model is {context} tokens, which leaves no room for an answer."
+            ),
+            // The words by which its clients see that they have to shorten the conversation.
+            Api::Messages => {
+                format!("prompt is too long: {prompt_tokens} tokens > {context} maximum")
+            }
+        };
         return Err(ApiError {
             param: Some("messages".to_owned()),
             ..ApiError::new(
                 400,
                 "invalid_request_error",
                 "context_length_exceeded",
-                format!(
-                    "The prompt has {prompt_tokens} tokens; the context length of the model is {} tokens, which leaves no room for an answer.",
-                    model.context_length
-                ),
+                message,
             )
         });
     }
@@ -1954,6 +2464,11 @@ async fn chat_inner(
             "max_tokens lowered from {wanted} to {room} (context length)"
         ));
     }
+
+    let mask = match &params.shape {
+        None => None,
+        Some(shape) => Some(output_mask(inner, shape, &prompt, &params.chat).await?),
+    };
 
     let waiting = Instant::now();
     let mut permit = acquire_slot(inner, params.background).await?;
@@ -1977,6 +2492,10 @@ async fn chat_inner(
         },
     };
 
+    let opening = match inner.config.expect_reasoning {
+        true => inner.codec.opening(&params.chat, &prompt),
+        false => None,
+    };
     let mut copy_texts = Vec::new();
     if inner.config.copy_numbered && params.draft != Some(false) {
         let chat = std::mem::take(&mut params.chat);
@@ -2015,9 +2534,11 @@ async fn chat_inner(
             },
             conversation: params.conversation,
             logprobs: params.logprobs,
-            grammar: params.grammar.clone(),
+            grammar: params.shape.as_ref().and_then(|s| s.grammar.clone()),
+            mask,
             prediction,
             copy_texts,
+            opening,
             draft: params.draft,
             pass_rule: params.pass_rule.clone(),
             background: params.background,
@@ -2038,9 +2559,32 @@ async fn chat_inner(
         max_tokens,
         ends_in_thinking: prompt.ends_in_thinking,
         offers_tools: !params.chat.tools.is_empty(),
+        single_call: options.is_some_and(|options| options.single_call),
+        context_full: wanted.is_none_or(|wanted| wanted > room),
         params,
         _held: held,
     };
+
+    if let Some(options) = options {
+        let id = format!("msg_{}", tool_call_id(inner));
+        let writer = Writer::new(id, model.id, options, !job.params.stream);
+        if job.params.stream {
+            let (tx, rx) = mpsc::channel(64);
+            let sink = Sink::Messages {
+                tx: Some(tx),
+                writer,
+                last: Instant::now(),
+            };
+            return Ok(Reply::Stream(Box::new(job), sink, rx));
+        }
+        let mut sink = Sink::Messages {
+            tx: None,
+            writer,
+            last: Instant::now(),
+        };
+        let outcome = drive(inner, &mut job, &mut sink, log).await;
+        return messages_answer(&job, sink, outcome, log).map(Reply::Json);
+    }
 
     if job.params.stream {
         let (tx, rx) = mpsc::channel(64);
@@ -2072,7 +2616,7 @@ async fn chat_inner(
             "The client closed the connection.",
         )),
         Outcome::Failed(error) => Err(error),
-        Outcome::Finished { reason, finish } => {
+        Outcome::Finished { reason, finish, .. } => {
             let (usage, timings) = usage_json(&job, finish.as_ref(), log);
             let Sink::Collect {
                 reasoning,
@@ -2192,6 +2736,7 @@ mod tests {
         let mut filter = StopFilter {
             stops: stops.iter().map(|stop| (*stop).to_owned()).collect(),
             held: String::new(),
+            found: None,
         };
         let mut out = String::new();
         let mut start = 0;

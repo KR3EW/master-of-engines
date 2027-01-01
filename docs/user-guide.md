@@ -3,9 +3,9 @@
 How to work with MoE once it is [installed](install.md). Every option and field in detail is in the
 [server reference](server.md).
 
-This guide is for MoE 0.3.1. **That version has not run on a real device,** so nothing here about its speed is measured:
+This guide is for MoE 0.3.2. **That version has not run on a real device,** so nothing here about its speed is measured:
 [what we expect](expected-speed.md), [what we measured with older versions](comparison.md),
-[what was checked without a device](verification-0.3.1.md).
+[what was checked without a device](verification-0.3.2.md).
 
 The examples call `moe` directly. `MODEL` is the directory of the model, `CACHE` the kernel cache, here as `scripts/install.sh`
 puts it:
@@ -115,6 +115,7 @@ even with the same seed.
 |---|---|
 | `--join-prompts 8` | several people ask at the same moment. Prompts are read together; the first one waits a little longer, the last one much shorter |
 | `--first-token-first on` | off by default, not measured on a device. Several people ask at the same moment and the first answer should begin sooner: its first token does not wait while the next prompt is read. With reasoning on that token is not visible yet, and with `--join-prompts 8` there is often no difference. [What to expect](several-users.md#who-waits-for-whom) |
+| `--expect-reasoning on` | off by default, not measured on a device. The first visible text should come sooner with reasoning on: the marker before it is checked in the same pass. The largest effect is with two to four people who ask at the same moment, alone it is one pass. Not with `--draft off`. [What to expect](several-users.md#the-first-visible-text) |
 | `--pass-rule cost --probe-widths` | the server's initial estimates keep some users waiting while others write. The server occasionally tries a pass with all writers (up to eight), one row each, to learn what it costs. New in 0.3.1, off by default, not measured on a device. [How it decides](several-users.md#trying-wider-passes) |
 | `--priority asked` | you write while agents work. Requests with `"service_tier":"priority"` begin sooner |
 | `--background auto` | requests with `"service_tier":"flex"` run only while nobody else needs the machine |
@@ -123,7 +124,32 @@ How much memory each combination takes, and what has been measured: [several use
 
 ## Long conversations
 
-Finished conversations stay in memory, so a follow-up question reads only what is new. Beyond 65,536 tokens, let them grow:
+Finished conversations stay in memory, so a follow-up question reads only what is new. Memory holds only a few long ones;
+any other is read again when you go back to it, which can take minutes. For long conversations, put `--disk` in front:
+
+```sh
+scripts/serve.sh --disk ~/models/mistral5-nano
+```
+
+Conversations can then have up to 262,144 tokens, and those that do not fit into memory go to
+`~/.local/share/moe-conversations` and come back from there.
+
+- **The text of your conversations is then on the disk.** It is encrypted, only you can open the directory, and the key is only in
+  memory: after a stop nobody can read the files, and the next start with `--disk` removes them. Without `--disk` nothing of
+  a conversation is written.
+- **It does not grow without end:** at most 100 GB, and at most half of what is free when you start. What was used longest
+  ago makes room. At most 200 GB are written per day, to spare an SSD.
+- **Another disk:** add `--disk-dir /path/of/your/own`. A hard disk is enough.
+- **A request waits up to an hour for its turn** and not one minute, because those before it can take long. Your client has to wait
+  as long: until then it gets nothing. `MOE_QUEUE_TIMEOUT_S=600 scripts/serve.sh --disk …` sets another time, also for the service that
+  `--disk --unit` writes. [More](server.md#limits-and-the-queue).
+- **To go on after a restart,** add `--disk-keep restarts`. The key then lies beside the files: whoever can read your files, or a
+  backup of them, can read the conversations. After an update they are read again once. **Up to 0.3.1, remove everything (next
+  point) before you exchange the files of the model:** the server does not notice, and the answers would be wrong.
+- **To remove everything:** stop the server, then `scripts/serve.sh --clear-disk`, with the directory behind it if you named one.
+- In a container: [a disk for conversations](../container/README.md#a-disk-for-conversations).
+
+`serve.sh` does not turn this on by itself, because it writes what you said to disk. By hand:
 
 ```sh
 moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE" \
@@ -134,7 +160,8 @@ moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE"
   131072, 262144, 524288 or 1048576.
 - `--disk-dir` moves conversations that no longer fit to disk, encrypted, and brings them back. Without it they are read
   again, which takes minutes for a long one.
-- `--disk-keep restarts` keeps them over a restart. The key then lies beside the files.
+- `--disk-bytes` and `--disk-bytes-per-day` are the limits, 100 GB and 200 GB unless you set them. `moe` itself does not look at
+  how much is free unless you add `--disk-keep-free 20G`.
 - 16 GB of memory stay free for everything else (`--keep-free`).
 
 **These options are new and have never run on a device.** Try them with conversations you can do without. Example for agents,
@@ -221,11 +248,12 @@ system prompt. Then everything behind it is read again. `cached_tokens` in the a
 
 **Can it read pictures?** The engine can (`--vision`), the device profile cannot yet, so in practice no.
 
-**Can it force JSON?** Not yet. `response_format` with a schema is refused, so that you do not rely on something that is not
-checked. Tools work.
+**Can it force JSON?** Yes, if you start the server with `MOE_STRUCTURED_OUTPUT=1`: JSON by `response_format`, forced tool calls
+and strict tool arguments. It is off by default because it has not run on a device yet. Without it such a request is refused, so
+that you do not rely on something that is not checked. See [structured output](server.md#structured-output).
 
-**I get 503 or 429.** All places are busy. 503 means that a request waited longer than 60 seconds, 429 that the queue is full. Start
-with more `--users`, or raise `MOE_QUEUE_TIMEOUT_S`.
+**I get 503 or 429.** All places are busy. 503 means that a request waited longer than 60 seconds (an hour with
+`scripts/serve.sh --disk`), 429 that the queue is full. Start with more `--users`, or raise `MOE_QUEUE_TIMEOUT_S` or `MOE_MAX_QUEUE`.
 
 **My answer ended when the laptop went to sleep.** If a client takes nothing for two minutes, its connection is closed
 (`MOE_WRITE_TIMEOUT_S`). Ask again; what was read before is reused.

@@ -35,6 +35,10 @@ pub struct Args {
     /// Write logits with these switches (`moe logits`) instead of opening a server.
     #[arg(long, conflicts_with = "tune")]
     logits: bool,
+    /// Count the memory the start asks the device for and compare it with the memory plan. Large
+    /// buffers are numbers only.
+    #[arg(long, conflicts_with_all = ["tune", "logits"])]
+    memory: bool,
     /// Go through what `moe tune` does between its measurements instead.
     #[arg(long, conflicts_with = "with")]
     tune: bool,
@@ -53,13 +57,15 @@ pub struct Args {
 /// Where a switch is set.
 enum Place {
     Prefill(&'static str),
+    /// The same with a number.
+    PrefillRows(&'static str, u32),
     /// In `write.fast`.
     Write(&'static str, &'static str),
     Profile(&'static str, fn() -> Value),
     /// On the command line.
     Line(&'static [&'static str]),
 }
-use Place::{Line, Prefill, Profile, Write};
+use Place::{Line, Prefill, PrefillRows, Profile, Write};
 
 /// Every switch that is off in the preset, and the options that change what a start prepares.
 /// A test compares this with what a profile accepts.
@@ -69,6 +75,10 @@ const SWITCHES: &[(&str, Place)] = &[
     ("experts_beside", Prefill("experts_beside")),
     ("gdp_beside", Prefill("gdp_beside")),
     ("small_experts", Prefill("small_experts")),
+    (
+        "small_experts_rows",
+        PrefillRows("small_experts_rows", profile::SMALL_LIMITS[1]),
+    ),
     ("expert_space", Prefill("expert_space")),
     ("compact_experts", Prefill("compact_experts")),
     ("expert_lean", Prefill("expert_lean")),
@@ -91,6 +101,7 @@ const SWITCHES: &[(&str, Place)] = &[
     ("draft_order", Write("draft_order", "chains")),
     ("draft_group=kept", Write("draft_group", "kept")),
     ("draft_group=together", Write("draft_group", "together")),
+    ("draft_filter", Write("draft_filter", "free")),
     ("moe_up", Write("moe_up", "first")),
     ("wave_load", Write("wave_load", "ahead")),
     ("expert_start=early", Write("expert_start", "early")),
@@ -99,6 +110,7 @@ const SWITCHES: &[(&str, Place)] = &[
     ("ahead=tables", Write("ahead", "tables")),
     ("ahead=draft", Write("ahead", "draft")),
     ("mul_add", Write("mul_add", "fma")),
+    ("weight_loads", Write("weight_loads", "stream")),
     ("join", Profile("join", || true.into())),
     (
         "final_stretch_us",
@@ -170,7 +182,15 @@ fn refusal(users: u32, with: &[&str]) -> Option<&'static str> {
     if has("small_experts") && has("compact_experts") {
         return Some("small_experts does not go with compact_experts");
     }
-    let kernels = |w: &&str| matches!(place(w), Some(Prefill(_) | Write(..)));
+    if has("small_experts_rows") && has("small_experts") {
+        return Some("small_experts_rows does not go with small_experts");
+    }
+    if has("small_experts_rows") && has("compact_experts") {
+        return Some("small_experts_rows does not go with compact_experts");
+    }
+    let kernels = |w: &&str| {
+        *w != "even_rows" && matches!(place(w), Some(Prefill(_) | PrefillRows(..) | Write(..)))
+    };
     if with.contains(&"accuracy=close") && with.iter().any(kernels) {
         return Some("--accuracy close goes with the kernels of the profile");
     }
@@ -189,9 +209,18 @@ fn whole_sets() -> Vec<Vec<&'static str>> {
     let mut out: Vec<Vec<&str>> = Vec::new();
     for bits in 0..16 {
         let one = |i: u32, a: &'static str, b: &'static str| if bits >> i & 1 == 0 { b } else { a };
+        // Small tiles everywhere, or in short chunks beside the spare values in long ones, or
+        // the smaller buffer.
+        let [no_small, no_limit, no_space, no_compact] = match bits & 3 {
+            0 => ["-", "small_experts_rows", "expert_space", "compact_experts"],
+            2 => ["small_experts", "-", "-", "compact_experts"],
+            _ => ["small_experts", "small_experts_rows", "-", "-"],
+        };
         let left_out = [
-            one(0, "small_experts", "expert_space"),
-            one(0, "-", "compact_experts"),
+            no_small,
+            no_limit,
+            no_space,
+            no_compact,
             one(1, "eight_rows=quad4", "eight_rows=quad8"),
             one(2, "mul_add", "-"),
             one(3, "draft_group=together", "draft_group=kept"),
@@ -308,6 +337,7 @@ fn arguments(
     for name in with {
         match place(name).ok_or_else(|| format!("unknown switch `{name}`"))? {
             Prefill(key) => v["prefill"][key] = true.into(),
+            PrefillRows(key, rows) => v["prefill"][key] = (*rows).into(),
             Write(key, value) => v["write"]["fast"][key] = (*value).into(),
             Profile(key, value) => v[key] = value(),
             Line(more) => line.extend(*more),
@@ -358,6 +388,9 @@ pub fn run(args: &Args) -> Result<String, String> {
     let with: Vec<&str> = args.with.split('+').filter(|w| !w.is_empty()).collect();
     let scratch = crate::kernels::Scratch::new("moe-rehearse");
     moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
+    if args.memory {
+        moe_vk::null_driver::count_memory();
+    }
     let model = scratch.0.join("model");
     std::fs::create_dir(&scratch.0).map_err(|e| format!("{}: {e}", scratch.0.display()))?;
     crate::kernels::write_headers(&model)?;
@@ -410,7 +443,12 @@ fn contexts_that_fit(serve: crate::serve::Args) -> Result<Vec<u32>, String> {
         b.max_context = context;
         b.hold = Some(1);
         b.resolve_profile()?;
-        b.packed = crate::calibrate::planned_for(serve.model(), &b)?;
+        // Those asked for by name, not what a start takes where they have no room.
+        b.packed = if b.accuracy.is_some() {
+            crate::calibrate::planned(&b)?
+        } else {
+            crate::calibrate::planned_for(serve.model(), &b)?
+        };
         let plan = crate::model::plan_with(serve.model(), &checkpoint, &b)?;
         if plan["fits_max_device_bytes"] == true {
             fit.push(context);
@@ -455,7 +493,7 @@ mod tests {
             let on = preset["prefill"][key] == true;
             let here = SWITCHES
                 .iter()
-                .any(|s| matches!(s.1, Prefill(k) if k == key));
+                .any(|s| matches!(s.1, Prefill(k) | PrefillRows(k, _) if k == key));
             assert!(
                 on != here,
                 "prefill.{key}: on in the preset or a switch here"

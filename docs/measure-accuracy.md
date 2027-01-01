@@ -23,7 +23,8 @@ Stop the server first: the command loads the model itself.
 - **The weights are those you asked for, or it is an error.** A server answers with the usual weights as long as the file of
   `--accuracy fast` is missing. This command makes the file first (that can take an hour; `moe prepare` does it beforehand).
 - **It goes on after an interruption.** Finished files stay, the same call computes the rest. With other options, another version or
-  another input the directory is refused, so that two measurements never mix.
+  another input the directory is refused, so that two measurements never mix. That holds for weight files that were replaced,
+  copied or moved since, too.
 
 ## The input
 
@@ -46,7 +47,7 @@ prompts of fewer than 32 tokens are read on the path that writes.
 | File | Content |
 |---|---|
 | `window-000.f32`, `window-001.f32`, … | one file per sequence, in the order of the input: a matrix without a header, one row per position, one column per token id, 32-bit floats, little-endian |
-| `manifest.json` | `complete`, the `positions`, number of rows and SHA-256 of each file, and under `settings` what was measured: version, backend, driver, profile, weights with the hash of their recipe, names and sizes of the model files, SHA-256 of the input |
+| `manifest.json` | `complete`, the `positions`, number of rows and SHA-256 of each file, and under `settings` what was measured: version, backend, driver, profile, weights with the hash of their recipe, names and sizes of the model files, a fingerprint and the times of each, SHA-256 of the input |
 
 The values are raw logits, before temperature and any filter. For this model a row has 262,144 values, so it takes 1 MiB;
 10,240 rows are 10.7 GB. The command checks before loading whether they fit, and leaves 1 GB free.

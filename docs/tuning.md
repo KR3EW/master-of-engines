@@ -2,16 +2,17 @@
 
 `moe` has switches for the Radeon 8060S that should make it faster and are off in the program. `scripts/serve.sh` and the
 container turn nearly all of them on that go together, without having measured anything (with `--switches-off` or `--tuned`
-none, with `--accuracy close` only `--pass-rule cost` and `--join-prompts`). Of those that are new in 0.2.6
+none, with `--accuracy close` only `--pass-rule cost`, `--join-prompts` and, from 0.3.2 on, `prefill.even_rows`). Of those that are new in 0.2.6
 `write.fast.ahead` = `tables` is on there. Its value `draft`, `prefill.experts_beside` and the value `all` of `write.fast.expert_start` are off even there: calculated, they bring little
 or nothing. **None of the switches
 has ever run on a device.** Their results were compared bit by bit on a software driver or on a processor, their gains are
 only counted or computed. Whether they help, nobody knows. `moe tune` finds out on your machine and writes down the ones that do.
 
-`moe tune` of 0.3.1 measures the same switches as that of 0.3.0. **It does not measure these, and they are off unless you ask for them:** `--copy-numbered`,
-`--first-token-first`, and what is new in 0.3.1: `--probe-widths`, `prefill.compact_experts` and `prefill.direct_kv`
+`moe tune` of 0.3.2 also measures `write.fast.weight_loads`, with `--sampling` `write.fast.draft_filter`, and with `--allow-rounding`
+`prefill.small_experts_rows`. **It does not measure these, and they are off unless you ask for them:** `--copy-numbered`,
+`--first-token-first`, `--expect-reasoning`, `--fetch-ahead`, and what came with 0.3.1: `--probe-widths`, `prefill.compact_experts` and `prefill.direct_kv`
 ([how to try the last two](device-profile.md#trying-compact_experts-and-direct_kv)). What an older version measured does not count
-for 0.3.1: run `moe tune` again after the update.
+for 0.3.2: run `moe tune` again after the update.
 
 ```sh
 moe tune  --model "$MODEL" --kernel-cache "$CACHE"           # up to 45 minutes
@@ -25,20 +26,22 @@ everything else that runs makes the measurement less certain.
 |---|---|
 | `--quick` | the three most promising switches for prompts and the three for writing, up to 15 minutes; with `--users` those that matter most there |
 | `--users 2`, `4`, `8` | what matters with several users at the same time; run it without the option first |
-| `--sampling` | only what helps requests with `top_p` or `top_k` at a temperature above 0 (`head_rank`), measured by writing with `top_p` 0.95 and with `top_k` 20; for one user, after a run without it |
+| `--sampling` | only what helps requests with `top_p` or `top_k` at a temperature above 0 (`head_rank`, `draft_filter`), measured by writing with `top_p` 0.95 and with `top_k` 20; for one user, after a run without it |
 | `--long` | only what helps very long conversations (`index_sieve`), at 250,000 and 500,000 tokens; [see below](#very-long-conversations) |
 | `--long-text FILE` | a text of yours for `--long` instead of those of this program |
 | `--minutes N` | another time limit |
 | `--allow-rounding` | also measure and switch on what [rounds differently](#switches-that-round-differently): answers may have other words |
 | `--prompt-weights original` | measure with the published weights for prompts, as `moe serve` with this option. All switches can be measured; for `dense_blocks` some copies are written again from the model files, a few seconds each time |
+| `--repeat` | measure every winner a second time before it counts; [see below](#one-of-twenty) |
+| `--mixed` | with `--users 8`: several switches at once in fixed rows, which finds smaller gains; [see below](#several-switches-at-once) |
 | `--fresh` | forget what earlier calls measured for this number of users |
 
 The times are computed from the speed of 0.2.0, not measured. Near the limit nothing new begins, and the next call goes on
 with what is left. The switch that promises most is measured first. Before the model is loaded, `moe tune` says how many
 switches it has time for and which have to wait, and at the end which are still open.
 
-- Without `--allow-rounding` one call should do for everything, with two exceptions. With eight users four switches may
-  have to wait: `small_ones_users`, `eight_rows_quad4`, `gdp_waves_users` and `mtp_context`. With four users more switches
+- Without `--allow-rounding` one call should do for everything, with two exceptions. With eight users five switches may
+  have to wait: `final_stretch_users`, `small_ones_users`, `eight_rows_quad4`, `gdp_waves_users` and `mtp_context`. With four users more switches
   follow if `--pass-rule cost` wins, and some of them can wait too.
 - With `--allow-rounding` one or four users may need a second call, and eight users may need three calls.
 - `--quick` with eight users has time for one switch only, `join_prompts`. It promises most there, by far. For everything
@@ -81,22 +84,27 @@ The switch wins by the same rules as all others.
    none of them. Several gains of half a percent each are too small to be seen, their sum is not. A switch that was worse
    in both of its measurements stays out. The set wins or loses as a whole, by the rules below, and it gets one
    measurement of its own, not one per combination.
-4. **All winners together** against none of them. If they are not good together, the weakest is left out and the rest
-   is measured again. The small ones count as one.
+4. **All winners together** against none of them. If they are not good together, or clearly gain less than one of them does
+   alone, the weakest is left out and the rest is measured again. The small ones count as one. Is there no time left for
+   that, the set that an earlier call measured stays on; without one, only the best switch is on.
 
 A switch is only on if all of this holds:
 
 - Every answer has the same tokens as without it.
 - The gain reaches the threshold of the switch, and at least 1 %.
 - Both measurements with it are better than both without.
-- The gain is larger than the spread between equal measurements of the same run explains.
+- The gain is larger than the spread between equal measurements of the same run explains, and larger than the two
+  measurements without it, or the two with it, lie apart. A clock that jumps once in between is no gain.
+- `dense_blocks`, `experts_beside` and `moe_beside` win with short, middle or long prompts, by 2 % with the first two. For
+  three chances the spread counts for more than for one.
 - Nothing else that was measured beside it got slower.
 
 With `--users`, everybody writes English first and then everybody German, and both are measured and shown apart, because
 drafts are accepted at other rates. A switch such as `--pass-rule cost` wins if one language reaches the threshold and the
 other does not get clearly slower. `attn_fetch` and `attn_uniform` are measured again with several users
 (`attn_fetch_users`, `attn_uniform_users`), because passes of four and eight rows spend more time in the attention. They
-need 1 % in one of the two languages, as do two more: `final_stretch_users` is `final_stretch_us` = 300, and
+need 1 % in one of the two languages, as do three more: `weight_loads_users` is `weight_loads` = `stream`,
+`final_stretch_users` is `final_stretch_us` = 300, and
 `small_ones_users` is `host_read` = `lean`, `head_scan` = `copy` and `moe_up` = `first` at once, because each alone is too
 small to be seen. `expert_start` is measured with eight users, and with four as described below, and has to make a pass 1 ms shorter.
 Its other value, `all`, is measured with one user (`expert_start_all`) and with two or four (`expert_start_all_users`), and
@@ -117,11 +125,15 @@ If the rule does not win alone, a switch that would only make it worth it is not
 
 **Passes with other rows.** The same answer can go through passes of other sizes from one run to the next, and that alone
 changed the speed of one user by up to 4.4 %. `moe tune` writes down how many passes had how many rows. If more than a tenth of them
-differ between two measurements, more tokens per second are no gain: the verdict is `unclear: the passes had other rows`,
-with the shares of all four. `--pass-rule cost` is there to change them and is judged as before, as is what rounds
+differ between two measurements, tokens per second say little. **With one user the time of a pass is compared instead**
+(`pass_at_equal_rows_ms`): the passes of all four measurements are put together, and each is charged for that same mixture
+with its own times, its drafts and what lies between two passes included. Between two runs of the same answer this differed
+half as much as the tokens per second, so it decides for every switch for writing, not only where the rows differ. The gain in
+tokens per second stands beside it. With several users more tokens per second are no gain then: the verdict is
+`unclear: the passes had other rows`, with the shares of all four. `--pass-rule cost` is there to change them and is judged as before, as is what rounds
 differently. `draft_group` may change them, but then alike in both measurements. The time of a pass is always compared at
 equal rows; for five to eight rows with four users it is `pass_5_to_8_rows_ms`, with the same threshold of 1 ms.
-Fewer tokens per second in such passes are no loss either: if something else gained, the verdict is the same `unclear`
+Fewer tokens per second in such passes are no loss either: with several users, if something else gained, the verdict is the same `unclear`
 instead of `faster, but ... got worse`.
 
 **Unclear because of other rows is neither a win nor a loss.** The switch stays off, because nothing shows that it helps, and
@@ -138,8 +150,46 @@ several.
 
 A small real gain can fail this. That is intended: without the fourth rule, a switch without any effect would win in
 about one of six cases. With it, simulated switches without effect won in at most one of twenty. The same holds for the
-small ones as one. If they win, each of them is on, also one that does nothing by itself: which of them it was, the
+small ones as one, which `--repeat` does not measure again. If they win, each of them is on, also one that does nothing by itself: which of them it was, the
 measurement does not say.
+
+### One of twenty
+
+One of twenty for each switch means that about every second call over all of them has a winner that does nothing. It costs
+no speed, but it is no finding either. **With `--repeat` every winner is measured a second time.** It stays one only if the
+second gain alone reaches half of what chance explains and both on average reach the threshold. Each takes about two minutes; what there is no time for follows in the next call with `--repeat`, and until
+then a winner that was measured once is on. Use it before you tell others that a switch helps.
+
+## Several switches at once
+
+With eight users the gains of single switches are small and one measurement takes more than a minute. `moe tune --mixed` goes
+through 24 fixed rows with two to six of eight switches on in each. Every switch is on in twelve rows and off in twelve, and
+every two of them are on together in six, so each measurement counts for every switch.
+
+```sh
+moe tune --mixed --users 8 --model "$MODEL" --kernel-cache "$CACHE"      # 40 to 55 minutes, computed
+```
+
+- **It finds more in the same time, so far only in simulations:** about 65 % of what there was to gain. One switch after the
+  other with `--repeat` found 36 to 46 %, depending on how long new kernels take. The gains were made up. No device has run it.
+- **What counts as a gain.** The tokens per second of both languages, on average. A slow drift of the machine and passes with
+  other rows are estimated from the 24 rows and taken out. A gain has to be 2.8 times as large as its error, more with few
+  rows. In simulations at most one of 200 switches without effect got there. There is no least gain.
+- **Then all winners as one set against nothing:** without, with, with, without. They are on only if that is faster, with the
+  same tokens and nothing clearly slower. That is why there is no `--repeat` here. The set does not find out a switch
+  without effect among real winners: it costs nothing and brings nothing.
+- **Every row has to give the tokens of a measurement without any switch.** One that does not is named and does not count. If
+  one switch explains three such rows, it is locked, and the other rows go on without it.
+- **If the program ends in a row,** the next call leaves out that row and every switch of it that was in no good row before.
+  Nobody knows which of them it was; a call without `--mixed` measures each by itself. What such a call has locked is in no
+  row.
+- **Every row is written down.** A stop costs one row at most, and the same command goes on.
+- **Not in the rows:** `join_prompts` and `pass_rule`, which have measures of their own, `eight_rows_quad4`, the second value of
+  `eight_rows`, and all that rounds differently. `moe tune --quick --users 8` measures `join_prompts`, which promises most; run
+  that first. Winners that no row has stay on, and the set is measured on top of them. The last call decides what is in the file.
+
+One user has no such rows. In simulations they found hardly more there than one switch after the other, and less where the
+machine drifts.
 
 ## Switches that round differently
 
@@ -152,7 +202,14 @@ not even measured. They compute the same sums with another rounding:
 | `mul_add` | the products of the write path round once per weight instead of twice, in every answer | 0.4 ms per pass of two rows, 0.6 of four or 3 of eight |
 | `mul_add_waves` | `mul_add` and `gdp_waves` at once; the waves themselves change no bit | that of `mul_add` |
 | `small_experts` | short groups of rows of a prompt go through other expert kernels; not together with `expert_space` | 25 ms per prompt of 500 tokens |
+| `small_experts_768` | the same only in chunks of at most 768 rows; goes together with `expert_space` | 25 ms per prompt of 500 tokens |
+| `small_experts_3072` | the same up to 3072 rows | 25 ms per prompt of 1,000 tokens |
 | `half_gdp`, `half_streams`, `half_experts` | what one kernel that reads prompts leaves for the next is rounded to 16 bits | long prompts 1 % faster |
+
+The two limits of `small_experts` find out up to which length it pays: the prompt of 500 tokens lies below the first, the
+one of 1,000 between the two and the one of 8,000 above both. One of the three stays on. If the first limit wins and the
+second does not, small tiles end there. If `small_experts` and the second limit win, the limit stays when `expert_space` has
+won as well, because long prompts can keep that then, and otherwise `small_experts`.
 
 `mul_add` and `gdp_waves` shorten the same kernel, so their gains do not add up. Each is measured alone and both at once
 (`mul_add_waves`, not with `--quick`), and what gained most stays. If both at once are not the best, only the better one of
@@ -197,7 +254,9 @@ checked them again.
 
 Ctrl-C ends it after the work on the device; a second one ends it at once. What was measured stays, and the same command goes
 on from there. If the device fails or a submission takes too long, `moe tune` ends, and the switch that was being
-measured is not tried again (`--fresh` does). Temperature is not looked at: that is the job of the firmware. Power
+measured is not tried again (`--fresh` does). If the program was asked to stop and was then ended before it could, that
+switch is tried once more. If the power setting changes meanwhile, `moe tune` ends as well: the results hold for one setting.
+A file with measurements that cannot be read is kept with the ending `.damaged`, and everything is measured again. Temperature is not looked at: that is the job of the firmware. Power
 and clock are only written down.
 
 ## Sharing

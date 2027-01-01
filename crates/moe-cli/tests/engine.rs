@@ -981,6 +981,50 @@ fn the_vulkan_backend_writes_the_tokens_of_the_reference() {
 
 /// An address the server may not or cannot listen on is reported before the model is loaded,
 /// which takes minutes and most of the memory of the machine.
+/// Loading takes minutes, so what is wrong with the directory for conversations is said before:
+/// here there is no model at all, and that is not what the server ends with.
+#[cfg(unix)]
+#[test]
+fn a_disk_directory_that_cannot_be_used_is_reported_before_loading() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = TempDir::new("moe-cli-disk-dir").unwrap();
+    let dir = scratch.path().join("conversations");
+    let serve = || {
+        let output = moe()
+            .args(["serve", "--backend", "vulkan", "--grow-context", "--model"])
+            .arg(scratch.path().join("no-model"))
+            .arg("--disk-dir")
+            .arg(&dir)
+            .env("MOE_PORT", "0")
+            .env("MOE_TEST_NULL_DRIVER", "1")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    std::fs::create_dir(&dir).unwrap();
+    let mode = |bits: u32| std::fs::Permissions::from_mode(bits);
+    std::fs::set_permissions(&dir, mode(0o755)).unwrap();
+    let said = serve();
+    assert!(
+        said.contains("--disk-dir") && said.contains("chmod 700"),
+        "{said}"
+    );
+    // A file in its place.
+    std::fs::remove_dir(&dir).unwrap();
+    std::fs::write(&dir, "").unwrap();
+    let said = serve();
+    assert!(said.contains("--disk-dir"), "{said}");
+    // One that can be used is not in the way, and nothing is left in it.
+    std::fs::remove_file(&dir).unwrap();
+    let said = serve();
+    assert!(
+        !said.contains("--disk-dir") && said.contains("no-model"),
+        "{said}"
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+}
+
 #[test]
 fn a_bad_address_is_reported_before_loading() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

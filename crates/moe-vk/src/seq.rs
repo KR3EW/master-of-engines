@@ -606,6 +606,7 @@ impl Program {
         mode: RunMode,
         meanwhile: &mut dyn FnMut(),
     ) -> Result<PassStats> {
+        gpu.not_begun();
         for (i, c) in counts.iter().enumerate() {
             if *c > self.capacity.get(i).copied().unwrap_or(0) {
                 return Err(Error::Range(format!(
@@ -635,6 +636,7 @@ impl Program {
         (second, counts, rows): (&Program, &[u32], u32),
         meanwhile: &mut dyn FnMut(),
     ) -> Result<PassStats> {
+        gpu.not_begun();
         let mut weights = 0;
         let mut dispatches = 0;
         for (p, counts, rows) in [(first, first_counts, first_rows), (second, counts, rows)] {

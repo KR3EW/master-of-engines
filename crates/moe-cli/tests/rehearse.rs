@@ -309,7 +309,7 @@ fn only_one_place_asks_for_the_memory_of_the_machine() {
         ("mem_info_", "moe-vk/src/headroom.rs"),
         ("\"/proc/buddyinfo\"", "moe-vk/src/device.rs"),
         ("\"vm_stat\"", "moe-cli/src/model.rs"),
-        ("libc::statvfs(", "moe-cli/src/prepare.rs"),
+        ("libc::statvfs(", "moe-engine/src/shelf.rs"),
         ("libc::sysinfo", ""),
         ("hw.memsize", ""),
     ];
@@ -333,6 +333,72 @@ fn only_one_place_asks_for_the_memory_of_the_machine() {
         }
     }
     assert_eq!(seen, [1, 1, 1, 1, 1, 0, 0]);
+}
+
+/// A start asks the device for no more than its memory plan says, in the shape of the real model:
+/// weights, copies, states, stores, work buffers and what the warm-up needs beside them. The same
+/// for what it waits for on the way: a plan that fits must not be refused after the load.
+#[test]
+fn a_start_takes_no_more_than_its_memory_plan() {
+    let Some(model) = std::env::var_os("MOE_TINY_MODEL_DIR") else {
+        eprintln!("skipped: MOE_TINY_MODEL_DIR is not set");
+        return;
+    };
+    let tekken = Path::new(&model).join("tekken.json");
+    let tekken = tekken.to_str().unwrap();
+    let list = String::from_utf8(moe(&["--list"]).stdout).unwrap();
+    let whole = |users: &str, last: &str| -> String {
+        let sets = list.lines().map(|l| l.split('\t').collect::<Vec<_>>());
+        let mut sets = sets.filter(|s| s[0] == users && s[1].matches('+').count() > 10);
+        let found = sets.find(|s| s[1].split('+').next_back() == Some(last));
+        // Growing memory for several users does not go with these.
+        found.expect(last)[1].replace("+copy_blocks+grow", "+grow")
+    };
+    let mut starts: Vec<(&str, String, &str)> = Vec::new();
+    for users in ["1", "8"] {
+        starts.push((users, String::new(), "24576"));
+        starts.push((users, String::new(), "65536"));
+        starts.push((users, whole(users, "accuracy=near"), "24576"));
+        starts.push((users, "prompt_weights=original".into(), "24576"));
+        starts.push((users, whole(users, "grow=f32"), "131072"));
+        starts.push((users, "grow=fp8".into(), "1048576"));
+    }
+    let faults = Mutex::new(Vec::new());
+    side_by_side(starts.len(), |i| {
+        let (users, with, context) = &starts[i];
+        let done = moe(&[
+            "--memory",
+            "--users",
+            users,
+            "--with",
+            with,
+            "--context",
+            context,
+            "--tekken",
+            tekken,
+        ]);
+        let log = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{users} `{with}` {context}: {log}");
+        let said = |event: &str| -> Value {
+            let lines = log.lines().filter_map(|l| serde_json::from_str(l).ok());
+            let mut lines = lines.filter(|v: &Value| v["event"] == event);
+            lines.next().expect(event)
+        };
+        let plan = said("memory_plan")["plan"]["device_bytes_needed"].as_u64();
+        let counted = said("counted_memory");
+        let (plan, peak) = (plan.unwrap(), counted["peak"].as_u64().unwrap());
+        let expected = counted["expected"].as_u64().unwrap();
+        let start = format!("{users} users, {context} tokens, `{with}`");
+        println!("{start}: plan {plan}, taken {peak}, waited for {expected}");
+        assert!(peak > 50_000_000_000, "{start}: not the real model");
+        if peak > plan || expected > plan {
+            faults.lock().unwrap().push(start);
+        }
+        // Nor much less: a start that fits must not be refused.
+        assert!(plan - peak.min(plan) < 1_500_000_000, "{plan} {peak}");
+    });
+    let faults = faults.into_inner().unwrap();
+    assert!(faults.is_empty(), "{faults:#?}");
 }
 
 /// `moe logits` goes the way of a server, so with the preset, with everything that goes together, and

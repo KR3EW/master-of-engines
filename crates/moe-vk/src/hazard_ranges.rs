@@ -4,8 +4,9 @@
 //! A write next to an earlier access of the same buffer is only wrong if the two meet. The check of
 //! the recorded lists ([`crate::hazard`]) therefore needs the ranges. They follow from the push
 //! constants and from the shape in the name of the kernel, as in its source; rows always count up
-//! to the largest pass. A kernel that is not listed here has no ranges: the check then names the
-//! pair instead of calling it harmless.
+//! to the largest pass, except where a kernel of a longer list says its number of rows in a push
+//! constant it does not read. A kernel that is not listed here has no ranges: the check then names
+//! the pair instead of calling it harmless.
 
 use crate::device::{BINDINGS, PC_WORDS};
 
@@ -58,12 +59,18 @@ impl Span {
         if self.end() <= o.first || o.end() <= self.first {
             return false;
         }
+        if self.words == 0 || o.words == 0 {
+            return false;
+        }
         (0..self.rows).any(|i| {
             let a = self.first + i * self.step;
-            (0..o.rows).any(|j| {
-                let b = o.first + j * o.step;
-                a < b + o.words && b < a + self.words
-            })
+            // The first run of the other one that ends behind the start of this run.
+            let j = match (a + 1).saturating_sub(o.first + o.words) {
+                0 => 0,
+                _ if o.step == 0 => return false,
+                behind => behind.div_ceil(o.step),
+            };
+            j < o.rows && o.first + j * o.step < a + self.words
         })
     }
 }
@@ -183,6 +190,33 @@ pub fn of(name: &str, pc: &[u32; PC_WORDS]) -> Option<[Use; BINDINGS]> {
             let [latent] = shape(part(2), ["l"])?;
             set(3, vec![], vec![Span::new(p(3), latent, latent)]);
         }
+        // One more run per row of the pass; the prompt path says how many rows it has in word 7.
+        "expert-mix" => {
+            let [latent] = shape(part(1), ["l"])?;
+            let sums = Span {
+                rows: p(7).max(ROWS),
+                ..Span::new(p(3), latent, latent)
+            };
+            set(3, vec![], vec![sums]);
+        }
+        "expert-up" => {
+            let [latent] = shape(part(1), ["l"])?;
+            set(2, rows(4, 5, latent), vec![]);
+        }
+        "router" => {
+            let [experts] = shape(part(1), ["e"])?;
+            set(1, rows(1, 2, experts), vec![]);
+        }
+        // Word 8 has the number of patches, for this check only.
+        "vision" if part(1).starts_with("product-") && pc[8] > 0 => {
+            let [cols] = shape(part(1), ["c"])?;
+            let patches = |first: u64, step: u64, words: u64| Span {
+                rows: p(8),
+                ..Span::new(first, step, words)
+            };
+            set(2, vec![patches(p(4), p(7), cols / 2)], vec![]);
+            set(4, vec![], vec![patches(p(5), p(6), p(1))]);
+        }
         "expert-pair" => set(2, rows(4, 5, 768), vec![]),
         "head-screen-confirm" => {
             let [vocab, cap] = shape(part(1), ["v", "c"])?;
@@ -241,6 +275,75 @@ mod tests {
         assert!(gate.meets(&Span::one(100 + 7 * 1280 + 511, 1)));
         assert!(!gate.meets(&Span::one(100 + 7 * 1280 + 512, 1)));
         assert_eq!(Span::bytes(197_120, 197_136), Span::one(49_280, 4));
+    }
+
+    #[test]
+    fn meeting_is_having_a_word_in_common() {
+        let mut spans = Vec::new();
+        for first in [0, 3, 7, 12] {
+            for (step, rows) in [(0, 1), (2, 3), (5, 2), (5, 4), (9, 3)] {
+                for words in [0, 1, 4, 6] {
+                    spans.push(Span {
+                        first,
+                        step,
+                        rows,
+                        words,
+                    });
+                }
+            }
+        }
+        let all = |s: &Span| -> std::collections::BTreeSet<u64> {
+            let s = *s;
+            (0..s.rows)
+                .flat_map(|i| (0..s.words).map(move |w| s.first + i * s.step + w))
+                .collect()
+        };
+        for a in &spans {
+            for b in &spans {
+                assert_eq!(a.meets(b), !all(a).is_disjoint(&all(b)), "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn kernels_side_by_side_in_an_ordered_pass() {
+        let mut pc = [0u32; PC_WORDS];
+        for (i, w) in pc.iter_mut().enumerate() {
+            *w = 1000 * i as u32;
+        }
+        let one = |name: &str, pc: &[u32; PC_WORDS], binding: usize| {
+            of(name, pc).unwrap()[binding].clone()
+        };
+        let up = "expert-up/l768-h4096-k10/r1/ls64-gr64-st0-ah1/strict";
+        let x = one(up, &pc, 2);
+        assert_eq!(x.read, Some(vec![Span::new(4000, 5000, 768)]));
+        assert_eq!(x.written, Some(vec![]));
+        // Where its outputs lie is in the tables: the whole buffer.
+        assert!(one(up, &pc, 3).written.is_none());
+        let gate = one("router/e512-k10/ls64/z32", &pc, 1);
+        assert_eq!(gate.read, Some(vec![Span::new(1000, 2000, 512)]));
+        let mix = "expert-mix/l768-h4096-k10/ls64/strict";
+        pc[7] = 0;
+        let sums = one(mix, &pc, 3).written.unwrap();
+        assert_eq!(sums, [Span::new(3000, 768, 768)]);
+        // Word 7: the rows of a chunk of a prompt. The last one counts.
+        pc[7] = 1024;
+        let sums = one(mix, &pc, 3).written.unwrap()[0];
+        assert!(sums.meets(&Span::one(3000 + 1024 * 768 - 1, 1)));
+        assert!(!sums.meets(&Span::one(3000 + 1024 * 768, 1)));
+        // Queries and keys of the image encoder: 2048 of 6144 words each, side by side.
+        let product = "vision/product-c2048-w2048";
+        (pc[1], pc[5], pc[6], pc[8]) = (2048, 0, 6144, 4096);
+        let queries = one(product, &pc, 4).written.unwrap()[0];
+        pc[5] = 2048;
+        let keys = one(product, &pc, 4).written.unwrap()[0];
+        assert!(!queries.meets(&keys) && !keys.meets(&queries));
+        pc[5] = 2047;
+        assert!(queries.meets(&one(product, &pc, 4).written.unwrap()[0]));
+        assert!(queries.meets(&Span::one(4095 * 6144 + 2047, 1)));
+        // Without the number of patches nothing is known.
+        pc[8] = 0;
+        assert!(of(product, &pc).is_none());
     }
 
     #[test]

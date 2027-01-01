@@ -119,8 +119,9 @@ fn gb(bytes: u64) -> f64 {
     bytes as f64 / 1e9
 }
 
-/// Why `need` more bytes must not be taken, in words for the user.
-pub fn refusal(room: Room, need: u64) -> Option<String> {
+/// Why `need` more bytes must not be taken, in words for the user. `host_margin`: system memory
+/// that has to be left then, [`HOST_MARGIN`] or more.
+pub fn refusal(room: Room, need: u64, host_margin: u64) -> Option<String> {
     let short = |have: Option<u64>, least: u64| have.filter(|&h| h < least);
     if let Some(have) = short(room.fixed, TABLES_AT_START) {
         return Some(format!(
@@ -137,12 +138,12 @@ pub fn refusal(room: Room, need: u64) -> Option<String> {
             gb(DEVICE_MARGIN)
         ));
     }
-    if let Some(have) = short(room.host, need + HOST_MARGIN) {
+    if let Some(have) = short(room.host, need.saturating_add(host_margin)) {
         return Some(format!(
             "{:.1} GB of system memory are available, {:.1} GB are needed ({:.1} GB of them for the rest of the system)",
             gb(have),
-            gb(need + HOST_MARGIN),
-            gb(HOST_MARGIN)
+            gb(need.saturating_add(host_margin)),
+            gb(host_margin)
         ));
     }
     None
@@ -151,14 +152,14 @@ pub fn refusal(room: Room, need: u64) -> Option<String> {
 /// Waits until `need` bytes fit: a process that ended gives its memory back with a delay.
 pub(crate) fn wait_for(
     mut room: impl FnMut() -> Room,
-    need: u64,
+    (need, host_margin): (u64, u64),
     longest: Duration,
     mut pause: impl FnMut(Duration),
 ) -> Result<()> {
     const STEP: Duration = Duration::from_millis(500);
     let mut waited = Duration::ZERO;
     loop {
-        let Some(why) = refusal(room(), need) else {
+        let Some(why) = refusal(room(), need, host_margin) else {
             return Ok(());
         };
         if waited >= longest {
@@ -187,25 +188,41 @@ mod tests {
 
     #[test]
     fn each_kind_of_memory_can_refuse() {
-        assert_eq!(refusal(FREE, NEED), None);
+        assert_eq!(refusal(FREE, NEED, HOST_MARGIN), None);
         // Enough of everything but the fixed part.
         let full = Room {
             fixed: Some(8_000_000),
             ..FREE
         };
-        assert!(refusal(full, 0).unwrap().contains("only 8 MB of the fixed"));
+        assert!(
+            refusal(full, 0, HOST_MARGIN)
+                .unwrap()
+                .contains("only 8 MB of the fixed")
+        );
         let held = Room {
             mapped: Some(NEED + DEVICE_MARGIN - 1),
             ..FREE
         };
-        assert!(refusal(held, NEED).unwrap().contains("76.6 GB are needed"));
+        assert!(
+            refusal(held, NEED, HOST_MARGIN)
+                .unwrap()
+                .contains("76.6 GB are needed")
+        );
         let busy = Room {
             host: Some(NEED + HOST_MARGIN - 1),
             ..FREE
         };
-        assert!(refusal(busy, NEED).unwrap().contains("system memory"));
+        assert!(
+            refusal(busy, NEED, HOST_MARGIN)
+                .unwrap()
+                .contains("system memory")
+        );
+        // Somebody wants more to stay free: the start says so, not the first conversation.
+        let more = FREE.host.unwrap() - NEED;
+        assert_eq!(refusal(FREE, NEED, more), None);
+        assert!(refusal(FREE, NEED, more + 1).is_some());
         // A system that tells nothing is not refused.
-        assert_eq!(refusal(Room::default(), NEED), None);
+        assert_eq!(refusal(Room::default(), NEED, HOST_MARGIN), None);
     }
 
     #[test]
@@ -220,10 +237,10 @@ mod tests {
             reads += 1;
             if reads < 6 { held } else { FREE }
         };
-        wait_for(room, NEED, WAIT, |d| slept += d).unwrap();
+        wait_for(room, (NEED, HOST_MARGIN), WAIT, |d| slept += d).unwrap();
         assert_eq!((reads, slept), (6, Duration::from_millis(2500)));
         let mut slept = Duration::ZERO;
-        let e = wait_for(|| held, NEED, WAIT, |d| slept += d).unwrap_err();
+        let e = wait_for(|| held, (NEED, HOST_MARGIN), WAIT, |d| slept += d).unwrap_err();
         assert_eq!(slept, WAIT);
         assert!(
             e.to_string()

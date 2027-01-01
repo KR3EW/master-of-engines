@@ -31,6 +31,7 @@ fn config(dir: &Path, keep: Keep) -> ShelfConfig {
         keep,
         max_bytes: 1 << 30,
         max_bytes_per_day: 1 << 40,
+        keep_free: 0,
         page: PAGE,
         origin: "test".into(),
     }
@@ -326,6 +327,33 @@ fn the_limits_hold_and_the_oldest_goes_first() {
     assert_eq!(s.written_today(), written);
 }
 
+/// The file system belongs to others too. What is there stays, and nothing is counted as written.
+#[cfg(unix)]
+#[test]
+fn a_disk_that_others_filled_is_not_filled_further() {
+    let dir = Dir::new("free");
+    let mut limits = config(&dir.0, Keep::Restarts);
+    // More than nothing is free here, and no disk has so much.
+    limits.keep_free = 1;
+    let (one, two) = (text(1, 100), text(2, 100));
+    let mut s = Shelf::open(limits.clone()).unwrap();
+    put(&mut s, &one).unwrap();
+    let (there, day) = (s.bytes(), s.written_today());
+    drop(s);
+    limits.keep_free = 1 << 62;
+    let mut s = Shelf::open(limits.clone()).unwrap();
+    assert!(matches!(put(&mut s, &two), Err(ShelfError::Full)));
+    s.drop_loose_pages();
+    assert_eq!((s.bytes(), s.written_today()), (there, day));
+    assert_eq!(take(&mut s, &one).unwrap().unwrap(), 100);
+    drop(s);
+    // There is room again.
+    limits.keep_free = 1;
+    let mut s = Shelf::open(limits).unwrap();
+    put(&mut s, &two).unwrap();
+    assert_eq!(take(&mut s, &two).unwrap().unwrap(), 100);
+}
+
 /// After a change of the driver, say. What cannot be used makes room first, whatever its age, but
 /// not before room is needed: somebody may go back.
 #[test]
@@ -602,4 +630,204 @@ fn a_directory_that_is_just_being_left_is_waited_for() {
     });
     Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
     leaves.join().unwrap();
+}
+
+/// What was written today is known whatever happens while the count is written: it is written over
+/// the one before and the file is never emptied first, so a full disk or a kill leaves a count.
+#[test]
+fn the_count_of_the_day_is_never_gone() {
+    let dir = Dir::new("count");
+    let mut s = Shelf::open(config(&dir.0, Keep::Run)).unwrap();
+    put(&mut s, &text(1, 100)).unwrap();
+    let before = s.written_today();
+    drop(s);
+    // What stands behind the count goes with it if the file is emptied.
+    let count = dir.0.join("written-today");
+    let behind = "x".repeat(100);
+    let line = fs::read_to_string(&count).unwrap();
+    fs::write(&count, format!("{line}{behind}")).unwrap();
+    let mut s = Shelf::open(config(&dir.0, Keep::Run)).unwrap();
+    assert_eq!(s.written_today(), before);
+    put(&mut s, &text(2, 100)).unwrap();
+    let written = s.written_today();
+    assert!(written > before);
+    drop(s);
+    assert!(fs::read_to_string(&count).unwrap().ends_with(&behind));
+    let s = Shelf::open(config(&dir.0, Keep::Run)).unwrap();
+    assert_eq!(s.written_today(), written);
+}
+
+/// A conversation that never fits is not begun: before, all others went for it, and then it went
+/// itself.
+#[test]
+fn one_that_does_not_fit_takes_nothing_from_the_others() {
+    let dir = Dir::new("too-large");
+    let mut limits = config(&dir.0, Keep::Run);
+    limits.max_bytes = 20_000;
+    let mut s = Shelf::open(limits).unwrap();
+    let small: Vec<Vec<u32>> = (0..4).map(|i| text(10 + i, 100)).collect();
+    for c in &small {
+        put(&mut s, c).unwrap();
+    }
+    let written = s.written_today();
+    // Its pages alone are more than there may be.
+    let huge = text(1, 100 * PAGE);
+    assert!(matches!(put(&mut s, &huge), Err(ShelfError::Limit)));
+    for c in &small {
+        assert_eq!(take(&mut s, c).unwrap().unwrap(), 100);
+    }
+    assert_eq!(s.written_today(), written, "bytes for nothing");
+}
+
+/// The same for what is left of the day: it is kept for one that will be whole.
+#[test]
+fn what_is_left_of_the_day_is_not_spent_on_half_a_conversation() {
+    let dir = Dir::new("day-left");
+    let mut limits = config(&dir.0, Keep::Run);
+    limits.max_bytes_per_day = 15_000;
+    let mut s = Shelf::open(limits).unwrap();
+    let small = text(2, 100);
+    put(&mut s, &small[..50]).unwrap();
+    let written = s.written_today();
+    let long = text(1, 100 * PAGE);
+    assert!(matches!(put(&mut s, &long), Err(ShelfError::Limit)));
+    assert_eq!(s.written_today(), written, "bytes for nothing");
+    put(&mut s, &small).unwrap();
+    assert_eq!(take(&mut s, &small).unwrap().unwrap(), 100);
+    // Only what is missing counts.
+    let begun: Vec<u32> = [&small[..], &text(3, 20 * PAGE)[..]].concat();
+    put(&mut s, &begun).unwrap();
+}
+
+/// The process ended while the key was made: there is no key yet, and nothing it could open.
+#[test]
+fn a_key_that_was_never_written_is_made_again() {
+    let dir = Dir::new("no-key");
+    drop(Shelf::open(config(&dir.0, Keep::Restarts)).unwrap());
+    let key = dir.0.join("shelf.key");
+    fs::write(&key, b"").unwrap();
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    assert_eq!(fs::read(&key).unwrap().len(), 32);
+    let long = text(1, 100);
+    put(&mut s, &long).unwrap();
+    drop(s);
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100);
+    drop(s);
+    // One that was changed is somebody's to look at.
+    fs::write(&key, b"short").unwrap();
+    assert!(Shelf::open(config(&dir.0, Keep::Restarts)).is_err());
+}
+
+/// What the documentation says about a directory that is used with the other setting: whichever
+/// way, what was there is gone, and no key opens it later.
+#[test]
+fn the_other_setting_removes_what_was_there_either_way() {
+    for (before, after) in [(Keep::Restarts, Keep::Run), (Keep::Run, Keep::Restarts)] {
+        let dir = Dir::new(&format!("other-{before:?}"));
+        let key = dir.0.join("shelf.key");
+        let long = text(1, 200);
+        let mut s = Shelf::open(config(&dir.0, before)).unwrap();
+        put(&mut s, &long).unwrap();
+        drop(s);
+        assert!(!records(&dir.0).is_empty(), "{before:?} left nothing");
+        let old = fs::read(&key).ok();
+        assert_eq!(old.is_some(), before == Keep::Restarts);
+
+        let s = Shelf::open(config(&dir.0, after)).unwrap();
+        assert!(s.is_empty() && s.bytes() == 0 && s.best(&long, 200).is_none());
+        assert!(records(&dir.0).is_empty(), "{before:?} to {after:?}");
+        assert_eq!(key.exists(), after == Keep::Restarts);
+        drop(s);
+
+        // Going back does not bring it back.
+        let s = Shelf::open(config(&dir.0, before)).unwrap();
+        assert!(s.is_empty() && s.best(&long, 200).is_none());
+        assert!(old.is_none() || fs::read(&key).ok() != old);
+    }
+}
+
+/// In a container the server has the same number at every start.
+#[test]
+fn a_probe_left_behind_does_not_stop_the_next_start() {
+    let dir = Dir::new("probe");
+    let config = config(&dir.0, Keep::Run);
+    Shelf::check_dir(&config).unwrap();
+    let probe = dir.0.join(format!("probe-{}", std::process::id()));
+    fs::write(&probe, b"").unwrap();
+    Shelf::check_dir(&config).unwrap();
+    assert!(!probe.exists());
+}
+
+/// After a power cut the files written last have their names and not all of their bytes. The state
+/// before them is whole and is what the conversation goes on from.
+#[test]
+fn pages_cut_short_by_a_power_cut_leave_the_state_before() {
+    for left in [0, 100] {
+        let dir = Dir::new(&format!("power-{left}"));
+        let long = text(1, 200);
+        let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+        put(&mut s, &long[..100]).unwrap();
+        put(&mut s, &long).unwrap();
+        let last = s.point(&long).pages[11];
+        drop(s);
+        let hex: String = last.iter().map(|b| format!("{b:02x}")).collect();
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.0.join(format!("p-{hex}")))
+            .unwrap();
+        file.set_len(left).unwrap();
+        let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+        assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100, "{left}");
+        // Only the lost one is written again.
+        assert_eq!(put(&mut s, &long).unwrap(), 1, "{left}");
+        assert_eq!(take(&mut s, &long).unwrap().unwrap(), 200);
+    }
+}
+
+/// A file that cannot be read now, because the process has too many open, say, is not a damaged
+/// one: it stays for the next time.
+#[test]
+fn what_cannot_be_read_now_is_not_thrown_away() {
+    let dir = Dir::new("not-now");
+    let mut s = Shelf::open(config(&dir.0, Keep::Run)).unwrap();
+    let long = text(1, 100);
+    put(&mut s, &long).unwrap();
+    for file in records(&dir.0) {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("h-") {
+            continue;
+        }
+        // Something that opens and does not read.
+        let away = dir.0.join("away");
+        fs::rename(&file, &away).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(take(&mut s, &long).unwrap().is_err(), "{name}");
+        fs::remove_dir(&file).unwrap();
+        fs::rename(&away, &file).unwrap();
+        assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100, "{name}");
+    }
+}
+
+/// Its user went on while a conversation was written. The pages that are there already stay for the
+/// next time, also when another conversation is written in between.
+#[test]
+fn what_is_left_of_an_interrupted_conversation_is_not_written_again() {
+    let dir = Dir::new("interrupted");
+    let mut s = Shelf::open(config(&dir.0, Keep::Run)).unwrap();
+    let long = text(1, 100);
+    let point = s.point(&long);
+    s.hold(&point);
+    for (i, page) in point.pages.iter().take(4).enumerate() {
+        s.put_page(page, &rows(&long, i)).unwrap();
+    }
+    s.release(&point.name);
+    let other = text(2, 200);
+    for len in [50, 100, 150, 200] {
+        put(&mut s, &other[..len]).unwrap();
+        let point = s.point(&other[..len]);
+        s.drop_superseded(&point, &other[..len]);
+    }
+    assert_eq!(put(&mut s, &long).unwrap(), 2);
+    assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100);
 }

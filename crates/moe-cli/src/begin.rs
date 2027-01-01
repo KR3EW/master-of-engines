@@ -112,7 +112,10 @@ pub fn read(engine: &Engine, codec: &dyn ChatCodec, list: &[Beginning], log: imp
         let result = b.prompt(codec).and_then(|prompt| {
             let tokens = prompt.len();
             let answer = engine
-                .generate(Request::new(prompt, 1))
+                .generate(Request {
+                    common: true,
+                    ..Request::new(prompt, 1)
+                })
                 .map_err(|e| e.to_string())?
                 .collect()
                 .ok_or("the engine has stopped")?;
@@ -179,7 +182,7 @@ mod tests {
         };
         let codec = TekkenCodec::from_file(dir.join("tekken.json")).unwrap();
         let id = |name: &&str| codec.tokenizer().special_id(name);
-        let engine = || {
+        let engine = |separate| {
             let config = EngineConfig {
                 eos: codec.tokenizer().eos_id().into_iter().collect(),
                 max_held: 4,
@@ -194,6 +197,7 @@ mod tests {
                     grid: 4096,
                     slack: 8,
                 }),
+                separate_keys: separate,
                 ..EngineConfig::default()
             };
             let model = RefModel::load(&dir, WeightMode::Fp8).unwrap();
@@ -225,11 +229,14 @@ mod tests {
             chat(&system, None, "Without tools."),
             chat(half, Some(&tools), "Half of the text."),
         ];
-        let (cold, warm) = (engine(), engine());
+        let (cold, warm) = (engine(false), engine(false));
         let logged = std::cell::RefCell::new(Vec::new());
         read(&warm, &codec, std::slice::from_ref(&first), |l| {
             logged.borrow_mut().push(l.clone());
         });
+        // With separate keys it is there for every key.
+        let apart = engine(true);
+        read(&apart, &codec, std::slice::from_ref(&first), |_| {});
         let logged = logged.into_inner();
         assert_eq!(logged.len(), 1);
         assert_eq!(logged[0]["event"], "read_first", "{logged:?}");
@@ -252,11 +259,19 @@ mod tests {
                 let a = cold.generate(request()).unwrap().collect().unwrap();
                 let b = warm.generate(request()).unwrap().collect().unwrap();
                 assert_eq!(a.0, b.0, "prompt {n}, temperature {temperature}");
+                let keyed = Request {
+                    cache_key: Some(n as u64),
+                    ..request()
+                };
+                let c = apart.generate(keyed).unwrap().collect().unwrap();
+                assert_eq!(a.0, c.0, "prompt {n}, temperature {temperature}");
                 if temperature == 0.0 && n < 2 {
                     // All but the last group of four in front of the user's words.
                     let common = shared(&beginning, prompt);
                     let cached = b.1.cached_tokens as usize;
                     assert!(cached + 4 > common, "{cached} of {common} reused");
+                    let cached = c.1.cached_tokens as usize;
+                    assert!(cached + 4 > common, "{cached} of {common} reused by a key");
                     assert!(n > 0 || a.1.cached_tokens == 0, "the first cold read");
                 }
             }

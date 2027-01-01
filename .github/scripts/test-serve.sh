@@ -12,7 +12,7 @@ W="$(mktemp -d)"
 S="$W/scripts"
 cp -R "$ROOT/scripts" "$S"
 export HOME="$W/home"
-unset XDG_DATA_HOME XDG_CACHE_HOME MOE_HOST
+unset XDG_DATA_HOME XDG_CACHE_HOME MOE_HOST MOE_QUEUE_TIMEOUT_S
 M="$HOME/model"
 mkdir -p "$M"
 echo '{}' >"$M/params.json"
@@ -27,13 +27,15 @@ passed() {
   echo "PASSED $n: $*"
 }
 # An installation of this version that is none.
-for version in 0.2.0 0.2.5 0.2.6 0.3.0 0.3.1 0.3.10; do
+for version in 0.2.0 0.2.3 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2 0.3.10; do
   at="$W/$version/v"
   mkdir -p "$at/moe-kernel-cache-radeon-8060s/kernel-cache"
   ln -s v "$W/$version/current"
   cat >"$at/moe" <<EOF
 #!/bin/sh
 if [ "\$1" = --version ]; then echo "moe $version"; else echo "CALLED \$*"; fi
+[ -z "\$SEEN" ] || echo "\${MOE_QUEUE_TIMEOUT_S-none}" >"\$SEEN"
+case "\$* $version" in "serve --help "0.[12].* | "serve --help 0.3."[01]) ;; "serve --help "*) echo "      --disk-keep-free <BYTES>" ;; esac
 EOF
   chmod +x "$at/moe"
 done
@@ -50,7 +52,7 @@ call() {
   [ "$got" = "$want" ] || fail "status $got, expected $want: serve.sh $* $out $err"
 }
 # The options from the profile on, which is all that serve.sh decides.
-options() { [ "$out" = "MOE_HOST=127.0.0.1 $MOE_INSTALL_DIR/current/moe serve --model $M --device-profile $1" ] || fail "not $1: $out"; }
+options() { [ "$out" = "MOE_HOST=127.0.0.1 ${2:-}$MOE_INSTALL_DIR/current/moe serve --model $M --device-profile $1" ] || fail "not ${2:-}$1: $out"; }
 
 # What was there before must stay as it is, for every version: services name these files and options.
 file_of() { if [ "$1" = 0.2.5 ]; then echo radeon-8060s-all.json; else echo "radeon-8060s-all-$1.json"; fi; }
@@ -279,6 +281,47 @@ call 0 --print "$M" --accuracy close
 options "radeon-8060s $kernels --accuracy close"
 passed "--accuracy close keeps --pass-rule cost and --join-prompts, unless they are named or nothing is wanted"
 
+# From 0.3.2 on --accuracy close goes with one setting for kernels, prefill.even_rows, and serve.sh has a
+# file with it. Until serve.sh knows that version, a copy of it is told.
+before="$S"
+if ! grep -q '^"moe 0.3.2")' "$S/serve.sh"; then
+  S="$W/next"
+  cp -R "$before" "$S"
+  cp "$S/radeon-8060s-all-0.3.1.json" "$S/radeon-8060s-all-0.3.2.json"
+  awk '{ print } /^"moe 0.3.1"\)/ { gsub(/0[.]3[.]1/, "0.3.2"); print }' "$before/serve.sh" >"$S/serve.sh"
+fi
+use 0.3.2
+all="$S/$(file_of 0.3.2) $kernels"
+even="$S/radeon-8060s-close-0.3.2.json $kernels"
+call 0 --print "$M" --accuracy near
+options "$all --pass-rule cost --join-prompts 8 --copy-blocks --accuracy near"
+for close in "--accuracy close" "--users 4 --accuracy=close" "--accuracy=close --grow-context --users=2"; do
+  # shellcheck disable=SC2086 # several words on purpose
+  call 0 --print "$M" $close
+  options "$even --pass-rule cost --join-prompts 8 $close"
+done
+call 0 --unit "$M" --accuracy close
+grep -qF -- "\"--device-profile\" \"${even%% *}\"" <<<"$out" || fail "another profile in the service: $out"
+call 0 --switches-off --print "$M" --accuracy close
+options "radeon-8060s $kernels --accuracy close"
+call 0 --print "$M" --accuracy close --tuned
+options "radeon-8060s $kernels --accuracy close --tuned"
+for own in "" "--pass-rule=count --join-prompts=1" "--copy-blocks"; do
+  # shellcheck disable=SC2086 # several words on purpose
+  call 0 "$M" --accuracy close $own
+  [ "$(grep -cF "prefill.even_rows" <<<"$err")" = 1 ] || fail "no word about even_rows with $own: $err"
+  if grep -qF "no switch of this script" <<<"$err"; then fail "it says that nothing is on with $own: $err"; fi
+done
+mv "${even%% *}" "$W/away"
+call 1 --print "$M" --accuracy close
+grep -qF "is missing" <<<"$err" || fail "not that the file is missing: $err"
+mv "$W/away" "${even%% *}"
+S="$before"
+use 0.3.1
+call 0 "$M" --accuracy close
+if grep -qF even_rows <<<"$out$err"; then fail "0.3.1 refuses this setting: $out $err"; fi
+passed "--accuracy close reads prompts with even_rows from 0.3.2 on"
+
 # Calls that contradict themselves end here, before minutes of loading or as a service that never starts.
 refused() {
   local why="$1" mode
@@ -400,6 +443,227 @@ call 0 --help
 grep -qF -- "--probe-widths" <<<"$out" || fail "the help does not name --probe-widths"
 passed "--probe-widths is off, goes with --pass-rule cost only, and older versions are named"
 
+# --disk keeps conversations on disk with limits that fit the disk. How much is free there says a
+# stand-in, and so does the kind of the file system, where one is asked for.
+mkdir "$W/bin"
+cat >"$W/bin/df" <<'EOF'
+#!/bin/sh
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "/dev/a disk 9999999999 1 $FREE_KB 1% /"
+EOF
+cat >"$W/bin/stat" <<'EOF'
+#!/bin/sh
+echo "${FILE_SYSTEM:-ext2/ext3}"
+EOF
+if ! command -v flock >/dev/null; then
+  # shellcheck disable=SC2016 # for perl
+  printf '#!/bin/sh\nexec perl -e '"'"'open(F, "<&=", 9) or die; exit(flock(F, 6) ? 0 : 1)'"'"'\n' >"$W/bin/flock"
+fi
+chmod +x "$W/bin/"*
+export PATH="$W/bin:$PATH"
+gb=1048576 # in KB, as moe reads the G behind a number
+kept="$HOME/.local/share/moe-conversations"
+export FREE_KB=$((1000 * gb))
+use 0.3.1
+all="$S/$(file_of 0.3.1) $kernels"
+grown="--grow-context --max-context 262144"
+longer="MOE_QUEUE_TIMEOUT_S=3600 "
+call 0 --disk --print "$M"
+options "$all --pass-rule cost --join-prompts 8 $grown --disk-dir $kept --disk-bytes 100G --disk-bytes-per-day 200G" "$longer"
+[ -z "$err" ] || fail "--print says: $err"
+[ ! -e "$kept" ] || fail "--print made a directory"
+call 0 --disk "$M" --plan-only
+[ ! -e "$kept" ] || fail "--plan-only made a directory"
+# Half of what is free, and from the first version that can look itself, a rest that others may not take either.
+for free in "150 75 20" "60 30 15" "20 10 5"; do
+  read -r now most rest <<<"$free"
+  export FREE_KB=$((now * gb))
+  use 0.3.1
+  call 0 --disk --print "$M"
+  [[ "$out" = *" --disk-bytes ${most}G --disk-bytes-per-day 200G" ]] || fail "not $most of $now GB: $out"
+  use 0.3.10
+  call 0 --disk --print "$M"
+  [[ "$out" = *" --disk-bytes ${most}G --disk-bytes-per-day 200G --disk-keep-free ${rest}G" ]] || fail "not $rest GB to stay free: $out"
+done
+use 0.3.1
+passed "--disk takes at most 100 GB and at most half of what is free"
+
+# What is named wins.
+export FREE_KB=$((1000 * gb))
+own="--users 2 --grow-context --max-context=524288 --disk-dir $W/my/disk --disk-bytes=300G --disk-bytes-per-day 1T --disk-keep restarts"
+mkdir "$W/my"
+# shellcheck disable=SC2086 # several words on purpose
+call 0 --disk --print "$M" $own
+options "$all --pass-rule cost --join-prompts 8 $own" "$longer"
+for more in "--accuracy close" "--tuned"; do
+  # shellcheck disable=SC2086 # several words on purpose
+  call 0 --disk --print "$M" $more
+  [[ "$out" = *" $more $grown --disk-dir $kept --disk-bytes 100G --disk-bytes-per-day 200G" ]] || fail "another call with $more: $out"
+done
+call 0 --switches-off --disk --print "$M"
+options "radeon-8060s $kernels $grown --disk-dir $kept --disk-bytes 100G --disk-bytes-per-day 200G" "$longer"
+# Without --disk nothing of it is there, and whoever wrote the options by hand gets what was there before.
+call 0 --print "$M" --grow-context --disk-dir "$W/my/disk"
+options "$all --pass-rule cost --join-prompts 8 --grow-context --disk-dir $W/my/disk"
+call 0 "$M"
+if grep -q -e --disk <<<"$out$err"; then fail "a disk nobody asked for: $out $err"; fi
+passed "an option for the disk that is named wins, and without --disk nothing changes"
+
+# With long conversations a request can wait for many minutes, and the server gives it up after 60 seconds.
+# So --disk sets a longer time, unless there is one.
+export SEEN="$W/seen"
+waits() {
+  call 0 --disk --print "$M"
+  [[ "$out" = "MOE_HOST=127.0.0.1 MOE_QUEUE_TIMEOUT_S=$1 $MOE_INSTALL_DIR/"* ]] || fail "--print does not say $1 s: $out"
+  call 0 --disk --unit "$M"
+  [ "$(grep -e QUEUE_TIMEOUT <<<"$out")" = "Environment=MOE_QUEUE_TIMEOUT_S=$1" ] || fail "the service does not wait $1 s: $out"
+  call 0 --disk "$M"
+  [ "$(cat "$SEEN")" = "$1" ] || fail "the server waits $(cat "$SEEN") and not $1 s"
+  grep -qF "waits up to $1 seconds" <<<"$err" || fail "not said that it waits $1 s: $err"
+}
+waits 3600
+MOE_QUEUE_TIMEOUT_S="" waits 3600
+for own in 60 0 7200.5; do MOE_QUEUE_TIMEOUT_S=$own waits "$own"; done
+# What a service could not start with is said before it is written.
+for wrong in 1h "60 60" 86401 $'60\nExecStart=x'; do
+  MOE_QUEUE_TIMEOUT_S=$wrong call 2 --disk --unit "$M"
+  [ -z "$out" ] || fail "a service was written: $out"
+  grep -qF "MOE_QUEUE_TIMEOUT_S" <<<"$err" || fail "not the reason: $err"
+done
+# Without --disk all is as it was, also for who wrote the options by hand.
+for own in none 90; do
+  for more in "" "--grow-context --disk-dir $W/my/disk"; do
+    if [ "$own" = none ]; then unset MOE_QUEUE_TIMEOUT_S; else export MOE_QUEUE_TIMEOUT_S=$own; fi
+    for mode in --print --unit start; do
+      # shellcheck disable=SC2086 # several words on purpose
+      if [ "$mode" = start ]; then call 0 "$M" $more; else call 0 "$mode" "$M" $more; fi
+      if grep -q QUEUE_TIMEOUT <<<"$out$err"; then fail "$mode without --disk names the queue: $out $err"; fi
+    done
+    [ "$(cat "$SEEN")" = "$own" ] || fail "without --disk the server waits $(cat "$SEEN") and not $own"
+  done
+done
+unset MOE_QUEUE_TIMEOUT_S SEEN
+rmdir "$kept" # of the services
+passed "with --disk a request waits up to an hour for its turn, or as long as was set"
+
+# A start says where the conversations go, how many, and who can read them.
+call 0 --disk "$M"
+for word in "$kept" "at most 100 GB" "200 GB a day" "1000 GB are free" "only in memory" "never run on a device"; do
+  grep -qF -- "$word" <<<"$err" || fail "not said: $word: $err"
+done
+call 0 --disk "$M" --disk-keep=restarts
+grep -qF "whoever can read your files can read the conversations" <<<"$err" || fail "no word about the key: $err"
+if grep -qF "only in memory" <<<"$err"; then fail "the key is said to be only in memory: $err"; fi
+# Up to 0.3.1 a saved conversation goes on although the files of the model were exchanged. So --disk never
+# keeps them over a restart by itself, and who asks for it is told.
+swapped="exchange the files of the model"
+for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.10; do
+  use "$version"
+  for mode in --print --unit start; do
+    if [ "$mode" = start ]; then call 0 --disk "$M"; else call 0 --disk "$mode" "$M"; fi
+    if grep -q -e '--disk-keep[^-]' -e restarts <<<"$out"; then fail "$version keeps conversations over a restart, $mode: $out"; fi
+    if grep -qF "$swapped" <<<"$err"; then fail "a warning nobody needs, $version $mode: $err"; fi
+    if [ "$mode" = start ]; then call 0 --disk "$M" --disk-keep restarts; else call 0 --disk "$mode" "$M" --disk-keep=restarts; fi
+    want=1
+    [ "$version" != 0.3.10 ] || want=0
+    [ "$(grep -cF "$swapped" <<<"$err")" = "$want" ] || fail "not $want warnings about other weights, $version $mode: $err"
+  done
+done
+rmdir "$kept" # of the services
+use 0.3.1
+call 0 "$M" --grow-context
+[ "$(grep -cF -- "scripts/serve.sh --disk" <<<"$err")" = 1 ] || fail "no word about --disk: $err"
+for quiet in "--grow-context --disk-dir $W/my/disk" "--grow-context --plan-only" "--users 4"; do
+  # shellcheck disable=SC2086 # several words on purpose
+  call 0 "$M" $quiet
+  if grep -qF -- "scripts/serve.sh --disk" <<<"$err"; then fail "a hint nobody needs with $quiet: $err"; fi
+done
+passed "a start with --disk says where, how much and who can read it"
+
+# What cannot work ends here, before minutes of loading, and nothing is written or started.
+no_disk() {
+  local want="$1" why="$2" mode
+  shift 2
+  for mode in --print --unit start; do
+    if [ "$mode" = start ]; then call "$want" --disk "$@"; else call "$want" --disk "$mode" "$@"; fi
+    [ -z "$out" ] || fail "something was written or started: $out"
+    grep -qF -- "$why" <<<"$err" || fail "not the reason, $why: $err"
+  done
+}
+FREE_KB=$((19 * gb)) no_disk 1 "only 19 GB are free" "$M"
+[ ! -e "$kept" ] || fail "a directory was made on a full disk"
+FREE_KB=$((19 * gb)) call 0 --disk --print "$M" --disk-bytes 5G
+FREE_KB=unknown no_disk 1 "--disk-bytes" "$M"
+FILE_SYSTEM=tmpfs no_disk 1 "is in memory" "$M"
+mkdir "$W/my/open" "$W/my/shut"
+chmod 755 "$W/my/open"
+no_disk 1 "chmod 700" "$M" --disk-dir "$W/my/open"
+chmod 700 "$W/my/open"
+call 0 --disk --print "$M" --disk-dir "$W/my/open"
+echo >"$W/my/file"
+no_disk 1 "is not a directory" "$M" --disk-dir "$W/my/file"
+if [ "$(id -u)" != 0 ]; then
+  chmod 500 "$W/my/shut"
+  no_disk 1 "cannot write" "$M" --disk-dir "$W/my/shut"
+  no_disk 1 "cannot write" "$M" --disk-dir "$W/my/shut/new/one"
+  chmod 700 "$W/my/shut"
+fi
+no_disk 2 "has to begin with /" "$M" --disk-dir here
+no_disk 2 "--disk-dir is there twice" "$M" --disk-dir "$W/my/a" --disk-dir="$W/my/b"
+for old in 0.2.0 0.2.3; do
+  use "$old"
+  no_disk 1 "0.2.4 or newer" "$M"
+done
+use 0.3.1
+call 2 --disk --prepare "$M"
+call 2 "$M" --disk
+grep -qF -- "--disk has to come before" <<<"$err" || fail "not the reason: $err"
+passed "a full disk, one in memory, missing rights and versions with errors are refused before the start"
+
+# A service names the directory and does not start without it: if the disk is not mounted, the
+# conversations would fill the one below.
+strange="$W/my/a b%c"
+call 0 --disk --unit "$M" --disk-dir "$strange"
+grep -qxF "AssertPathIsDirectory=${strange//%/%%}" <<<"$out" || fail "the service starts without its disk: $out"
+[ -d "$strange" ] || fail "the directory was not made"
+case "$(ls -ld "$strange")" in drwx------*) ;; *) fail "others can read it: $(ls -ld "$strange")" ;; esac
+call 0 --unit "$M"
+if grep -q AssertPath <<<"$out"; then fail "a service without --disk changed: $out"; fi
+passed "a service with --disk does not start while its disk is missing"
+
+# --clear-disk removes what the server wrote, and nothing else.
+name="$(printf '0123456789abcdef%.0s' 1 2 3 4)"
+filled() {
+  mkdir -p "$1"
+  chmod 700 "$1"
+  for file in shelf.lock shelf.key written-today "p-$name" "s-$name" "h-$name" "p-$name.tmp" "p-${name}0" p-mine notes.txt; do echo x >"$1/$file"; done
+}
+filled "$kept"
+call 0 --clear-disk
+[ "$(cd "$kept" && echo *)" = "notes.txt p-${name}0 p-mine shelf.lock written-today" ] || fail "left or gone: $(ls "$kept")"
+filled "$W/my/disk"
+call 0 --clear-disk "$W/my/disk"
+[ ! -e "$W/my/disk/shelf.key" ] && [ -e "$W/my/disk/notes.txt" ] || fail "left or gone: $(ls "$W/my/disk")"
+call 0 --clear-disk "$W/my/disk"
+# Not while a server uses it.
+filled "$W/my/disk"
+exec 9<>"$W/my/disk/shelf.lock"
+flock -n 9
+exec 8>&9 9>&-
+call 1 --clear-disk "$W/my/disk"
+grep -qF "stop it first" <<<"$err" || fail "not the reason: $err"
+[ -e "$W/my/disk/shelf.key" ] || fail "it was cleared under a running server"
+exec 8>&-
+call 0 --clear-disk "$W/my/disk"
+call 0 --clear-disk "$W/my/none"
+[ ! -e "$W/my/none" ] || fail "--clear-disk made a directory"
+call 1 --clear-disk "$HOME"
+[ -f "$M/params.json" ] || fail "--clear-disk went through another directory"
+call 2 --clear-disk "$W/my/disk" more
+call 2 --clear-disk --print
+call 2 --clear-disk --disk "$W/my/disk"
+passed "--clear-disk removes the conversations and nothing else, and not under a running server"
+
 # The container has no script that chooses, so its file and the examples beside it have to say the
 # same as serve.sh would, for the version that install.sh puts into it. One option per line, sorted.
 use "$default"
@@ -407,16 +671,27 @@ for file in container/Containerfile container/compose.yaml container/README.md .
   images="$(grep -oE 'moe:[0-9]+[.][0-9]+[.][0-9]+' "$ROOT/$file" | sort -u)"
   [ "$images" = "moe:$default" ] || fail "$file names another image: $images"
 done
-grep -qx "COPY install.sh $(file_of "$default") /usr/local/share/moe/" "$ROOT/container/Containerfile" ||
+files="$(file_of "$default")"
+close="${files/-all-/-close-}"
+if [ "$close" != "$files" ] && [ -f "$S/$close" ]; then files="$files $close"; fi
+grep -qx "COPY install.sh $files /usr/local/share/moe/" "$ROOT/container/Containerfile" ||
   fail "the image does not get the switches of $default"
 of_serve() {
   # shellcheck disable=SC2086 # several words on purpose
-  if [ "$1" = --switches-off ]; then call 0 --switches-off --print "$M"; else call 0 --print "$M" $1; fi
+  case "$1" in --switches-off | --disk) call 0 "$1" --print "$M" ;; *) call 0 --print "$M" $1 ;; esac
   sed -e 's/^.* --device-profile /--device-profile /' -e "s# $kernels##" -e "s#$S/##" -e 's/ --/\n--/g' <<<"$out" | tr ' ' '=' | sort
 }
 of_yaml() { sed -n -E 's/^ *- (--[^ ]+)$/\1/p' | sed 's#/usr/local/share/moe/##' | grep -vE '^--(model|model-id|kernel-cache)=' | sort; }
 same() { [ "$2" = "$3" ] || fail "$1: the container has"$'\n'"$2"$'\n'"and serve.sh"$'\n'"$3"; }
 same compose.yaml "$(of_yaml <"$ROOT/container/compose.yaml")" "$(of_serve "")"
+# The limits can be set from outside there, and the directory is a mount.
+same disk.yaml "$(of_yaml <"$ROOT/container/disk.yaml" | sed -E 's/[$][{][A-Z_]+:-([^}]+)[}]/\1/')" \
+  "$(of_serve --disk | sed "s#^--disk-dir=.*#--disk-dir=/conversations/moe#")"
+call 0 --disk --print "$M"
+longer="$(sed -n 's/^.* MOE_QUEUE_TIMEOUT_S=\([0-9]*\) .*$/\1/p' <<<"$out")"
+# shellcheck disable=SC2016 # for compose
+grep -qxF "      MOE_QUEUE_TIMEOUT_S: \"\${MOE_QUEUE_TIMEOUT_S:-$longer}\"" "$ROOT/container/disk.yaml" ||
+  fail "a request waits another time in the container than the $longer s of serve.sh"
 examples=0
 while IFS= read -r like; do
   example="$(awk -v head="# like scripts/serve.sh $like" '$0 == head { on = 1; next } /^(#|```|$)/ { on = 0 } on' "$ROOT/container/README.md")"

@@ -46,21 +46,21 @@ layout(std430, set = 0, binding = 1) readonly buffer B1 { f16vec4 h[]; } A;
 layout(std430, set = 0, binding = 2) readonly buffer B2 { f16vec4 h[]; } B;
 layout(std430, set = 0, binding = 4) buffer B4 { float f[]; } OUT;
 #define CM(t, u) coopmat<t, gl_ScopeSubgroup, 16, 16, u>
-shared float sums[2 * 272];
+shared float sums[2 * 320];
 void main() {
     if (gl_SubgroupID == 0u) {
         CM(float16_t, gl_MatrixUseA) a;
         CM(float16_t, gl_MatrixUseB) b;
-        coopMatLoad(a, A.h, 1u, 6u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b, B.h, 2u, 5u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a, A.h, 2u, 6u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b, B.h, 4u, 10u, gl_CooperativeMatrixLayoutRowMajor);
         CM(float, gl_MatrixUseAccumulator) c = coopMatMulAdd(a, b, CM(float, gl_MatrixUseAccumulator)(0.5));
-        coopMatStore(c, sums, 0u, 17u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b, B.h, 2u, 5u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatStore(c, sums, 0u, 20u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b, B.h, 4u, 10u, gl_CooperativeMatrixLayoutColumnMajor);
         c = coopMatMulAdd(a, b, CM(float, gl_MatrixUseAccumulator)(0.0));
-        coopMatStore(c, sums, 272u, 17u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(c, sums, 320u, 20u, gl_CooperativeMatrixLayoutRowMajor);
     }
     barrier();
-    for (uint i = gl_LocalInvocationID.x; i < 544u; i += 64u) OUT.f[i] = sums[i];
+    for (uint i = gl_LocalInvocationID.x; i < 640u; i += 64u) OUT.f[i] = sums[i];
 }
 "#;
 
@@ -75,8 +75,9 @@ fn halves(v: &[f32]) -> Vec<u32> {
 }
 
 /// The smallest product with known numbers: whole numbers, so that every sum is exact, in rows
-/// that lie apart, loaded both ways round. Tells a driver whose instruction is wrong from kernels
-/// that use it wrongly. Made for any number of lanes.
+/// that lie apart (by multiples of 16 bytes, as Vulkan asks), loaded both ways round. Tells a
+/// driver whose instruction is wrong from kernels that use it wrongly. Made for any number of
+/// lanes.
 pub fn matrix_instruction(
     gpu: &mut Gpu,
     kernels: &mut Kernels,
@@ -95,8 +96,8 @@ pub fn matrix_instruction(
         }
         halves(&v)
     };
-    let (a, b) = (buffer(1, 4, 24), buffer(6, 8, 20));
-    let mut want = vec![0f32; 544];
+    let (a, b) = (buffer(1, 8, 24), buffer(6, 16, 40));
+    let mut want = vec![0f32; 640];
     for r in 0..16 {
         for c in 0..16 {
             let dot = |turned: bool| -> f32 {
@@ -106,15 +107,15 @@ pub fn matrix_instruction(
                 };
                 (0..16).map(|k| number(1, r, k) * b(k)).sum()
             };
-            want[r * 17 + c] = 0.5 + dot(false);
-            want[272 + r * 17 + c] = dot(true);
+            want[r * 20 + c] = 0.5 + dot(false);
+            want[320 + r * 20 + c] = dot(true);
         }
     }
     let id = format!("known-numbers-w{lanes}");
     let pipeline = f16::pipeline(gpu, kernels, &id, NUMBERS, lanes)?;
     let mut buffers: Vec<BufferId> = Vec::new();
     let got = (|| {
-        for words in [&a, &b, &vec![0], &vec![0; 544], &vec![0]] {
+        for words in [&a, &b, &vec![0], &vec![0; 640], &vec![0]] {
             let buffer = gpu.create_buffer(words.len() as u64 * 4)?;
             buffers.push(buffer);
             gpu.write_u32(buffer, 0, words)?;
@@ -135,15 +136,15 @@ pub fn matrix_instruction(
         let ran = program.run(gpu, &[1], 1, RunMode::Measured);
         program.free(gpu);
         ran?;
-        gpu.read_f32(buffers[3], 0, 544)
+        gpu.read_f32(buffers[3], 0, 640)
     })();
     for b in buffers {
         gpu.destroy_buffer(b);
     }
-    // Column 17 of the sums is not written.
+    // The last four columns of the sums are not written.
     let mut pairs = got?.into_iter().zip(want).enumerate();
     Ok(pairs
-        .find(|(i, (g, w))| i % 17 < 16 && g != w)
+        .find(|(i, (g, w))| i % 20 < 16 && g != w)
         .map(|(i, (g, w))| format!("{lanes} lanes, value {i}: {g} instead of {w}")))
 }
 

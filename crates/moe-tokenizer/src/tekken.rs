@@ -25,6 +25,10 @@ const KNOWN_VERSIONS: [(&str, u32); 7] = [
     ("v15", 15),
 ];
 
+/// Most special tokens a file may ask for. Published files have about a thousand; the table is
+/// filled up to the number in the file, whatever the file lists.
+const MAX_SPECIAL_TOKENS: u32 = 1 << 16;
+
 /// Special tokens of files up to format v7 that do not list their own.
 const LEGACY_SPECIAL_TOKENS: [&str; 20] = [
     "<unk>",
@@ -297,7 +301,9 @@ impl Tekken {
             .ok_or_else(|| invalid(format!("unknown tokenizer version {:?}", config.version)))?;
 
         let num_special = u32::try_from(config.default_num_special_tokens)
-            .map_err(|_| invalid("default_num_special_tokens is out of range".to_owned()))?;
+            .ok()
+            .filter(|&n| n <= MAX_SPECIAL_TOKENS)
+            .ok_or_else(|| invalid("default_num_special_tokens is out of range".to_owned()))?;
         let vocab_size = u32::try_from(config.default_vocab_size)
             .map_err(|_| invalid("default_vocab_size is out of range".to_owned()))?;
         let listed = vocab.offsets.len() - 1;

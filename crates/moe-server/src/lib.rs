@@ -14,10 +14,12 @@ pub mod api;
 pub mod codec;
 pub mod config;
 pub mod engine;
+mod messages;
 mod numbered;
 mod paced;
 pub mod pictures;
 mod server;
+pub mod shape;
 
 pub use api::ApiError;
 pub use codec::{ChatCodec, CodecError, OutputSplitter, TekkenCodec, ToyCodec};
@@ -28,3 +30,4 @@ pub use engine::{
     SamplingParams, TokenLogprob, ToyCounters, ToyEngine, ToyScript,
 };
 pub use server::{LogSink, Server};
+pub use shape::{MaskSource, OutputShape, OutputTokens, ShapeError, ToolShape};

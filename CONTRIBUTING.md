@@ -79,6 +79,12 @@ Without them these tests skip themselves, and cargo still counts them as passed:
 What that device cannot run is listed under
 [Not covered by the CI](docs/device-profile.md#not-covered-by-the-ci).
 
+The workflow `validation` runs the same tests under the Khronos validation layer. It fails for everything the layer
+says, except what [.github/validation-known.json](.github/validation-known.json) lists. If it is red, look at the step
+"Judge what the layer said": it names the kernels, the test and the message. Repair the cause. An entry in the list is
+right only if the layer is wrong, for example for two kernels that write different parts of one buffer. It names that
+one pair and says why. To look at it on your own machine, install the layer and set `MOE_VK_VALIDATION_LOG` to a file.
+
 New dependencies need a permissive license (MIT, Apache-2.0, BSD, ISC, Unicode, Zlib) and a reason. Machine-learning,
 tokenizer and model-format libraries are not accepted: writing that code is the point of the project. `deny.toml`
 checks both.

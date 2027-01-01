@@ -25,7 +25,7 @@ FORECAST_FILE = os.path.join("docs", "expected-speed.md")
 README_FILE = "README.md"
 OWN_ENGINE = "MoE "
 # The current release. A test compares it with the README and with the title of the forecast.
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 
 
 def esc(value):

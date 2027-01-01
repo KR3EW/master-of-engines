@@ -141,12 +141,18 @@ pub struct VkOptions {
     /// For a rehearsal of a start on a device opened for a walk: the table of accesses, from
     /// which stand-ins take the place of the listed modules.
     pub stand_ins: Option<&'static str>,
+    /// The list of the device profile, for a walk that does not read its modules
+    /// ([`crate::compile::Compiler::set_listed`]).
+    pub listed: Option<&'static str>,
     /// Largest context of a conversation (tokens).
     pub max_context: u32,
     /// Largest number of rows of one call of `forward`.
     pub max_pass_rows: u32,
     /// Largest number of open conversations.
     pub max_conversations: u32,
+    /// Conversations written at the same time, for the memory plan of a start with
+    /// [`VkOptions::grow`]: the warm-up has a long one for each.
+    pub users: u32,
     /// Largest number of checkpoints alive at the same time.
     pub max_checkpoints: u32,
     /// Tokens per page of the stores.
@@ -275,6 +281,7 @@ impl Default for VkOptions {
             record_sources: false,
             record_access: Default::default(),
             stand_ins: None,
+            listed: None,
             max_context: 8192,
             // Every conversation, every row of a pass and every checkpoint holds one slot of
             // GDP state, and all slots lie in one buffer (at most 4 GiB). With the full model
@@ -282,6 +289,7 @@ impl Default for VkOptions {
             // would not fit (`tests/tool_plan.rs` checks the defaults against the full shape).
             max_pass_rows: 64,
             max_conversations: 8,
+            users: 1,
             max_checkpoints: 8,
             page_tokens: 256,
             pages_per_buffer: 64,
@@ -769,14 +777,14 @@ struct MtpState {
     /// Programs of one draft step (hidden from the input or from the
     /// previous step).
     drafts: HashMap<bool, PassProgram>,
-    /// A chain that does not fit one submission: its depth and buffers.
-    chain_refused: Option<(usize, Vec<usize>)>,
+    /// Chains that do not fit one submission: depth, and the buffers they were recorded for.
+    chain_refused: HashMap<usize, Vec<usize>>,
     chain_enabled: bool,
     chains: HashMap<usize, draft_chain::Chain>,
-    /// Steps for several conversations by their most rows, and one that does not fit one
+    /// Steps for several conversations by their most rows, and those that do not fit one
     /// submission.
     groups: HashMap<u32, draft_group::Group>,
-    group_refused: Option<(u32, Vec<usize>)>,
+    group_refused: HashMap<u32, Vec<usize>>,
 }
 
 /// The MTP rows of a sub-pass.
@@ -882,6 +890,9 @@ pub struct VkBackend {
     mtp: Option<MtpState>,
     convs: HashMap<ConversationId, Conv>,
     pending: Option<Pending>,
+    /// Conversations with a row of which nobody knows whether it is in its page
+    /// ([`settle_copies`]). They can only be closed.
+    damaged: std::collections::HashSet<ConversationId>,
     released: Arc<Mutex<Vec<u32>>>,
     trace: Option<Trace>,
     opts: VkOptions,
@@ -913,6 +924,9 @@ pub struct VkBackend {
     /// Why the prefill path is off for this choice of kernels (a kernel
     /// generation it does not have), if it is.
     prefill_blocked: Option<String>,
+    /// Rows a commit computes again take the places it has just given back: they need no spare
+    /// pages, and refusing them would leave the conversation without rows it already has.
+    in_place: bool,
     /// GPU seconds per part since the start, and passes per row stage
     /// ([`VkOptions::gpu_timestamps`]).
     gpu_totals: BTreeMap<String, f64>,
@@ -997,6 +1011,8 @@ impl VkBackend {
                     kernels.compiler.pin_replay(keys)?;
                 }
             }
+        } else if let Some(list) = opts.listed {
+            kernels.compiler.set_listed(list)?;
         }
         let mut opts = opts;
         if opts.vision.as_ref().is_some_and(|v| v.matrix) {
@@ -1113,8 +1129,10 @@ impl VkBackend {
         opts: VkOptions,
     ) -> Result<VkBackend> {
         // The weights are there; again before the state and the working buffers, which are
-        // many and need page tables of their own.
-        gpu.wait_for_room(opts.load.reserve_bytes)?;
+        // many and need page tables of their own. The copies for prompts are there too.
+        let copies = model.prompt_copies.as_ref().map_or(0, |c| c.bytes(&gpu));
+        let more = opts.load.reserve_bytes.saturating_sub(copies);
+        gpu.wait_for_room(more, opts.load.host_margin)?;
         let cost = opts.cost;
         let mut opts = opts;
         if gpu.cache_walk().is_some() {
@@ -1129,6 +1147,7 @@ impl VkBackend {
         let (generations, slices) = check_tuning(&tuning, &model, opts.any_expert_generation)?;
         kernels.fast = tuning.fast_choice()?;
         kernels.set_fuse(kernels.fast.mul_add);
+        kernels.set_weight_stream(kernels.fast.weight_stream);
         kernels.compiler.set_even_rows(opts.prefill.even_rows);
         let prefill_blocked = prefill_block(&generations, model.expert_layout);
         if prefill_blocked.is_some() {
@@ -1414,11 +1433,11 @@ impl VkBackend {
                     head: None,
                     deferred: Vec::new(),
                     drafts: HashMap::new(),
-                    chain_refused: None,
+                    chain_refused: HashMap::new(),
                     chain_enabled: false,
                     chains: HashMap::new(),
                     groups: HashMap::new(),
-                    group_refused: None,
+                    group_refused: HashMap::new(),
                 })
             }
             _ => None,
@@ -1498,6 +1517,7 @@ impl VkBackend {
             mtp,
             convs: HashMap::new(),
             pending: None,
+            damaged: Default::default(),
             released: Arc::new(Mutex::new(Vec::new())),
             trace: None,
             opts,
@@ -1516,6 +1536,7 @@ impl VkBackend {
             tuning,
             generations,
             prefill_blocked,
+            in_place: false,
             gpu_totals: BTreeMap::new(),
             image_stage: None,
         };
@@ -1676,6 +1697,11 @@ impl VkBackend {
             None => serde_json::json!("same order as the write path"),
             Some(why) => serde_json::json!(format!("off: {why}")),
         };
+        let left = self.kernels.compiler.unstreamed();
+        if !left.is_empty() {
+            // `weight_loads = stream` with other switches: the listed kernels do not have both.
+            v["weight_loads_not_streamed"] = serde_json::json!(left);
+        }
         v
     }
 
@@ -1704,6 +1730,7 @@ impl VkBackend {
         for (_, p) in self.programs.drain() {
             p.free(&mut self.gpu)
         }
+        self.forget_refusals();
         if let Some(m) = self.mtp.as_mut() {
             for (_, chain) in m.chains.drain() {
                 chain.free(&mut self.gpu);
@@ -1711,7 +1738,6 @@ impl VkBackend {
             for (_, group) in m.groups.drain() {
                 group.free(&mut self.gpu);
             }
-            m.group_refused = None;
             for (_, p) in m.drafts.drain() {
                 p.free(&mut self.gpu)
             }
@@ -1763,6 +1789,8 @@ impl VkBackend {
                 "kernel tuning: commit the pending rows first".into(),
             ));
         }
+        // A pass that ran ahead was computed by the kernels that go.
+        self.discard()?;
         let (generations, slices) =
             check_tuning(&tuning, &self.model, self.opts.any_expert_generation)?;
         if generations != self.generations && !self.convs.is_empty() {
@@ -1783,18 +1811,23 @@ impl VkBackend {
         }
         // The draft block holds its products from the start.
         let held = match &self.mtp {
-            Some(m) if self.kernels.compiler.fuse() != fast.mul_add => {
+            Some(m)
+                if self.kernels.compiler.fuse() != fast.mul_add
+                    || self.kernels.compiler.weight_stream() != fast.weight_stream =>
+            {
                 Some(m.op.products(&mut self.gpu, &mut self.kernels)?)
             }
             _ => None,
         };
         self.kernels.set_fuse(fast.mul_add);
+        self.kernels.set_weight_stream(fast.weight_stream);
         for (_, p) in self.programs.drain() {
             p.free(&mut self.gpu);
         }
         self.kernels.fast = fast;
         self.select_tables_ahead();
         self.behind.clear(&mut self.gpu);
+        self.forget_refusals();
         if let Some(m) = self.mtp.as_mut() {
             for (_, chain) in m.chains.drain() {
                 chain.free(&mut self.gpu);
@@ -1802,7 +1835,6 @@ impl VkBackend {
             for (_, group) in m.groups.drain() {
                 group.free(&mut self.gpu);
             }
-            m.group_refused = None;
             for (_, p) in m.drafts.drain() {
                 p.free(&mut self.gpu);
             }
@@ -1873,6 +1905,15 @@ impl VkBackend {
     /// limit to every following run.
     pub fn set_submission_limits(&mut self, budget_s: f64, abort_s: f64) {
         self.gpu.set_limits(budget_s, abort_s);
+        self.forget_refusals();
+    }
+
+    /// Drafts that did not fit one submission are tried again.
+    fn forget_refusals(&mut self) {
+        if let Some(m) = self.mtp.as_mut() {
+            m.chain_refused.clear();
+            m.group_refused.clear();
+        }
     }
 
     /// The planning target of the submissions of prompts, in seconds, if it differs from that of
@@ -3068,7 +3109,7 @@ impl VkBackend {
                 &first,
                 (&prog.program, &counts, live),
                 &mut meanwhile,
-            )?,
+            ),
             _ if ready.is_some() => {
                 let r = ready.as_ref().ok_or_else(|| Error::Plan("draft".into()))?;
                 let behind = behind.ok_or_else(|| Error::Plan("missing draft".into()))?;
@@ -3078,7 +3119,7 @@ impl VkBackend {
                     self.behind.recorded(r),
                     (behind.program(), r.counts(), 1),
                     &mut meanwhile,
-                )?
+                )
             }
             _ => prog.program.run_meanwhile(
                 &mut self.gpu,
@@ -3086,8 +3127,18 @@ impl VkBackend {
                 live,
                 self.opts.mode,
                 &mut meanwhile,
-            )?,
+            ),
         };
+        // Also if the pass failed: its own rows may be in the slots of the copies by now.
+        let waiting = self.mtp.as_mut().map(|m| &mut m.deferred);
+        settle_copies(
+            &self.gpu,
+            stats.is_ok(),
+            &mut self.attn,
+            waiting,
+            &mut self.damaged,
+        );
+        let stats = stats?;
         if stage == 2 {
             match stats.seconds.as_slice() {
                 _ if ready.is_some() => {}
@@ -3123,13 +3174,9 @@ impl VkBackend {
             self.write_gpu_totals();
         }
         for (a, keys) in self.attn.iter_mut().zip(coarse_keys) {
-            a.deferred.clear();
             let sieved = a.op.sieved(&self.gpu, &mut a.store, keys)?;
             counters.indexer_bytes += sieved;
             counters.indexer_bytes_expected += sieved;
-        }
-        if let Some(m) = &mut self.mtp {
-            m.deferred.clear();
         }
         counters.add(&stats);
         counters.subpasses += 1;
@@ -3299,18 +3346,25 @@ impl VkBackend {
     /// pass.
     fn flush_commits(&mut self) -> Result<()> {
         let mut cmds = Vec::new();
-        for a in &mut self.attn {
+        for a in &self.attn {
             cmds.extend(a.store.copy_commands(&a.deferred));
-            a.deferred.clear();
         }
-        if let Some(m) = &mut self.mtp {
+        if let Some(m) = &self.mtp {
             cmds.extend(m.store.copy_commands(&m.deferred));
-            m.deferred.clear();
         }
-        if !cmds.is_empty() {
-            self.gpu.run_once(&[cmds])?;
+        if cmds.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let ran = self.gpu.run_once(&[cmds]);
+        let waiting = self.mtp.as_mut().map(|m| &mut m.deferred);
+        settle_copies(
+            &self.gpu,
+            ran.is_ok(),
+            &mut self.attn,
+            waiting,
+            &mut self.damaged,
+        );
+        ran.map(|_| ())
     }
 
     /// Discards the rows of the last call: provisional store rows are taken
@@ -3426,7 +3480,7 @@ impl VkBackend {
         if self.memory.is_some() && !write_idx.is_empty() {
             let ids: Vec<u64> = write_idx.iter().map(|&i| rows[i].conversation).collect();
             self.set_write_reach(&ids, write_idx.len());
-            if !self.have_pages(self.pages_for(write_idx.len() as u64))? {
+            if !self.have_pages(self.pages_for(write_idx.len() as u64))? && !self.in_place {
                 return Err(Error::NoRoom("a pass needs a new page".into()));
             }
         }
@@ -3915,6 +3969,18 @@ impl VkBackend {
                 self.pool.release(s);
             }
         }
+        let outer = std::mem::replace(&mut self.in_place, true);
+        let done = self.compute_again(recompute, again);
+        self.in_place = outer;
+        done
+    }
+
+    /// The rows of a commit whose recurrent state was not kept.
+    fn compute_again(
+        &mut self,
+        recompute: Vec<Recompute>,
+        again: Vec<(ConversationId, Vec<TokenId>, bool)>,
+    ) -> Result<()> {
         for r in recompute {
             self.prefill_recompute(r)?;
         }
@@ -4234,7 +4300,15 @@ impl VkBackend {
             counts[at..at + sc.len()].copy_from_slice(&sc);
             list_in_step = true;
         }
-        let stats = prog.program.run(&mut self.gpu, &counts, 1, mode)?;
+        let ran = prog.program.run(&mut self.gpu, &counts, 1, mode);
+        settle_copies(
+            &self.gpu,
+            ran.is_ok(),
+            &mut self.attn,
+            Some(&mut m.deferred),
+            &mut self.damaged,
+        );
+        let stats = ran?;
         self.last.add(&stats);
         if let Some((base, _)) = prog.timestamps.clone() {
             let ticks = self.gpu.read_timestamps(base, 2)?;
@@ -4255,10 +4329,6 @@ impl VkBackend {
                 .or_insert(0.0) += 1.0;
             write_gpu_totals(&self.opts, &self.gpu_totals);
         }
-        for a in &mut self.attn {
-            a.deferred.clear();
-        }
-        m.deferred.clear();
         let h = m.op.read(&self.gpu, MtpRegion::HiddenOut, 0)?;
         self.last.draft_steps += 1;
         let (choice, logits) = match list {
@@ -4340,6 +4410,14 @@ impl VkBackend {
             .and_then(|m| m.store.len(conversation))
             .ok_or_else(|| Error::Range("MTP store".into()))?;
         self.last = PassCounters::default();
+        if self.join && self.pair_expected && steps == 1 {
+            // The pass that may go with the draft is a row longer. What is recorded has to reach
+            // that far before anything is written for it; without room the draft goes alone.
+            match self.room_for_draft(conversation, 2) {
+                Ok(()) | Err(Error::NoRoom(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
         let mut draft = PickedDraft::default();
         let mut token = first_token;
         let mut result = Ok(());
@@ -4347,10 +4425,14 @@ impl VkBackend {
         // A picker that draws like the sampler with a key the device knows:
         // the head draws on the device with the same noise, and only token
         // and confidence come back.
-        let device_draw = picker
+        let target = picker.as_ref().and_then(|p| p.sampling(conversation));
+        let free = self.kernels.fast.draft_free;
+        let device_draw = target
             .as_ref()
-            .and_then(|p| p.sampling(conversation))
-            .filter(|(params, _)| draft_drawable(params));
+            .and_then(|(params, seed)| Some((draft_params(params, free)?, *seed)));
+        // A joined pass is drawn with the settings of its draft, so they have to be those of the
+        // request.
+        let same_draw = device_draw == target;
         if let Some((params, seed)) = &device_draw {
             let draws: Vec<_> = (0..steps)
                 .map(|k| sample_spec(params, *seed, (len + 1 + k) as Position))
@@ -4372,7 +4454,7 @@ impl VkBackend {
                         })
                 })
                 .collect();
-            let result = if self.join && steps == 1 && picker.is_some() {
+            let result = if self.join && steps == 1 && picker.is_some() && same_draw {
                 self.draft_and_pass(
                     conversation,
                     first_token,
@@ -4481,8 +4563,10 @@ impl VkBackend {
             token = pick.token;
         }
         if let Some(m) = &mut self.mtp {
-            // The last step's copy is dropped with the rows it would append.
-            m.deferred.clear();
+            // The last step's copy is dropped with the rows it would append. If no step ran,
+            // the rows of the last pass still wait here.
+            m.deferred
+                .retain(|c| c.conversation != conversation || c.position < before);
             m.store.truncate(conversation, before)?;
         }
         result.map(|_| draft)
@@ -4550,6 +4634,31 @@ fn commit_stages(
         }));
     }
     Ok((base, tab))
+}
+
+/// After a run whose first commands were the copies that waited. What was not handed over still
+/// waits. What ran is done with, also if the run failed later: a second copy would take what
+/// the run has written into the slots, perhaps the row of another conversation. Where nobody
+/// knows whether it ran, the conversation it belongs to is not used any more.
+fn settle_copies(
+    gpu: &Gpu,
+    ok: bool,
+    attn: &mut [AttnLayer],
+    mtp: Option<&mut Vec<CommitCopy>>,
+    damaged: &mut std::collections::HashSet<ConversationId>,
+) {
+    use crate::device::Front;
+    // A walk hands nothing over and succeeds.
+    let front = if ok { Front::Done } else { gpu.front() };
+    if front == Front::Kept {
+        return;
+    }
+    for copies in attn.iter_mut().map(|a| &mut a.deferred).chain(mtp) {
+        if front == Front::Unsure {
+            damaged.extend(copies.iter().map(|c| c.conversation));
+        }
+        copies.clear();
+    }
 }
 
 /// Writes the commit table of one store and its counts.
@@ -4755,13 +4864,14 @@ impl Backend for VkBackend {
     }
 
     fn close(&mut self, conversation: ConversationId) -> Result<()> {
-        self.check_idle(conversation)?;
+        self.check_unread(conversation)?;
         self.discard()?;
         self.flush_commits()?;
         let c = self
             .convs
             .remove(&conversation)
             .ok_or_else(|| Error::Range(format!("no conversation {conversation}")))?;
+        self.damaged.remove(&conversation);
         self.draft_lists.remove(&conversation);
         self.pool.release(c.slot);
         for a in &mut self.attn {
@@ -5371,11 +5481,15 @@ impl Backend for VkBackend {
     }
 
     fn tokens_left(&self) -> u64 {
-        VkBackend::tokens_left(self, false)
+        VkBackend::tokens_left(self, None)
     }
 
     fn tokens_left_reading(&self) -> u64 {
-        VkBackend::tokens_left(self, true)
+        VkBackend::tokens_left(self, Some(0))
+    }
+
+    fn tokens_left_to_read(&self, end: u64) -> u64 {
+        VkBackend::tokens_left(self, Some(end))
     }
 
     fn make_room(&mut self, tokens: u64) -> Result<bool> {
@@ -5390,7 +5504,7 @@ impl Backend for VkBackend {
             && self.prefill_busy.is_empty()
             && self.prefill_blocked.is_none()
             && (self.memory.is_none() || self.prefill.is_some());
-        Ok(open && self.have_room(rows as u64)?)
+        Ok(open && self.have_room(rows as u64)? && self.chain_has_buffers(rows))
     }
 
     fn tend_memory(&mut self, idle: bool) -> Result<bool> {
@@ -5688,7 +5802,8 @@ const MOST_STATES: u32 = 1024;
 /// the model description and the options before anything is allocated:
 /// the GDP state pool, the key/value and indexer stores filled to
 /// `max_context` for every conversation, and an allowance for work, head
-/// and expert buffers.
+/// and expert buffers. With growing memory: what a start takes until its
+/// warm-up is over; conversations come on top as they grow.
 pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str, u64)> {
     let gdp = crate::gdp::GdpShape {
         heads: desc.gdp.heads as u32,
@@ -5699,11 +5814,14 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
     };
     let gdp_layers = desc.count(moe_core::desc::SublayerKind::Gdp) as u64;
     let slots = if opts.grow.is_some() {
-        // Two groups of eight to begin with; the rest follows the need.
-        16
+        u64::from(memory::first_states(opts))
     } else {
         u64::from(state_slots(opts))
     };
+    // Every start goes through the kernels of the longest context, with its buffers.
+    let longest = (opts.grow.as_ref())
+        .and_then(|g| g.classes.last().copied())
+        .unwrap_or(opts.max_context);
     let pool = slots * gdp_layers.max(1) * u64::from(gdp.layer_words()) * 4;
     let stores =
         desc.count(moe_core::desc::SublayerKind::Attention) as u64 + u64::from(desc.mtp.is_some());
@@ -5730,14 +5848,23 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
     };
     let d = desc.dim as u64;
     let stage = if opts.reuse { image::STAGE_BYTES } else { 0 };
-    let other = (512u64 << 20) + stage;
+    // The scores of the write path follow the longest context; short ones are in the allowance.
+    let scores = if opts.grow.is_some() {
+        stores * u64::from(MAX_STAGE) * u64::from(longest) * 4
+    } else {
+        0
+    };
+    let other = (512u64 << 20) + stage + scores;
     let head = u64::from(MAX_STAGE) * desc.vocab as u64 * 4 * 4 + d * 4 * 64;
     let mut parts = vec![
         ("gdp_state_pool", pool),
         ("kv_and_indexer_stores", kv + copies),
         ("head_buffers", head),
         ("work_and_other", other),
-        ("prefill_buffers", prefill_glue::prefill_bytes(desc, opts)),
+        (
+            "prefill_buffers",
+            prefill_glue::prefill_bytes(desc, opts, longest),
+        ),
         (
             "draft_panel",
             opts.kernels
@@ -5765,10 +5892,22 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
     parts
 }
 
-/// Keep the draft path unchanged: using a short list instead of the full
-/// draft head can change the proposal, even for a greedy draw.
-fn draft_drawable(params: &moe_sample::SamplerParams) -> bool {
-    params.top_p >= 1.0 && params.logit_bias.is_empty()
+/// What the device draws a draft with; `None`: the host draws it from the logits.
+/// A draft is only a proposal, so with `free` it may leave out the nucleus filter, which the
+/// draft head has no kernel for. Without, the proposals stay as they are: a short list instead
+/// of the full draft head can change them, even for a greedy draw.
+fn draft_params(
+    params: &moe_sample::SamplerParams,
+    free: bool,
+) -> Option<moe_sample::SamplerParams> {
+    if !params.logit_bias.is_empty() {
+        return None;
+    }
+    let mut draft = params.clone();
+    if params.top_p < 1.0 && free && params.validate().is_ok() {
+        draft.top_p = 1.0;
+    }
+    (draft.top_p >= 1.0).then_some(draft)
 }
 
 /// The target head chooses a greedy maximum before applying any filters.
@@ -5841,7 +5980,7 @@ pub fn matrix_ref(m: MatRef, plan: RowPlan) -> MatrixRef {
 
 #[cfg(test)]
 mod draw_tests {
-    use super::device_drawable;
+    use super::{device_drawable, draft_params};
     use moe_sample::SamplerParams;
 
     #[test]
@@ -5855,7 +5994,7 @@ mod draw_tests {
         for mass in [0.9, f32::MIN_POSITIVE, 1.0] {
             p.top_p = mass;
             assert!(device_drawable(&p), "top_p={mass}");
-            assert_eq!(super::draft_drawable(&p), mass == 1.0);
+            assert_eq!(draft_params(&p, false).is_some(), mass == 1.0);
             // Greedy ties use the lower token id, before any filter.
             let pick = moe_sample::sample(&[0.0, 2.0, 2.0], &p, 4, 17).unwrap();
             assert_eq!(pick.token, 1);
@@ -5873,5 +6012,34 @@ mod draw_tests {
         p.min_p = 0.1;
         p.logit_bias.push((1, f32::NEG_INFINITY));
         assert!(!device_drawable(&p));
+    }
+
+    #[test]
+    fn a_free_draft_leaves_out_the_nucleus_and_nothing_else() {
+        let p = SamplerParams {
+            temperature: 0.7,
+            top_k: 17,
+            top_p: 0.9,
+            min_p: 0.1,
+            logit_bias: Vec::new(),
+        };
+        assert_eq!(draft_params(&p, false), None);
+        let whole = SamplerParams {
+            top_p: 1.0,
+            ..p.clone()
+        };
+        assert_eq!(draft_params(&p, true), Some(whole.clone()));
+        // Without a nucleus nothing changes.
+        for free in [false, true] {
+            assert_eq!(draft_params(&whole, free), Some(whole.clone()));
+        }
+        // A forbidden token is not proposed, and what the sampler refuses stays with it.
+        let mut banned = p.clone();
+        banned.logit_bias.push((1, f32::NEG_INFINITY));
+        assert_eq!(draft_params(&banned, true), None);
+        for top_p in [0.0, -0.5, f32::NAN] {
+            let wrong = SamplerParams { top_p, ..p.clone() };
+            assert_eq!(draft_params(&wrong, true), None);
+        }
     }
 }

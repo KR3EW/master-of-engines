@@ -17,8 +17,7 @@ use tokio::sync::mpsc;
 /// need a capability the engine does not report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Capabilities {
-    /// The engine can mask tokens so that the output follows a JSON grammar
-    /// ([`Grammar`]). Without it `response_format` other than `text` is
+    /// The engine can draw the output under a token mask ([`GenerateRequest::mask`]). Without it `response_format` other than `text` is
     /// rejected instead of answered with possibly invalid JSON.
     pub grammar: bool,
     /// The engine can report log probabilities of the generated tokens.
@@ -110,7 +109,7 @@ pub struct SamplingParams {
 /// [`Capabilities::grammar`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Grammar {
-    /// Any JSON object or array.
+    /// Any JSON object.
     JsonObject,
     /// JSON that follows this JSON Schema (JSON text of an object).
     JsonSchema(String),
@@ -135,6 +134,12 @@ pub struct GenerateRequest {
     pub logprobs: Option<u32>,
     /// Output grammar, if the request asked for one.
     pub grammar: Option<Grammar>,
+    /// The tokens the output may consist of: the mask for `grammar`, a forced tool call or
+    /// strict tool arguments. An engine that cannot keep to it must refuse the request; only
+    /// sent to engines that report [`Capabilities::grammar`]. It covers the whole output,
+    /// reasoning and control tokens included; the end-of-sequence token is allowed where the
+    /// mask may end.
+    pub mask: Option<moe_sample::OutputMask>,
     /// The output the client predicted (request field `prediction`), as
     /// tokens. An engine may use it as a draft source; it must not change the
     /// output. Empty if the request had none.
@@ -143,6 +148,10 @@ pub struct GenerateRequest {
     /// this request without their line numbers ([`crate::Config::copy_numbered`]). For copied
     /// drafts only, each text for itself; they must not change the output. Usually empty.
     pub copy_texts: Vec<Vec<u32>>,
+    /// The token the answer most likely begins with ([`crate::ChatCodec::opening`],
+    /// [`crate::Config::expect_reasoning`]). An engine may check it as a draft; it must not
+    /// change the output.
+    pub opening: Option<u32>,
     /// Request field `draft`: whether to compute draft rows for this request; `None` leaves
     /// it to the engine. It must not change the output.
     pub draft: Option<bool>,

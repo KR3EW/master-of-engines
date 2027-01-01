@@ -174,6 +174,12 @@ impl Engine {
     where
         B: Backend + Send + 'static,
     {
+        if config.separate_keys && config.pictures {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "separate_keys does not go with pictures: their vectors are shared",
+            ));
+        }
         let vocab = backend.desc().vocab;
         let picture_shape = match backend.pictures() {
             Some(encoder) if config.pictures => {
@@ -341,6 +347,11 @@ impl Engine {
             .sampler
             .validate()
             .map_err(|e| SubmitError::Invalid(e.to_string()))?;
+        if request.mask.is_some() && self.config.eos.is_empty() {
+            return Err(SubmitError::Invalid(
+                "a masked output needs an end token, the engine knows none".to_owned(),
+            ));
+        }
         let context = self.config.context_length as usize;
         if request.prompt.len() >= context {
             return Err(SubmitError::Invalid(format!(

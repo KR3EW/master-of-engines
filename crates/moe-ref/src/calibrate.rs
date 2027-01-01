@@ -9,9 +9,10 @@ use std::sync::Arc;
 
 use moe_core::{ModelDesc, TokenId};
 use moe_format::{MistralCheckpoint, WeightView};
+use moe_pack::sources::tensor_digest;
 use moe_pack::{
-    Feedback, PackFormat, PackOptions, PackOutcome, Planes, Recipe, ScaleSearch, feedback,
-    pack_checkpoint_with, recipe_format,
+    Digest, Feedback, PackFormat, PackOptions, PackOutcome, Planes, Ready, Recipe, ScaleSearch,
+    feedback, pack_checkpoint_with, recipe_format,
 };
 
 use crate::Result;
@@ -29,8 +30,8 @@ pub struct Calibrator<'a> {
     checkpoint: &'a MistralCheckpoint,
     recipe: &'a Recipe,
     recent: Vec<(u8, Arc<Feedback>)>,
-    /// What is packed so far, by the name of the tensor.
-    pub planes: BTreeMap<String, Planes>,
+    /// What is packed so far, by the name of the tensor, with the checksum of its source.
+    pub planes: BTreeMap<String, (Planes, Digest)>,
 }
 
 impl<'a> Calibrator<'a> {
@@ -67,7 +68,9 @@ impl<'a> Calibrator<'a> {
             }
         };
         let planes = feedback::pack_values(&values, view.shape(), format, &own)?;
-        self.planes.insert(view.name().to_owned(), planes);
+        // Now, while the bytes are in memory: by the end they would have to be read again.
+        let source = tensor_digest(view);
+        self.planes.insert(view.name().to_owned(), (planes, source));
         Ok(values)
     }
 }
@@ -129,7 +132,11 @@ pub fn pack_with_texts(
         ..PackOptions::default()
     };
     let made = pack_checkpoint_with(checkpoint, recipe, out, &options, &|name| {
-        calibrator.planes.get(name)
+        let (planes, source) = calibrator.planes.get(name)?;
+        Some(Ready {
+            planes,
+            source: *source,
+        })
     })?;
     Ok((made, states))
 }

@@ -171,9 +171,6 @@ impl VkBackend {
     /// submission holds it. The scores over a very long context do not
     /// leave room for that; the steps then run one by one.
     pub(super) fn chain_fits(&mut self, id: u64, depth: usize) -> Result<bool> {
-        if self.memory.is_none() {
-            return Ok(true);
-        }
         self.room_for_draft(id, depth)?;
         let now = self.stores_buffers();
         let Some(m) = self.mtp.as_mut() else {
@@ -182,7 +179,7 @@ impl VkBackend {
         if m.chains.get(&depth).is_some_and(|p| p.buffers == now) {
             return Ok(true);
         }
-        if m.chain_refused.as_ref() == Some(&(depth, now.clone())) {
+        if m.chain_refused.get(&depth) == Some(&now) {
             return Ok(false);
         }
         if let Some(old) = m.chains.remove(&depth) {
@@ -198,7 +195,7 @@ impl VkBackend {
             }
             Err(Error::Plan(why)) if why == TOO_LONG => {
                 if let Some(m) = self.mtp.as_mut() {
-                    m.chain_refused = Some((depth, now));
+                    m.chain_refused.insert(depth, now);
                 }
                 Ok(false)
             }
@@ -447,9 +444,11 @@ impl VkBackend {
         Ok(())
     }
 
-    /// Whether the pass of two rows behind a draft of one step can go with it.
-    fn can_join(&self, options: &PassOptions) -> bool {
+    /// Whether the pass of two rows behind a draft of one step can go with it. `end`: the tokens
+    /// it reaches.
+    fn can_join(&self, options: &PassOptions, end: u64) -> bool {
         self.join
+            && self.proven().is_none_or(|proven| end <= proven)
             && self.pair_expected
             && options.mtp_context
             && self.trace.is_none()
@@ -483,7 +482,8 @@ impl VkBackend {
         let options = PassOptions { mtp_context: true };
         let start = Instant::now();
         self.ensure_program(2, false)?;
-        if draws.len() != 1 || !self.can_join(&options) {
+        let end = self.conv(id)?.tokens.len() as u64 + 2;
+        if draws.len() != 1 || !self.can_join(&options, end) {
             let out = self.run_chain(id, token, hidden, draws, picked);
             self.chain_alone_s = Some(start.elapsed().as_secs_f64());
             self.joined_in_row = 0;
@@ -538,18 +538,26 @@ impl VkBackend {
         let specs = vec![next(len + 1), next(len + 2)];
         self.joint = Some(counts);
         let pass = self.forward_impl(&rows, &options, &specs);
-        if self.joint.take().is_some() {
-            // Not submitted: the commits still wait.
+        let kept = self.joint.take().is_some();
+        if kept {
+            self.gpu.not_begun();
+        }
+        if kept || pass.is_err() {
+            // The commits that waited wait on, unless they were handed over.
             for (a, w) in self.attn.iter_mut().zip(waiting) {
                 a.deferred = w;
             }
             if let (Some(m), Some(w)) = (&mut self.mtp, waiting_mtp) {
                 m.deferred = w;
             }
-            let e = pass
-                .err()
-                .unwrap_or_else(|| Error::Plan("the joined pass did not run".into()));
-            return self.apart(&e, id, token, hidden, draws, picked);
+            let copies = self.mtp.as_mut().map(|m| &mut m.deferred);
+            settle_copies(&self.gpu, false, &mut self.attn, copies, &mut self.damaged);
+            if self.gpu.front() == crate::device::Front::Kept {
+                let e = pass
+                    .err()
+                    .unwrap_or_else(|| Error::Plan("the joined pass did not run".into()));
+                return self.apart(&e, id, token, hidden, draws, picked);
+            }
         }
         let pass = pass?;
         let counters = std::mem::take(&mut self.last);
@@ -618,6 +626,12 @@ impl VkBackend {
         Ok(Some(a.pass))
     }
 
+    /// Recurrent states a pass that ran ahead holds.
+    pub(super) fn states_ahead(&self) -> u32 {
+        let slots = self.ahead.iter().flat_map(|a| &a.pending.slots);
+        slots.filter(|s| **s != NO_SLOT).count() as u32
+    }
+
     /// Passes that ran in one submission with their draft, and those computed for nothing.
     pub fn joined_passes(&self) -> (u64, u64) {
         (self.joined_passes, self.joined_missed)
@@ -654,13 +668,16 @@ impl VkBackend {
                     ahead.behind_draft(id, depth as u32);
                 }
             },
-        )?;
-        for a in &mut self.attn {
-            a.deferred.clear();
-        }
-        if let Some(m) = &mut self.mtp {
-            m.deferred.clear();
-        }
+        );
+        let waiting = self.mtp.as_mut().map(|m| &mut m.deferred);
+        settle_copies(
+            &self.gpu,
+            stats.is_ok(),
+            &mut self.attn,
+            waiting,
+            &mut self.damaged,
+        );
+        let stats = stats?;
         self.last.add(&stats);
         self.chain_took(depth, &stats.seconds);
         let out = self.read_chain(id, depth, picked)?;

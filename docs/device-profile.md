@@ -138,9 +138,25 @@ Three more switches with the same output either way; the preset has the second:
   of waiting for each row, in the products with 5 and 6 bits of the shared experts, the dense layers and the
   attention in passes of three rows. The other kernels already load early enough, those of `mul_add` too. The bits
   are the same.
+- `write.fast.weight_loads` = `stream` tells the driver that the weights a pass loads are not needed again soon. What
+  becomes of it depends on the driver. Mesa 26.3.2, which the profile asks for, and 26.3.3 pass it on to the two inner
+  caches of the GPU only (GL1 and L2); in the 32 MB memory-side cache the weights can still take the place of other data.
+  Mesa's development branch includes that cache since December 2026; no release did when this was written. So a
+  measurement with 26.3.2 says something about the inner caches and nothing about the large one. The hint stands in the
+  load instructions of the products, the experts, the output matrix and the draft head. Nothing else changes and the
+  bits are the same.
+  It can also be slower, where a pass reads the same weights in more than one step. The kernels in this form are those of
+  the preset with `--accuracy fast` and the screened head. With other weights, or with switches that change a product, such
+  as `mul_add`, the kernels that have no such form run as they are; `kernels.weight_loads_not_streamed` in the memory plan
+  names them, some of which are made and never run. Not with `--accuracy close`. Off by default, not measured on a device yet.
 - `write.fast.head_scan` = `copy` and `write.fast.attn_uniform` = `cast` load what all lanes of a
   wave read once instead of once per lane. The bits are the same.
 - `write.fast.head_rank` = `free` lets the [screened output matrix](#screening-the-output-matrix) serve `top_k` and `top_p`.
+- `write.fast.draft_filter` = `free` draws the drafts of requests with `top_p` below 1 without that filter. They then
+  use the short list on the GPU like all other drafts, instead of the whole draft head and a draw on the CPU. The pass that
+  checks a draft keeps `top_p`, so no token of an answer changes; drafts may be refused a little more often. Requests with
+  `logit_bias` stay as they are. With `join` and with `ahead` = `draft` these drafts run by themselves. No new kernel. Off by
+  default, not measured on a device yet.
 - `write.fast.index_sieve` = `coarse` makes writing in long conversations read less: see
   [the index of long conversations](#the-index-of-long-conversations).
 - `write.fast.host_read` = `lean` in a profile reads the hidden states of a pass from a
@@ -246,6 +262,16 @@ another order, so the last bits of a prompt can differ from those without the sw
 processor, over 3,240 positions, the divergence from the exact weights did not grow. No speed is
 measured.
 
+`prefill.small_experts_rows` (768 or 3072; 0, the default, is off) does the same only in chunks of at
+most this many rows. A chunk is what is read in one piece: a short prompt, the new part of a long
+conversation, or the rest of a long prompt. Two prompts read together count together. Longer chunks
+keep the experts they have without it, so it goes together with `expert_space`, which then applies to
+them alone. It does not go together with `small_experts` or `compact_experts`. It needs no more memory
+and no kernel that the two forms do not have. The warm-up reads one more prompt of this length per
+round. The rows of a chunk up to the limit round as with `small_experts`, those of a longer one do not
+change. Saved conversations go on only with the same limit. `pdense_live` needs no such limit: it
+already looks at the rows of each chunk. No speed is measured.
+
 `prefill.half_gdp` and `prefill.half_streams`, off by default, store as FP16 what one kernel of the
 prompt path leaves in memory for the next: the first the input projections of a GDP layer and what its
 preparation writes over them, the second the residual streams and the outputs added to them. Half the
@@ -266,7 +292,7 @@ No speed is measured.
 `prefill.expert_space` leaves 384 spare values between the packed inner rows of the experts, which
 otherwise lie 8 KiB apart and compete for the same places of the cache. It needs `h128v`, takes no
 more memory and keeps every output bit. It is off by default and does not go together with
-`small_experts`.
+`small_experts`; with `small_experts_rows` it applies to the longer chunks.
 
 `prefill.compact_experts` makes the buffer between the two expert products as large as the packed
 inner rows in it. It is sized for unpacked rows otherwise, and half of it is never written, or
@@ -276,7 +302,7 @@ The extra room can let the default `fast` fit instead of `plain`, or a requested
 fit instead of falling back to `fast`. That can change answers, sometimes only after the next restart
 when the packed weights are ready. Compare with `--accuracy plain` on both sides and check the
 weight recipe in the startup log. `--plan-only` checks a memory budget, not output equality.
-It needs `h128v`, is off by default and cannot be used with `small_experts` or an audit.
+It needs `h128v`, is off by default and cannot be used with `small_experts`, `small_experts_rows` or an audit.
 Restart to change it or, while it is on, to change `expert_space`. Neither output equality nor
 speed has been tested on a device.
 
@@ -309,6 +335,15 @@ All three are off by default: they are counted in machine code, not measured.
 products of the prompt path stage in workgroup memory. Vulkan asks for a multiple of 16 bytes there
 (VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986). No output bit depends on it. It is off by
 default because its speed is not measured yet: more rows start in the same bank of that memory.
+Without it 30 of the 31 kernels with matrix instructions that the built-in profile uses to read prompts
+break the rule. A driver may then compute something else without an error; RADV of Mesa 26.3.2,
+the only one the profile accepts, loads at most 8 bytes at once from that memory, and the kernels compared on the device gave
+the right bits. Not all of the 30 were. The switch costs at
+most 3 KB of workgroup memory per kernel, no buffer and no reads. By a calculation reading prompts takes up to
+about 12 % longer, or no longer at all. With `dense_blocks` up to half of that goes away. It is the only switch of
+`prefill` that goes with `--accuracy close`, so there it costs the most; `scripts/serve.sh --accuracy close` turns it on
+from 0.3.2 on, and `--switches-off` leaves it out. Without a profile, `--prefill-even-rows` does the
+same for `--prefill-rounding device-f16`. Generating text uses no matrix instructions.
 
 The planner learns the rates of the device from what ran. Copies and fills alone teach
 nothing, and a slow submission with a short estimate counts only when a second one
@@ -431,6 +466,12 @@ machine, that no command of any setting reads what another one wrote without a b
 between. A module without a line there is an error once the check is asked for
 (`MOE_VK_CHECK_BARRIERS=1`), and a test takes single barriers away and expects to be told.
 
+A fourth table, [radeon-8060s.rows](../crates/moe-cli/src/radeon-8060s.rows), says for each module
+with matrix instructions whether the rows it loads and stores lie a multiple of 16 bytes apart, also taken from the
+SPIR-V, and which push constants have to be multiples of four for that. `moe kernels` compares them with
+every dispatch of every setting, and refuses a setting with `even_rows` that still uses a kernel with odd distances.
+A test fails if a listed kernel with odd distances has no twin for `even_rows`.
+
 CI generates the sources again and fails if a module has no origin, if its source has
 changed, or if the list and the generated kernels are not the same. CI checks the sources,
 not yet the translated bytes.
@@ -456,7 +497,7 @@ packages of Homebrew (2026.5) and Fedora 44 (2026.1). The workflow
 [kernel-rebuild](../.github/workflows/kernel-rebuild.yml) repeats it once a month.
 
 For maintainers: after a change of the kernels `kernel_cache.py record` writes the first two
-tables, `moe kernels --modules DIR` the third (`access.txt` in its output), and
+tables, `moe kernels --modules DIR` the other two (`access.txt` and `rows.txt` in its output), and
 `kernel_cache.py pack` makes the archive. `pack` translates every module again and stops
 at the first difference.
 
@@ -488,7 +529,7 @@ first start, which takes as long as any start without the file; later starts rea
 The routed experts are not in it. The file belongs to one checkpoint, one recipe and one version of
 the codec, and its checksums are compared at every start: a damaged file is made anew, and where
 none can be written the model loads as without the option. Files of other checkpoints or versions
-are removed, the one used longest ago first, while all together take more than 8 GB. Nothing else
+are removed, the one used longest ago first, while all together take more than 11 GB, and the log names each. That is room for `fast`, `near` and `close` together. Nothing else
 in the directory is touched. In `startup`, `pack_s` is the time for this file, and `expert_wait_s`
 the time the upload waited for the next experts.
 
@@ -529,7 +570,13 @@ default.
   conversations may be without waiting. The log has `ready` and `proof` events.
 - Until the last round is over, one place more than there are users is kept free among the
   finished conversations. Without that room the server opens after the whole warm-up, and the
-  log says so. Not with `--grow-context`.
+  log says so.
+- **With `--grow-context` only `--open-at 24576` goes.** Up to there the warm-up before the server opens is
+  the same as without the option, write passes and drafts included. What comes later are the prompts for the
+  longer sizes of the buffers for reading (131,072 tokens and the full context), three rounds as well. The
+  memory for them is kept free of conversations until then. If other programs take it, finished
+  conversations go first; if that is not enough, an idle server tries again, and a request that needs more
+  than 24,576 tokens ends with an error that says so. The others go on.
 
 With `awake`, as in the profile, one core of the processor wakes for `awake_us` microseconds
 every `every_us` while the GPU computes. With an idle processor the
@@ -596,12 +643,13 @@ without it. Rows whose list becomes too long use the full matrix.
   matrix on the device. A damaged file is made again in the same way.
 - **If it cannot be made,** because the directory cannot be written or the disk is full, the log
   says so and the server goes on without it.
-- **Space.** What `moe` keeps in the directory takes at most 9 GB together with the cache of packed
+- **Space.** What `moe` keeps in the directory takes at most 12.5 GB together with the cache of packed
   weights there; the files used longest ago go first, none that was used within a day.
 - **Device memory.** 0.6 GB, part of the memory plan (`head_screen`).
 - **Not used** when a row needs every logit, for example for `logprobs` or `logit_bias`.
   In the usual mode, sampling with an effective `top_k` or with `top_p` below 1 bypasses the
-  screen. At temperature zero neither filter applies. The draft path keeps its previous restrictions.
+  screen. At temperature zero neither filter applies. The draft path keeps its previous restrictions,
+  unless `write.fast.draft_filter` = `free`.
 
 With `write.fast.head_rank` = `free` (off by default, never run on a device), passes in which at most three rows have a
 `top_k` or a `top_p` use it too. The token is drawn without them first. Then every token whose bound reaches the logit of
@@ -648,8 +696,16 @@ What they give, against our exact mode and against the published weights, is in 
 - **Whatever is wrong with the file, the server starts.** Missing, cut short, damaged, made by
   another version or for another model: it is made again. If the directory cannot be written or the
   disk has no room (checked before the work), or if the work fails, the start goes on without it.
-  The log has a line for each case: `"event":"accuracy"` with the `state` `used`, `waiting`,
-  `packing`, `done`, `skipped` or `failed`, and a sentence.
+  The log has a line for each case: `"event":"accuracy"` with the `state` `used`, `checking`, `rejected`,
+  `waiting`, `packing`, `done`, `skipped` or `failed`, and a sentence.
+- **Another model in the same directory is noticed.** A small file beside the packed weights holds the times of the weight files and a
+  checksum of what was packed; if the times differ, as after a copy, the start reads about 7 GB once more and says so, and packs again only
+  if the content differs or cannot be compared.
+- **Packed weights of 0.3.1 and older have no such file.** They are used if they were made after the last change of the weight files. The
+  server starts with them and then reads what they were packed from once, about 7 GB, in the background: on a few cores with low
+  priority, and not while it computes. `moe prepare` does that before it ends. The log has `"event":"accuracy"` with the `state`
+  `recording` when it begins, with the `bytes` to read, `recorded` when the file is written, and `not_recorded` with the reason if that
+  failed. The weights are used all the same then, and the next start tries again.
 - **`fast` changed after 0.2.1-rc.1.** There its projections around the experts had 5 bits. A file made by that version is
   noticed, not used, and a new one is made beside it. The log says so.
 - **All switches of the write path work with `fast`.** `eight_rows`, `mul_add` and `moe_up` have kernels for its two
@@ -666,11 +722,11 @@ What they give, against our exact mode and against the published weights, is in 
   then the weights. So whoever restarts in between has the first already. `moe prepare` needs one pass over the texts
   for both. The file of `--head-screen` serves every choice here.
 - **Other commands** (`moe generate`, `moe batch`) make a missing file first if `--accuracy` is named. Without it they use
-  the file if it is there, else `plain`, and say so. `moe tune` makes it first, so that it measures what a server has later.
+  the file if it is there, else `plain`, and say so. `moe tune` makes it first, so that it measures what a server has later, and ends with the reason if it cannot.
 - **`near` goes with every switch of the profile,** also with all of `scripts/radeon-8060s-all-0.3.1.json`, and with
   `--prompt-weights original`.
 - **`close` goes with the kernels of the preset.** With a profile file that changes `prefill` or
-  `write` it is refused.
+  `write` it is refused, except for `prefill.even_rows` (from 0.3.2 on).
 - **Repeatable.** The same checkpoint, recipe and revision give the same bytes; neither the
   number of processor threads nor an interruption matters.
 

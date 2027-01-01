@@ -10,7 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use moe_format::mistral::{Group, TensorKind, classify};
 use moe_format::numeric::fp8;
@@ -27,6 +27,7 @@ use crate::format::{BLOCK, Layout, PackFormat, SCALE_EXP_RANGE, align_data, scal
 use crate::key::{CacheKey, cache_file_name};
 use crate::recipe::{Recipe, TensorClass, TensorTraits};
 use crate::report::{ErrorStats, RecipeReport, TensorReport};
+use crate::sources;
 
 /// Largest part file by default: 4 GiB, so that the data region of a part fits one GPU buffer.
 pub const DEFAULT_MAX_PART_BYTES: u64 = 4 << 30;
@@ -799,6 +800,7 @@ impl PartWriter<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_part(
     checkpoint: &MistralCheckpoint,
     plan: &PackPlan,
@@ -807,7 +809,8 @@ fn write_part(
     options: &PackOptions,
     reports: &mut Vec<TensorReport>,
     planes: &PlanesFor<'_>,
-) -> Result<()> {
+    sources: &mut Vec<Digest>,
+) -> Result<Digest> {
     let geometry = plan.parts[part];
     let file = OpenOptions::new()
         .write(true)
@@ -825,6 +828,8 @@ fn write_part(
     for planned in &plan.tensors[geometry.first..geometry.first + geometry.count] {
         let weight = checkpoint.weight_by_name(&planned.name)?;
         let ready = planes(&planned.name);
+        sources.push(ready.map_or_else(|| sources::tensor_digest(&weight), |r| r.source));
+        let ready = ready.map(|r| r.planes);
         if ready.is_some_and(|p| {
             p.layout.with_scale_exp(0) != planned.layout.with_scale_exp(0)
                 || p.codes.len() != planned.layout.code_len()
@@ -868,14 +873,28 @@ fn write_part(
     writer.file.write_all(&preamble).map_err(io)?;
     writer.file.write_all(&json).map_err(io)?;
     writer.file.sync_all().map_err(io)?;
-    Ok(())
+    Ok(Digest::of(&json))
+}
+
+/// Part of a temporary name that no other writer has.
+pub(crate) fn nonce() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    // The time as well: in containers every program has the same process number.
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        since.unwrap_or_default().as_nanos()
+    )
 }
 
 /// Packs a checkpoint with a recipe and writes the cache into `out_dir`.
 ///
 /// The parts are written under temporary names and renamed into place when all of them are
 /// complete and synced, the first part last: a cache whose first part exists is complete. An
-/// existing cache for the same key is replaced. On failure the temporary files are removed and
+/// existing cache for the same key is replaced. Beside them goes the record of what was packed
+/// ([`sources`]); if a weight file changes meanwhile, nothing is kept. On failure the temporary files are removed and
 /// nothing else is touched.
 pub fn pack_checkpoint(
     checkpoint: &MistralCheckpoint,
@@ -897,8 +916,17 @@ pub struct Planes {
     pub layout: Layout,
 }
 
+/// [`Planes`] with what they were made from.
+#[derive(Clone, Copy, Debug)]
+pub struct Ready<'a> {
+    /// The planes.
+    pub planes: &'a Planes,
+    /// [`sources::tensor_digest`] of the weight, taken when it was read for them.
+    pub source: Digest,
+}
+
 /// The planes of a tensor by name, or `None` for the ones that are to be packed here.
-pub type PlanesFor<'a> = dyn Fn(&str) -> Option<&'a Planes> + 'a;
+pub type PlanesFor<'a> = dyn Fn(&str) -> Option<Ready<'a>> + 'a;
 
 /// As [`pack_checkpoint`], with the tensors `planes` knows taken as they are. The error
 /// measures of those stay empty.
@@ -909,19 +937,17 @@ pub fn pack_checkpoint_with(
     options: &PackOptions,
     planes: &PlanesFor<'_>,
 ) -> Result<PackOutcome> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let out_dir = out_dir.as_ref();
     let key = CacheKey::for_checkpoint(checkpoint, recipe, options.fingerprint)?;
     let plan = PackPlan::new(checkpoint, recipe, key, options.max_part_bytes)?;
     fs::create_dir_all(out_dir).map_err(|e| Error::io(out_dir, e))?;
 
-    let nonce = format!(
-        "{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
-    let names = plan.file_names();
-    let finals: Vec<PathBuf> = names.iter().map(|name| out_dir.join(name)).collect();
+    let nonce = nonce();
+    let mut names = plan.file_names();
+    let parts = names.len();
+    // Behind the parts, so it is there before the first of them.
+    names.push(sources::name_beside(&names[0]));
+    let mut finals: Vec<PathBuf> = names.iter().map(|name| out_dir.join(name)).collect();
     let temps: Vec<PathBuf> = names
         .iter()
         .map(|name| out_dir.join(format!(".{name}.tmp-{nonce}")))
@@ -929,13 +955,24 @@ pub fn pack_checkpoint_with(
 
     let started = Instant::now();
     let mut reports = Vec::with_capacity(plan.tensors.len());
-    let mut result = Ok(());
-    for (part, temp) in temps.iter().enumerate() {
-        result = write_part(checkpoint, &plan, part, temp, options, &mut reports, planes);
-        if result.is_err() {
-            break;
-        }
-    }
+    let mut packed = Vec::with_capacity(plan.tensors.len());
+    let mut result = temps[..parts]
+        .iter()
+        .enumerate()
+        .map(|(part, temp)| {
+            write_part(
+                checkpoint,
+                &plan,
+                part,
+                temp,
+                options,
+                &mut reports,
+                planes,
+                &mut packed,
+            )
+        })
+        .collect::<Result<Vec<Digest>>>()
+        .and_then(|headers| sources::write_for(checkpoint, &temps[parts], &headers, &packed));
     if result.is_ok() {
         for (temp, target) in temps.iter().zip(&finals).rev() {
             result = fs::rename(temp, target).map_err(|e| Error::io(target, e));
@@ -956,6 +993,7 @@ pub fn pack_checkpoint_with(
         let _ = dir.sync_all();
     }
     let seconds = started.elapsed().as_secs_f64();
+    finals.truncate(parts);
 
     let report = RecipeReport {
         recipe: recipe.name.clone(),

@@ -91,6 +91,9 @@ pub struct EngineStats {
     pub disk_pages_written: u64,
     /// Conversations taken back from disk.
     pub disk_fetched: u64,
+    /// Of these, those that were here while the request still waited for a place
+    /// ([`crate::EngineConfig::fetch_ahead`]).
+    pub disk_fetched_ahead: u64,
     /// Their tokens, which need not be read again.
     pub disk_fetched_tokens: u64,
     /// Writes that were given up and reads that failed.
@@ -178,6 +181,9 @@ pub struct EngineStats {
     /// Copied chains ([`crate::EngineConfig::copy`]): passes, draft rows, accepted rows and
     /// chains that ended with a wrong token. Their rows are also in `draft_rows`.
     pub copied: moe_draft::CopyStats,
+    /// Expected first tokens ([`crate::Request::opening`]): rows spent on them and right ones,
+    /// each of which saved its answer a pass. Their rows are also in `draft_rows`.
+    pub openings: moe_draft::OpeningStats,
     /// Passes whose draft step was left out for a sure free source.
     pub sure_passes: u64,
     /// Prompt tokens over all requests.
@@ -374,6 +380,7 @@ impl EngineStats {
                 "disk_saved": self.disk_saved,
                 "disk_pages_written": self.disk_pages_written,
                 "disk_fetched": self.disk_fetched,
+                "disk_fetched_ahead": self.disk_fetched_ahead,
                 "disk_fetched_tokens": self.disk_fetched_tokens,
                 "disk_errors": self.disk_errors,
                 "disk_bytes_written": self.disk_bytes_written,
@@ -468,6 +475,10 @@ impl EngineStats {
             "broken": self.copied.broken,
             "text_rows": self.copied.text_rows,
             "accepted_text_rows": self.copied.text_accepted,
+        });
+        value["expected_openings"] = json!({
+            "rows": self.openings.rows,
+            "accepted_rows": self.openings.accepted,
         });
         value["draft_steps_left_out"] = json!(self.sure_passes);
         value["cost_profile"] = json!(self.cost_profile);

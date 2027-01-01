@@ -54,6 +54,7 @@ const REFUSED: &[(&str, &str)] = &[
     ("pair=h128r", "expert pair requires device-f16"),
     ("pair=h128v", "expert pair requires device-f16"),
     ("small_experts", "expert pair requires device-f16"),
+    ("small_experts_rows", "expert pair requires device-f16"),
     ("expert_lean", "expert pair requires device-f16"),
     ("expert_space", "expert pair requires device-f16"),
     ("compact_experts", "expert pair requires device-f16"),
@@ -154,6 +155,7 @@ fn switches() -> Vec<(&'static str, Set)> {
         moe_beside: _,
         experts_beside: _,
         small_experts: _,
+        small_experts_rows: _,
         pgdp8: _,
         pgdp_fold: _,
         pstream: _,
@@ -246,6 +248,10 @@ fn switches() -> Vec<(&'static str, Set)> {
             o.pair = Some(Choice::H128x);
             o.small_experts = true;
         }),
+        ("small_experts_rows", |o| {
+            o.pair = Some(Choice::H128x);
+            o.small_experts_rows = 768;
+        }),
         ("pgdp8", |o| o.pgdp8 = true),
         ("pgdp_fold", |o| o.pgdp_fold = true),
         ("pstream", |o| o.pstream = true),
@@ -277,11 +283,19 @@ fn switches() -> Vec<(&'static str, Set)> {
 }
 
 fn open(set: Set, rounding: PrefillRounding) -> Result<VkBackend, String> {
+    open_with(set, rounding, 16)
+}
+
+fn open_with(
+    set: Set,
+    rounding: PrefillRounding,
+    max_checkpoints: u32,
+) -> Result<VkBackend, String> {
     let dir = Checkpoint::TinyX32.dir().unwrap();
     let mut options = VkOptions {
         max_context: 4096,
         max_conversations: 6,
-        max_checkpoints: 16,
+        max_checkpoints,
         prefill_chunk: CHUNK as u32,
         device: moe_vk::DeviceConfig::for_test(64 << 20),
         ..VkOptions::default()
@@ -407,4 +421,33 @@ fn no_switch_counts_units_nothing_was_recorded_for() {
         REFUSED.len()
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A chunk keeps 16 states at most. A prompt that asks for more is read all the same, with the
+/// last ones of the chunk; and the states nobody got are free again.
+#[test]
+fn more_checkpoints_than_a_chunk_keeps_do_not_fail_the_prompt() {
+    if Checkpoint::TinyX32.dir().is_none() {
+        return;
+    }
+    moe_vk::null_driver::enable(WALK_DEVICES[0]);
+    let mut b = open_with(|_| {}, PrefillRounding::Exact, 64).unwrap();
+    for (c, points) in [(1, 15u64), (2, 16), (3, 17), (4, 30)] {
+        b.open(c).unwrap();
+        let at: Vec<u64> = (1..=points).map(|i| i * 16).collect();
+        let mut task = b.prefill_begin(request(c, CHUNK, at.clone())).unwrap();
+        assert!(task.is_native());
+        let mut got = Vec::new();
+        loop {
+            let step = b
+                .prefill_step(&mut task)
+                .unwrap_or_else(|e| panic!("{points} checkpoints in a chunk: {e}"));
+            got.extend(step.checkpoints.iter().map(|(at, _)| *at));
+            if step.done {
+                break;
+            }
+        }
+        assert_eq!(got, at[at.len().saturating_sub(16)..]);
+        assert_eq!(b.committed_len(c), Some(CHUNK as u64));
+    }
 }

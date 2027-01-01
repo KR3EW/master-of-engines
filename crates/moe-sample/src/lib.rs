@@ -21,6 +21,8 @@
 //! - [`bound`]: candidate preselection from upper bounds on the logits, so that an output head
 //!   can compute only a few rows exactly and still return the same token as the full computation.
 //! - [`steps`]: the same with bounds in two steps, and `top_k` and `top_p` from the free draw.
+//! - [`mask`](mod@mask): draws that may only choose the tokens of a mask, and the state of a masked
+//!   output while drafts run ahead of it.
 //! - [`detmath`]: deterministic `ln` and `exp`.
 //!
 //! # Example
@@ -42,6 +44,7 @@
 pub mod bound;
 pub mod detmath;
 pub mod logprobs;
+pub mod mask;
 pub mod noise;
 mod params;
 pub mod sample;
@@ -50,6 +53,7 @@ pub mod steps;
 pub use logprobs::{
     LogprobSpace, Logprobs, TokenLogprob, log_sum_exp, logprobs, sample_with_logprobs,
 };
+pub use mask::{MaskedOutput, OutputMask, masked_logits, sample_masked};
 pub use noise::{GUMBEL_MAX, GUMBEL_MIN, NoiseKey, noise, noise_bits};
 pub use params::{Error, Result, SamplerParams};
 pub use sample::{Choice, sample, sample_sparse};

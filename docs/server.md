@@ -35,7 +35,9 @@ makes it use the real tokenizer and prompt format, `MOE_TOY_DELAY_MS` sets the p
 | Route | Purpose |
 |---|---|
 | `POST /v1/chat/completions` | Chat completion, with or without `stream` |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | The Messages API, only with `MOE_MESSAGES_API=1`. See "The Messages API" |
 | `GET /v1/models` | The models of the engine with context length and capabilities |
+| `GET /v1/models/{id}` | One of them, or 404 `model_not_found` |
 | `GET /health` | Self-description: status, version, model, active and waiting requests, default sampling and where it comes from, limits, how many tokens a conversation may have without waiting for the warm-up (`ready_up_to_tokens`, see `--open-at`), the parameter lists below, and the engine's description of itself (`engine`). Always open, also when a key is set. HTTP 503 with `"status": "no_model"` if the engine serves no model |
 | `GET /v1/moe/stats` | Counters as JSON: requests, completed, cancelled, rejected, busy, errors, token totals, active, queued; and under `engine` the counters the engine reports (see "Engine counters") |
 
@@ -65,8 +67,8 @@ A field with the value `null` counts as absent.
 | `reasoning` | Nested form of the same: `{"effort": "high", "enabled": true}`. `enabled: false` asks for no reasoning |
 | `logprobs`, `top_logprobs` | Only if the engine reports the capability; `top_logprobs` up to the engine's limit (at most 20) |
 | `tools` | Functions (`type: "function"`). The JSON text of `parameters` goes into the prompt with the key order of the request |
-| `tool_choice` | `"auto"` (default) or `"none"` (the tool list is left out of the prompt). Without a tool list the answer never has `tool_calls`: a call the model writes all the same is part of `content`, name and arguments in a row |
-| `response_format` | `{"type": "text"}` always. `json_object` and `json_schema` only if the engine reports grammar masking, else 400 `unsupported_response_format` |
+| `tool_choice` | `"auto"` (default) or `"none"` (the tool list is left out of the prompt). With structured output also `"required"` (at least one call and no other answer) and `{"type": "function", "function": {"name": …}}` (one call of this function). Without a tool list the answer never has `tool_calls`: a call the model writes all the same is part of `content`, name and arguments in a row |
+| `response_format` | `{"type": "text"}` always. `json_object` and `json_schema` only with structured output, else 400 `unsupported_response_format` |
 | `prompt_cache_key` | Names the conversation for the cache: hashed (FNV-1a, 64 bit) into the key the engine uses to find the state it holds for this conversation (see "Held conversations") |
 | `user` | Used as the cache key when there is no `prompt_cache_key` (hashed in its own name space, so it never equals a `prompt_cache_key`). The request header `X-Client-Request-Id` is not used for this: clients send a new one with every request |
 | `prediction` | `{"type": "content", "content": …}` with a string or a list of `{"type": "text", "text": …}` parts: the answer the client expects (for example a file it is about to have edited). The engine uses it as a draft source: tokens of the prediction are checked in the same pass as the answer, so a good prediction makes the answer faster and a wrong one changes nothing. The answer is always the one the request would get without it |
@@ -80,7 +82,8 @@ A field with the value `null` counts as absent.
 ### Accepted and ignored (named in `X-MoE-Ignored` and in the log)
 
 `metadata`, `store`, `service_tier`, `safety_identifier`, `stream_options.include_obfuscation`,
-and in messages `name`, `refusal`, `annotations`, `audio`, `reasoning_details`. `prediction` is listed
+and in messages `name`, `refusal`, `annotations`, `audio`, `reasoning_details`, `parsed`, and `parsed_arguments` in the
+functions of their tool calls. `prediction` is listed
 here too if the engine's tokenizer cannot encode plain text.
 
 ### Accepted only with the value that changes nothing
@@ -92,8 +95,8 @@ names the field.
 ### Rejected (HTTP 400, `unsupported_parameter`, with the name in `error.param`)
 
 Every other field, known or not. Among them: `functions`, `function_call` (use `tools`),
-`tool_choice: "required"` or a forced function, `tools[].function.strict: true` (both need grammar
-masking of tool arguments), `enable_thinking`, `thinking`, `max_thinking_tokens` (use
+without structured output `tool_choice: "required"` or a forced function and
+`tools[].function.strict: true`, `enable_thinking`, `thinking`, `max_thinking_tokens` (use
 `reasoning_effort`), `audio`, `web_search_options`, non-neutral penalties and
 `logit_bias`, `n` above 1, unknown fields inside `stream_options`, `reasoning`, messages, tool calls
 and tools.
@@ -182,9 +185,39 @@ from what the chat of another user has read, also while that one is written.
 
 With `--park-bytes SIZE` conversations without a place move to host memory instead of being dropped,
 and a later prompt takes them back without reading. Common beginnings are kept once. The copies
-run after the answer is out, in submissions of at most 32 MiB. Host memory holds what users
+run after the answer is out, in submissions of at most 32 MiB. Where the GPU shares the memory of the
+machine, SIZE is taken off what the places on the device may use. Host memory holds what users
 wrote; it is never logged, it is gone when the server stops, and it is written to disk only if
 you name a directory for that (`--disk-dir`, below).
+
+### Who can learn what from reuse
+
+Conversations share the memory of a common beginning, and whoever asks sees it: `cached_tokens` and
+`prompt_progress` say how many tokens were not read again, and the first word comes sooner. Someone who
+may use the server can therefore send a guess of how a conversation of somebody else begins and learn
+whether, and up to about which token, it is right. No text is handed out, and an answer never depends on
+it. This is how the server works by default, with or without different cache keys: a key decides which
+conversation is taken first, not who may share. For one person or people who trust each other that is
+fine.
+
+`moe serve --separate-keys` ends it. It has not run on a Radeon yet.
+
+- A request goes on only from what was read under the same `prompt_cache_key` (or, without one, the same
+  `user`), on the device, in host memory (`--park-bytes`) and on disk (`--disk-dir`).
+- **A request without a key reuses nothing and leaves nothing behind.** Every turn of such a chat is read
+  from the start, which takes minutes for a long one. Check that your client sends a key.
+- What `--read-first` reads is shared by all keys. Put nothing there that not everybody may know.
+- **The key is the only thing that separates.** The server does not check who sends it, so it must be hard to
+  guess: a long random text for each user, not a name. If the people themselves are not to be trusted
+  with that, let a proxy set it.
+- The same beginning is read, kept and written to disk once for each key. That costs time and memory.
+- It does not go with `--vision`.
+
+What it does not hide, and neither does the default: all share one machine, so the time an answer takes, how
+long a conversation stays, and messages about missing memory show how much others ask. `/v1/moe/stats`
+has the sums over all users, among them the number and the tokens of the held conversations; with a single
+one that is its length. Do not let people reach that address who must not know it. On disk, sizes and times
+of files can be seen by whoever can read the directory.
 
 ### Beginnings that are read first
 
@@ -245,8 +278,9 @@ answer. The oldest answer never gives way. Only an answer that is alone and has 
 | `f16` | 5.8 GB | Rounded to half precision. |
 | `fp8` | 3.0 GB | The storage format of the vendor's reference: 8-bit numbers with a power of two per 128 values. The queries of the indexer are rounded in the same way, as there. |
 
-`f16` and `fp8` round what later tokens read, so answers can differ from `f32`. Without the option
-the device profile decides.
+`f16` and `fp8` round what later tokens read, so answers can differ from `f32`. By how much, computed on a CPU and not confirmed
+on the device: [accuracy](accuracy.md#conversations-kept-in-f16-or-fp8-computed-on-a-cpu-not-confirmed-on-the-device). Without the
+option the device profile decides; it has `f32`.
 
 #### Memory for everything else on the machine
 
@@ -258,6 +292,9 @@ Below a quarter of `--keep-free` nobody waits for the disk any more, and answers
 on later with the same tokens. Without `--disk-dir` a long conversation that was
 just used may take the free memory down to 8 GB for a while, because reading it again takes minutes.
 
+- **After 45 seconds without a request the buffers for reading prompts go back,** about 12 GB, and the next prompt builds them
+  again. The one time we measured it, with an early version, that prompt waited about half a second longer for its first token.
+  `--idle-release SECONDS` sets the time, `0` keeps the buffers. When the machine runs short of memory they go back all the same.
 - **Do not set `--keep-free` too low.** A program that takes several GB a second is faster than a hard disk.
 - **If the memory runs out all the same,** Linux ends the program that seems to hold the most, and it does not count the memory
   of the GPU. It would end something else, so the server raises its own `oom_score_adj` to 1000 and goes first (event
@@ -327,7 +364,8 @@ and the next request that continues one gets it back from disk, with the same bi
 waits; the others go on. Whatever goes wrong with the disk costs reading the prompt again, never
 a wrong token.
 
-**Off by default: without `--disk-dir` no text and no state of a conversation is written.**
+**Off by default: without `--disk-dir` no text and no state of a conversation is written.** `scripts/serve.sh --disk` turns it
+on with limits that fit the disk ([user guide](user-guide.md#long-conversations)).
 
 | Option | Default | |
 |---|---|---|
@@ -336,9 +374,14 @@ a wrong token.
 | `--disk-keep restarts` | | Conversations outlive a restart. The key is in `DIR/shelf.key`, readable by you only: whoever can read your files, or a backup of them, can read the conversations. |
 | `--disk-bytes SIZE` | `100G` | Most space used. Files that can no longer be used go first, then what was used longest ago. |
 | `--disk-bytes-per-day SIZE` | `200G` | Most bytes written per day (UTC), to spare an SSD. Above it nothing is written until the next day. |
+| `--disk-keep-free SIZE` | `0` | So much of the disk stays free, whoever fills it. If less would be left nothing more is written until there is room again; what is there stays. `0`: not looked at. Not in 0.3.1 and older. |
 | `--disk-min-tokens N` | `8192` | Shorter conversations are read again instead. |
 | `--save-on-stop SECONDS` | `7` | With `--disk-keep restarts`: so long after the signal to stop conversations are still written. `0`: none. |
+| `--fetch-ahead on` | `off` | The conversation of the next request comes back while the others are still computed, see below. |
 
+- **One directory, now `run` and now `restarts`:** a start with the other setting removes the conversations that are there, in both
+  directions, and going back does not bring them back. `run` is the default, so a single start without `--disk-keep restarts` deletes
+  what was kept, with its key. The conversations are then read again from their text. For a trial take another `--disk-dir`.
 - **What is written:** the keys, values and recurrent states of the conversation, encrypted with
   AES-256-GCM. File names show nothing of the content; sizes and times can be seen. A file that
   was changed or damaged is noticed and not used.
@@ -349,14 +392,41 @@ a wrong token.
 - **After an update** of the server, the graphics driver, its settings or the weights the old files are not
   used, and the conversations are read again from their text. That holds for another package of the same
   driver version too. **The first start after the weights of `--accuracy` were packed counts as well,** because the start
-  before it had others: `moe prepare` before the first start avoids that. With `--disk-keep restarts` such files stay, encrypted, with the key beside them, until
+  before it had others: `moe prepare` before the first start avoids that. Weight files that were copied, moved or replaced
+  count as others too, also with the same names and sizes. With `--disk-keep restarts` such files stay, encrypted, with the key beside them, until
   `--disk-bytes` needs their space: whoever goes back to the earlier version can use them again.
 - **What a longer state of the same conversation replaces goes** at once. The one before it stays, and further ones each
   about half as long as the next. A client that goes back between two of them has more read again, with the same answer.
 - **A disk that hangs or is slower than reading the prompt again** is not waited for. The prompt is read, and the log
-  says so (`conversation_not_fetched`).
-- **To get rid of all files,** stop the server and empty the directory, `shelf.key` included. The next start
-  makes a new key.
+  says so (`conversation_not_fetched`). With `f32` that begins somewhere below 40 MB per second (computed): USB sticks, SD
+  cards and slow network drives are no use.
+- **A full disk** costs reading again, no answer. What could not be written is given up and counted in `disk_errors`, and the
+  log says why (`conversation_not_saved`). But `--disk-bytes` knows only the server's own files: if less than that is free, the
+  server can fill the disk for everybody else. `--disk-keep-free` prevents that. `scripts/serve.sh --disk` also takes no more
+  than half of what is free when it is called; a service keeps the number it was written with.
+- **A directory that cannot be used,** because others can open it or you cannot write there, ends the start with a reason. If
+  another server uses it, this one goes on without a disk and says `conversations stay in memory only`.
+- **If the disk is not mounted,** `moe serve` makes the directory in its place and fills the disk below. A service of `scripts/serve.sh --disk
+  --unit` does not start then, and neither does the container.
+- **To get rid of all files,** stop the server and call `scripts/serve.sh --clear-disk DIR`, or empty the directory yourself,
+  `shelf.key` included. The next start makes a new key. The files are deleted, not overwritten: with `--disk-keep restarts`
+  the old key may still be found on the medium by somebody who has the disk.
+
+#### Fetching for the next request
+
+By default a request gets its conversation from disk when it is its turn. Nothing else runs in that place meanwhile: with
+one user and several agents that is up to 40 s for 500,000 tokens in `f32` from hard disks. With `--fetch-ahead on` the
+server looks at the request that is next while the others are still computed, and fetches its conversation then.
+
+- **The order stays, and so do the tokens.** Nobody goes before the one whose conversation is on its way.
+- **Only with room.** Nothing is fetched ahead unless it fits beside the running answers and 16,384 more tokens for each of
+  them. In `f32` that means two conversations of up to about 500,000 tokens; where both do not fit, it is as without.
+- **What to expect,** replayed with a cost model from the times and token counts of agents, not measured on a device: requests waited 11 to 34 %
+  less on average with hard disks (0.3 to 0.65 GB/s) and 5 to 17 % less with an SSD (1.7 GB/s). The gain is smallest where
+  conversations are so long that two rarely fit. With one agent at a time there is none.
+- **It hands one more request to the engine.** That one does not count as waiting for `MOE_QUEUE_TIMEOUT_S` any more. If you
+  set `MOE_MAX_CONCURRENT` yourself, make it one more than `--users`.
+- `disk_fetched_ahead` in `/v1/moe/stats` counts the conversations that were here before their turn.
 
 #### When the server stops
 
@@ -418,9 +488,10 @@ To see whether it works, look at `cache` in `/v1/moe/stats`:
 | Counter | |
 |---|---|
 | `disk_fetched`, `disk_fetched_tokens`, `disk_bytes_read` | Conversations that came back, their tokens, the bytes read for them. |
-| `disk_fetch_seconds`, `disk_fetch_longest_s` | How long requests waited for that once it was their turn, all together and the longest. |
+| `disk_fetch_seconds`, `disk_fetch_longest_s` | How long requests waited for that once it was their turn, all together and the longest. With `--fetch-ahead on` also the time before their turn. |
 | `disk_read_seconds`, `disk_open_seconds` | Of it, reading the files, and checking and decrypting them. |
 | `read_again`, `read_again_tokens` | Prompts that continued a conversation whose memory had been given away and that did not come from disk, and the tokens read once more. **With a disk that keeps up this stays near 0.** It is counted without `--disk-dir` too. |
+| `disk_fetched_ahead` | Of `disk_fetched`, those that were here before their request had a place (`--fetch-ahead on`). |
 | `disk_saved`, `disk_pages_written`, `disk_bytes_written` | Conversations, new pages and bytes written since the start. |
 | `disk_errors`, `disk_fetch_slow` | Writes and reads that failed or were refused by a limit, and waits that were given up. |
 | `disk_fetch_left` | Conversations found on disk that were not fetched, or not to the end, because the client had left. |
@@ -462,6 +533,32 @@ Without a device profile and without `--hold` reuse does not promise the tokens 
 Log probabilities (`logprobs`) describe the distribution of the model: the softmax of its logits at
 that position, before temperature, `top_p`, `top_k` and `min_p` are applied. They do not change
 with the sampling settings of the request.
+
+### Structured output
+
+Off by default. With `MOE_STRUCTURED_OUTPUT=1` the server keeps an answer to a form if the request asks for one:
+
+- `response_format` with `json_object` or `json_schema`: the answer is JSON, or JSON that follows the schema.
+- `tool_choice: "required"` or a function: the answer is a call of an offered tool, or exactly one call of that function.
+  All tools stay in the prompt. Arguments follow `parameters` if the tool is `strict`; otherwise they are any object.
+- `tools[].function.strict: true` with `tool_choice: "auto"`: the model writes as it likes, and the arguments of that tool
+  follow `parameters`.
+
+Before each token the engine works out which tokens may come next. Only these can be drawn, and the end of the answer is one
+of them only where the form is complete. Forbidden tokens drop out before the temperature and before `top_k`, `top_p` and
+`min_p`. Reasoning before the answer is not held to the form. Two things can still cut an answer off in the middle:
+`max_tokens` (`finish_reason` is `length`) and `stop`.
+
+Schemas may use `type`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`,
+`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `enum`, `const`, `anyOf` and `$ref` inside the schema, also recursive.
+Others, among them `oneOf`, `allOf`, `pattern` and `format`, cannot be kept. Declared fields come in the order of the schema.
+
+A schema that cannot be kept is refused with 400 and the name of the field, never followed in part. An answer the client began
+itself (`continue_final_message`, `prefix`) cannot be held to a form either, unless it ends inside the reasoning.
+
+Drafts work as ever and change nothing. While a form restricts the next token, the logits of the rows go to the host, which is
+slower than drawing on the device, and there are no copied blocks. In reasoning and free text everything stays on the device.
+Requests that ask for no form are computed exactly as without the switch, also in the same pass.
 
 ### Requests in the background
 
@@ -556,7 +653,8 @@ Computed, not measured, 480 tokens beside agents with 500,000 tokens each:
   a client holds after an answer was cut off inside its reasoning. The prompt format has no empty
   assistant turn, so the message is left out of the prompt and this is reported in
   `X-MoE-Adjusted` (for example `messages[2] left out (assistant message without content or tool
-  calls)`). The neighbouring user messages are then merged by the prompt format.
+  calls)`; after eight of them only the number of the others). The neighbouring user messages are then merged by the
+  prompt format.
 - What the prompt format itself refuses (a tool result without a call, an assistant message at the
   end without `prefix`, …) comes back as 400 `invalid_conversation` with the reason.
 - A prompt that fills the whole context is refused with 400 `context_length_exceeded`.
@@ -628,7 +726,12 @@ Without `stream`:
   (`max_tokens` or the context was reached), `tool_calls` (the model ended its turn and called at
   least one tool).
 - Tool call ids are nine letters and digits. A call without arguments has `"{}"`, so that `arguments` is JSON;
-  only where the answer was cut off (`length`) it can be empty or incomplete.
+  only where the answer was cut off (`length`) it can be empty or incomplete. What the model writes as arguments is passed on
+  as it is, also if it is not valid JSON: check it before you run anything.
+- **A call whose name no function can have** (empty, with spaces or other characters than letters, digits, `_` and `-`, or
+  longer than 64) is part of `content`, name and arguments in a row, as without a tool list. As a call it would come back
+  with the next turn, and the prompt format would refuse the conversation from then on. White space around a good name
+  is taken off. The log names such calls under `adjusted`.
 - `logprobs.content` lists every generated text token (reasoning included, control tokens not) with
   `token`, `logprob`, `bytes` and `top_logprobs`. A token that is part of a character shows as
   U+FFFD in `token`; `bytes` is exact.
@@ -661,6 +764,61 @@ Response headers: `X-Request-Id` (the value of the request header `X-Client-Requ
 to 128 characters of letters, digits and `-_.:`, else a generated id), `X-MoE-Ignored`,
 `X-MoE-Adjusted`.
 
+## The Messages API
+
+Off by default. With `MOE_MESSAGES_API=1` the server also takes requests in the form of the Messages API, for clients
+that speak nothing else. Give such a client the address of the server without `/v1`.
+
+It is another form of the same thing: the prompt, the engine and the limits are those of the chat route, and **nothing is
+stored between requests**. Everything the chat route refuses is refused here too, by name.
+
+```sh
+MOE_MESSAGES_API=1 moe serve ...
+curl -s http://127.0.0.1:8080/v1/messages \
+  -d '{"max_tokens":1000,"messages":[{"role":"user","content":"Hi"}]}'
+```
+
+**Requests**
+
+| Field | |
+|---|---|
+| `model`, `max_tokens`, `stream`, `temperature`, `top_p`, `top_k`, `service_tier` | As on the chat route; `max_tokens` may be absent |
+| `system` | Text or text blocks, with a blank line between them. A first block of one line in the form of a header (`x-name: value`) is left out: some clients name themselves there, differently in every conversation, and no two of them could share what was read of the system prompt |
+| `messages` | Blocks `text`, `image` (`base64`; needs `--vision`), `tool_use`, `tool_result`, `thinking`. Tool results are put in front of the other blocks of their message. An assistant message at the end is the start of the answer. A `system` message after the first turn becomes a user message, because the prompt format has no place for it |
+| `stop_sequences` | `stop` |
+| `tools` | Tools the client runs itself. `strict: true` needs [structured output](#structured-output). Tools a service would run (web search and the like) are refused |
+| `tool_choice` | `auto` and `none`; `any` and `tool` need [structured output](#structured-output). With `disable_parallel_tool_use` the answer ends after its first call |
+| `output_config` | `effort` is `reasoning_effort`, `format` is `response_format` |
+| `thinking` | `disabled` asks for as little as the model can. The amount follows `output_config.effort`; `budget_tokens` has no effect. `display: "omitted"` hides the text |
+| `metadata.user_id` | `user`, a key for the cache |
+
+Accepted without effect and named in `X-MoE-Ignored`: `cache_control` everywhere (every prompt is cached as far as it can be),
+`context_management`, `speed`, `thinking.budget_tokens`, `output_config.task_budget`, other `metadata`, and `is_error` of a
+tool result with content: the prompt format has no mark for it, so the text has to say what went wrong. Every other field is
+refused. `thread` is refused with the code `thread_unsupported_request`; client libraries then send the whole conversation
+themselves, as they have to here.
+
+**Answers**
+
+- Blocks `thinking`, `text` and `tool_use`. `stop_reason` is `end_turn`, `max_tokens`, `stop_sequence`, `tool_use` or
+  `model_context_window_exceeded`.
+- **Send reasoning blocks back as they came,** and the next prompt begins with exactly what the model wrote and is not read
+  again. Their `signature` proves nothing. With `display: "omitted"` it holds the reasoning in base64, readable by
+  anyone who has the answer. Reasoning of other models is left out and named in `X-MoE-Adjusted`.
+- **A tool call is sent when it is whole, in one piece,** because clients give up on an answer at the first wrong character in
+  its input. While a long one is written the stream has a `ping` after every five seconds of silence. If the
+  input is not a JSON object the client gets `{"INVALID_JSON": "<what the model wrote>"}`; the check of the tool should
+  refuse that, and the model can try again. A call the limit cut off is left out and named in the log.
+- `usage.input_tokens` counts only what was read anew, `cache_read_input_tokens` the rest. In a stream the first event does
+  not know the cache yet; the last one, `message_delta`, has the right numbers.
+- Errors have the form `{"type": "error", "error": {"type": …, "message": …}, "request_id": …}`, in a stream as an
+  `error` event. `request-id` is the same as `X-Request-Id`.
+- `count_tokens` takes the same body and answers `{"input_tokens": n}` with the exact number. It needs no free slot.
+
+With `MOE_API_KEY` the key may also come as `x-api-key`. Log lines of these requests have `"api": "messages"`.
+
+Tool names may have up to 64 characters, not 128 as there. Not offered: documents, citations, files, batches, containers.
+
 ## Errors
 
 ```json
@@ -674,9 +832,10 @@ to 128 characters of letters, digits and `-_.:`, else a generated id), `X-MoE-Ig
 | 404 | `model_not_found`, `unknown_route` | |
 | 405 | `method_not_allowed` | |
 | 408 | `request_timeout` | The body did not arrive within `MOE_READ_TIMEOUT_S` |
+| 400 | `too_many_values` | More than 262,144 JSON values in the body (what stands in strings does not count): they would take far more memory than the body |
 | 413 | `request_too_large` | Body above `MOE_MAX_BODY_BYTES` |
 | 429 | `queue_full` | All slots busy and the queue is full; `Retry-After` is set |
-| 503 | `engine_busy`, `no_model` | No slot became free within `MOE_QUEUE_TIMEOUT_S`; `Retry-After` is set |
+| 503 | `engine_busy`, `no_model` | No slot became free within `MOE_QUEUE_TIMEOUT_S`, or too many bodies above 64 KiB arrive at once (together they may be 16 times `MOE_MAX_BODY_BYTES`; small ones never wait for that); `Retry-After` is set |
 | 500 | `engine_error`, `tokenizer_error` | The engine failed |
 | 504 | `engine_timeout` | The engine was silent for longer than `MOE_IDLE_TIMEOUT_S` |
 
@@ -692,6 +851,18 @@ At most `MOE_MAX_CONCURRENT` generations run at the same time. Further requests 
 `MOE_MAX_QUEUE` of them, each for at most `MOE_QUEUE_TIMEOUT_S`. A request is parsed and checked
 before it waits, so a bad request is refused immediately. `/health` shows `requests.active` and
 `requests.queued`.
+
+**With long conversations 60 seconds are too short.** One user, about ten agents at a time and a hard disk with 0.3 GB/s, replayed
+with a cost model and not measured: a request waited 20 minutes for its turn on average and 95 of 100 at most 34 minutes, with
+0.2 GB/s 43. `scripts/serve.sh --disk` and `container/disk.yaml` therefore set `MOE_QUEUE_TIMEOUT_S` to 3600, unless you have set it.
+What that means:
+
+- **Your client has to wait as long.** Until its turn a request gets nothing, no header and no sign of life, also with `stream`. Clients
+  and proxies often have a limit of their own, of minutes: raise it too. Who hangs up leaves the queue at once, but a client
+  that then asks again starts at its end.
+- **`MOE_MAX_QUEUE` stays at 16.** With more agents than that and `--users` together, raise it, or the others get 429 at once.
+- **Each waiting request keeps its connection open and its text in memory.**
+- **An overloaded server says so later.** Whoever prefers a quick 503 sets a smaller value; it wins.
 
 A client has `MOE_READ_TIMEOUT_S` to send the head of a request (the connection is closed
 otherwise, also an idle kept-alive connection) and again as long to send the body (408
@@ -735,14 +906,16 @@ request. Values in a request always win over defaults.
 | `MOE_API_KEY` | unset | no | If set, every route except `/health` needs `Authorization: Bearer <key>`. Compared in constant time, never logged |
 | `MOE_ALLOW_UNAUTHENTICATED` | `0` | no | `1` allows a bind outside loopback without `MOE_API_KEY`. Reported at start (`unauthenticated_bind`) |
 | `MOE_CORS_ORIGINS` | unset | no | Web pages whose scripts may use the server from inside a browser, separated by commas (see "Web pages in a browser"). Unset: none |
+| `MOE_MESSAGES_API` | `0` | no | `1` serves the Messages API too, see "The Messages API". Without it the route does not exist |
 | `MOE_MAX_BODY_BYTES` | `16777216` | no | Largest request body |
 | `MOE_MAX_CONCURRENT` | `1` | no | Generations running at the same time (1 to 1024). `moe serve` takes the number the engine shares its passes between if this is unset: 4, or `--users` (default 1) with a device profile. Leave it unset there: the memory is planned for `--users` |
 | `MOE_MAX_QUEUE` | `16` | no | Requests that may wait for a slot |
-| `MOE_QUEUE_TIMEOUT_S` | `60` | no | Longest wait for a slot, in seconds |
+| `MOE_QUEUE_TIMEOUT_S` | `60` | no | Longest wait for a slot, in seconds (0 to 86400). `scripts/serve.sh --disk` sets 3600 if it is unset, see "Limits and the queue" |
 | `MOE_IDLE_TIMEOUT_S` | `0` | no | Longest silence of the engine between two events; `0` = no limit |
 | `MOE_READ_TIMEOUT_S` | `30` | no | Longest time a client may take to send the head of a request, and again its body; `0` = no limit |
 | `MOE_WRITE_TIMEOUT_S` | `120` | no | Longest time a client may take nothing of what is to be sent to it, then its connection is closed; `0` = no limit |
 | `MOE_SHUTDOWN_GRACE_S` | `30` | no | After the shutdown signal, running answers may finish for this long |
+| `MOE_STRUCTURED_OUTPUT` | `0` | no | `1`: see "Structured output". `0`: requests that need it are refused |
 | `MOE_LOG` | `on` | no | `on` or `off`: JSON log lines on stderr |
 | `MOE_DEFAULT_TEMPERATURE` | model vendor, else `1.0` | **yes** | `temperature` for requests without one |
 | `MOE_DEFAULT_TOP_P` | model vendor, else `1.0` | **yes** | `top_p` for requests without one |
@@ -843,11 +1016,15 @@ All methods after `generate` have default implementations, so an engine that onl
 - `GenerateRequest`: `model`, `prompt: Vec<u32>`, `sampling: SamplingParams` (`temperature`,
   `top_p`, `top_k`, `min_p`, `seed: Option<u64>`, `max_tokens`, `stop`), `conversation: Option<u64>`
   (the cache key from `prompt_cache_key` or `user`), `logprobs: Option<u32>`,
-  `grammar: Option<Grammar>`, `prediction: Vec<u32>` (the tokens of `prediction`, empty without
+  `grammar: Option<Grammar>` (what `response_format` asks for), `mask: Option<OutputMask>` (the
+  tokens the output may consist of; an engine that cannot keep to it refuses the request),
+  `prediction: Vec<u32>` (the tokens of `prediction`, empty without
   one; an engine may use them as drafts and must not let them change the answer).
 - `ChatCodec::encode_text` encodes the plain text of `prediction`; its default answers "cannot",
   and the field is then reported as ignored.
-- `Capabilities`: `grammar` (JSON masking), `logprobs`, `max_top_logprobs`.
+- `ChatCodec::masks`, `output_tokens` and `token_id` make the masks; without them structured output
+  is refused.
+- `Capabilities`: `grammar` (the engine can draw under a mask), `logprobs`, `max_top_logprobs`.
 - `EventStream::channel(capacity)` gives the engine an `EventSender` (`send`, `blocking_send`,
   `is_cancelled`, `cancelled`) and the server the stream.
 - Events: `PromptProgress { processed, total, cached }` (at least once before the first token),
@@ -881,6 +1058,8 @@ The engine of `moe serve` reports under `engine` in `/v1/moe/stats`, among other
   a prompt was read), `aborted`, `running`, `read_together` (prompts that shared a chunk with
   others, `--join-prompts`) and `times_together`, `first_token_passes` (passes with a first token that came
   before a prompt that waited, `--first-token-first`; one that begins several answers counts once);
+- `expected_openings`, with [`--expect-reasoning on`](several-users.md#the-first-visible-text): answers whose marker was
+  expected (`rows`) and those that did begin with it (`accepted_rows`);
 - `first_token`: time from a request's arrival to its first token (`requests`, `mean_s`, `max_s`,
   `last_s`);
 - `width_probes`, only with [`--probe-widths`](several-users.md#trying-wider-passes): for each number of rows (`rows`) the

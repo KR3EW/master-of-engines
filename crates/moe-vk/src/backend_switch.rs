@@ -51,6 +51,7 @@ impl VkBackend {
         p.moe_beside = to.prefill.moe_beside;
         p.experts_beside = to.prefill.experts_beside;
         p.small_experts = to.prefill.small_experts;
+        p.small_experts_rows = to.prefill.small_experts_rows;
         p.expert_space = to.prefill.expert_space;
         p.expert_lean = to.prefill.expert_lean;
         p.expert_blocks = to.prefill.expert_blocks;
@@ -136,6 +137,17 @@ impl VkBackend {
             .filter_map(|i| sources.get(i))
             .map(|s| s.module.clone())
             .collect()
+    }
+
+    /// In a walk: the commands of the chunks read since the last call, as text. The first call
+    /// begins it.
+    pub fn chunk_commands(&mut self) -> Vec<String> {
+        self.gpu.note_chunk_commands()
+    }
+
+    /// Words of one GDP state in the pool, for reading [`VkBackend::chunk_commands`].
+    pub fn state_words(&self) -> u32 {
+        self.pool.slot_words()
     }
 
     /// Forgets in which rounds of a walk the kernels ran.

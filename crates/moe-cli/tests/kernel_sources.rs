@@ -14,11 +14,13 @@ use std::process::Command;
 
 use moe_format::testing::TempDir;
 use moe_pack::Digest;
+use moe_vk::compile::Compiler;
 use serde_json::Value;
 
 const LIST: &str = include_str!("../src/radeon-8060s.keys");
 const ORIGIN: &str = include_str!("../src/radeon-8060s.origin.json");
 const ACCESS: &str = include_str!("../src/radeon-8060s.access");
+const ROWS: &str = include_str!("../src/radeon-8060s.rows");
 
 /// SHA-256 of the source, and the generator keys.
 type Source = (String, Vec<String>);
@@ -125,6 +127,46 @@ fn generate(out: &Path, more: &[&str]) -> (Value, BTreeMap<String, Source>) {
     (report, kernels)
 }
 
+/// Asks for each of the listed kernels in `dir` with `weight_loads` = `stream`, as a start that
+/// read the modules and as a walk that knows only their names. Whatever the kernel, both have to
+/// come to one that is listed, and to the same. Returns how many of them load past the caches.
+fn streams_only_what_is_listed(dir: &Path, made: &BTreeMap<String, Source>) -> usize {
+    let listed: BTreeSet<&str> = LIST
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split(' ').next())
+        .collect();
+    let mut start = Compiler::new(None);
+    start.pin_stand_ins(LIST, ACCESS).unwrap();
+    let mut walk = Compiler::new(None);
+    walk.record_sources();
+    walk.set_listed(LIST).unwrap();
+    let mut blind = Compiler::new(None);
+    blind.record_sources();
+    for c in [&mut start, &mut walk, &mut blind] {
+        c.set_weight_stream(true);
+    }
+    let plain = |n: &&String| listed.contains(n.as_str()) && !n.ends_with(".coop.spv");
+    for name in made.keys().filter(plain) {
+        let glsl = std::fs::read_to_string(dir.join(format!("{name}.glsl"))).unwrap();
+        start.spirv(&glsl).unwrap_or_else(|e| panic!("{name}: {e}"));
+        walk.spirv(&glsl).unwrap();
+        blind.spirv(&glsl).unwrap();
+    }
+    let sources = walk.recorded_sources();
+    for s in &sources {
+        assert!(listed.contains(s.module.as_str()), "{}", s.module);
+    }
+    assert_eq!(start.unstreamed(), walk.unstreamed());
+    // Without the list some would be missing, else this shows nothing.
+    if !walk.unstreamed().is_empty() {
+        let missing = |s: &moe_vk::compile::KernelSource| !listed.contains(s.module.as_str());
+        assert!(blind.recorded_sources().iter().any(missing));
+    }
+    let end = format!("{}\n", moe_vk::weight_loads::MARK);
+    sources.iter().filter(|s| s.glsl.contains(&end)).count()
+}
+
 /// Part `part` of the walk. Whatever it makes has to be as listed. What it does not make another
 /// part has to: for that it prints one digit for every generator key of every listed module.
 fn one_part(part: &str) {
@@ -147,6 +189,7 @@ fn one_part(part: &str) {
             whole.entry(name.clone()).or_insert((digest, Vec::new())).1 = listed;
         }
     }
+    streams_only_what_is_listed(&dir.path().join("sources"), &made);
     let found = faults(LIST, ORIGIN, &whole);
     assert!(found.is_empty(), "part {part}: {}", found.join("\n"));
     println!(
@@ -170,6 +213,81 @@ fn every_module_says_what_it_reads_and_writes() {
     );
     let writes = |l: &&str| !l.ends_with(" 0");
     assert!(ACCESS.lines().skip(1).filter(writes).count() > LIST.lines().count() * 9 / 10);
+}
+
+/// Every listed module with matrix instructions says how far apart its rows lie, and every one
+/// whose distances break the rule of Vulkan has a twin that keeps it: the kernel `even_rows`
+/// takes instead. So a new kernel that breaks the rule fails here until it has one.
+#[test]
+fn every_kernel_with_odd_rows_has_an_even_twin() {
+    let rows = moe_vk::cache_list::parse_rows(ROWS).unwrap();
+    let matrix = moe_vk::matrix_rows::CAPABILITY.to_string();
+    let with_matrices: BTreeSet<&str> = ACCESS
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let fields: Vec<&str> = l.split(' ').collect();
+            let has = fields[3].split(',').any(|c| c == matrix);
+            has.then_some(fields[0])
+        })
+        .collect();
+    let said: BTreeSet<&str> = rows.keys().map(String::as_str).collect();
+    assert!(with_matrices.len() > 300);
+    assert_eq!(
+        said, with_matrices,
+        "run `moe kernels --modules DIR` and take its rows.txt"
+    );
+    let origin: Value = serde_json::from_str(ORIGIN).unwrap();
+    let names = |module: &str| keys(&origin["modules"][module]["generator_keys"]);
+    let mut odd = BTreeSet::new();
+    let mut even = BTreeSet::new();
+    for (module, r) in &rows {
+        let into = if r.odd { &mut odd } else { &mut even };
+        into.extend(names(module));
+    }
+    let twin = |key: &String| format!("{key}{}", moe_vk::even_rows::MARK);
+    let alone: Vec<&String> = odd.iter().filter(|k| !even.contains(&twin(k))).collect();
+    assert!(alone.is_empty(), "odd rows and no even twin: {alone:#?}");
+}
+
+/// The kernels that load their weights past the caches have a twin that does not, reads and writes
+/// the same and is hardly smaller: the hint takes a word per load at most. No other kernel of the
+/// list says it is one of them.
+#[test]
+fn every_kernel_that_streams_its_weights_has_a_twin() {
+    let origin: Value = serde_json::from_str(ORIGIN).unwrap();
+    let modules = origin["modules"].as_object().unwrap();
+    let table = |text: &'static str| -> BTreeMap<&str, &str> {
+        let lines = text.lines().skip(1);
+        lines.filter_map(|l| l.split_once(' ')).collect()
+    };
+    let (access, list) = (table(ACCESS), table(LIST));
+    let size = |m: &str| -> usize { list[m].split(' ').next().unwrap().parse().unwrap() };
+    let mark = moe_vk::weight_loads::MARK;
+    let mut twins = BTreeMap::new();
+    for (name, o) in modules {
+        for key in keys(&o["generator_keys"]) {
+            twins.entry(key).or_insert_with(Vec::new).push(name);
+        }
+    }
+    let mut n = 0;
+    for (name, o) in modules {
+        let names = keys(&o["generator_keys"]);
+        if !names.iter().any(|k| k.ends_with(mark)) {
+            continue;
+        }
+        n += 1;
+        for key in names {
+            let plain = key.strip_suffix(mark).unwrap();
+            assert!(moe_vk::weight_loads::weights(plain).is_some(), "{key}");
+            let same = |t: &&&String| {
+                access[t.as_str()] == access[name.as_str()]
+                    && (0..1024).contains(&(size(name) as i64 - size(t) as i64))
+            };
+            assert!(twins[plain].iter().any(|t| same(&t)), "{key}: no twin");
+        }
+    }
+    assert!(n > 50, "{n}");
 }
 
 /// The check of barriers is worth nothing if it finds nothing: with one barrier less in every
@@ -213,6 +331,12 @@ fn every_module_comes_from_the_generator() {
          (crates/moe-cli/scripts/kernel_cache.py):\n{}",
         found.len(),
         found.join("\n")
+    );
+    let names = generated.values().map(|(_, names)| names);
+    let streamed = |n: &&Vec<String>| n.iter().any(|k| k.ends_with(moe_vk::weight_loads::MARK));
+    assert_eq!(
+        streams_only_what_is_listed(&dir.path().join("sources"), &generated),
+        names.filter(streamed).count()
     );
 
     // The check notices each kind of fault.
@@ -265,6 +389,9 @@ fn every_kernel_runs_alone_in_two_rounds() {
         ("direct-kv/c24576/p4096", "8"),
         ("compact-cross-111/c24576/p4096", "8"),
         ("compact/c65536/p12288", "1"),
+        // Two forms of the experts, by the length of the chunk.
+        ("small-limit/c24576/p4096", "1"),
+        ("small-limit-all/c24576/p10240", "8"),
     ] {
         let dir = TempDir::new("warm-rounds").unwrap();
         let text = moe_kernels(
@@ -282,18 +409,15 @@ fn every_kernel_runs_alone_in_two_rounds() {
 /// beyond the proven length is refused until then.
 #[test]
 fn an_early_server_uses_no_kernel_before_its_two_rounds() {
-    for users in ["1", "8"] {
+    for (setting, users) in [
+        ("preset/c24576/p10240", "1"),
+        ("preset/c24576/p10240", "8"),
+        ("small-limit/c24576/p4096", "1"),
+    ] {
         let dir = TempDir::new("open-at").unwrap();
         let text = moe_kernels(
             &dir.path().join("sources"),
-            &[
-                "--only",
-                "preset/c24576/p10240",
-                "--rounds",
-                users,
-                "--open-at",
-                "4096",
-            ],
+            &["--only", setting, "--rounds", users, "--open-at", "4096"],
         );
         for step in [
             "rounds: ",
@@ -302,7 +426,34 @@ fn an_early_server_uses_no_kernel_before_its_two_rounds() {
             "requests after: ",
         ] {
             let proven = text.lines().find(|l| l.starts_with(step));
-            println!("{users}: {proven:?}");
+            println!("{setting}, {users}: {proven:?}");
+            assert!(proven.is_some(), "{step}");
+        }
+    }
+}
+
+/// The same with memory that grows: the server opens when conversations of the first size are
+/// proven as ever, and the later rounds run the prompt kernels of the longer ones.
+#[test]
+fn a_growing_server_opens_before_its_longer_sizes_are_proven() {
+    for (setting, users) in [
+        ("grow-f32/c262144/p4096", "1"),
+        ("grow-f32/c262144/p4096", "8"),
+        ("grow-fp8/c262144/p4096", "1"),
+    ] {
+        let dir = TempDir::new("open-at-grow").unwrap();
+        let text = moe_kernels(
+            &dir.path().join("sources"),
+            &["--only", setting, "--rounds", users, "--open-at", "24576"],
+        );
+        for step in [
+            "rounds: ",
+            "requests before: ",
+            "later rounds: ",
+            "requests after: ",
+        ] {
+            let proven = text.lines().find(|l| l.starts_with(step));
+            println!("{setting}, {users}: {proven:?}");
             assert!(proven.is_some(), "{step}");
         }
     }

@@ -373,3 +373,35 @@ fn every_pass_is_booked_as_computed() {
     let seen = [full, smaller, cut, wrong, failed];
     assert!(seen.iter().all(|&n| n > 50), "{seen:?}");
 }
+
+/// A pass without a draft step says nothing about whether a second one pays.
+#[test]
+fn a_pass_without_a_draft_is_no_second_step_that_failed() {
+    use crate::toy::{ToyConfig, ToyModel};
+    let toy = ToyConfig {
+        mtp_depth: 2,
+        mtp_step_cost_s: 0.001,
+        ..ToyConfig::default()
+    };
+    let cfg = DriverConfig {
+        policy: Policy::OneOrTwo,
+        max_rows_per_pass: 8,
+        ..DriverConfig::default()
+    };
+    let picker = NoisePicker {
+        seed: 1,
+        temperature: 0.0,
+    };
+    let mut driver = Driver::new(ToyModel::new(toy), picker, cfg);
+    let stop = StopRules::max_new_tokens(1000);
+    driver.start(1, &[1, 2, 3], stop).unwrap();
+    while !driver.conversations[0].drafted_two {
+        driver.step().unwrap();
+    }
+    let learned = driver.conversations[0].second;
+    driver.set_draft(1, Some(false));
+    for _ in 0..20 {
+        assert_eq!(driver.step().unwrap().rows, 1);
+    }
+    assert_eq!(driver.conversations[0].second, learned);
+}

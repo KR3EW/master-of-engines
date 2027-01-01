@@ -11,6 +11,7 @@ mod inspect;
 mod kernels;
 mod limit;
 mod logits;
+mod masks;
 mod model;
 mod oom;
 mod prepare;

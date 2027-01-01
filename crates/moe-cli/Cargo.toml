@@ -18,6 +18,7 @@ libc = "0.2"
 moe-core = { path = "../moe-core" }
 moe-engine = { path = "../moe-engine" }
 moe-format = { path = "../moe-format" }
+moe-grammar = { path = "../moe-grammar" }
 moe-pack = { path = "../moe-pack" }
 moe-ref = { path = "../moe-ref" }
 moe-server = { path = "../moe-server" }

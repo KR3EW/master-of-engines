@@ -32,6 +32,21 @@ pub fn gpu_with_halves(test: &str) -> Option<(Gpu, Kernels)> {
     gpu_with(test, cfg)
 }
 
+/// Like [`gpu`], for kernels that compute with 16-bit floats, with or without matrix
+/// instructions: a device allows them only if it was opened for them.
+pub fn gpu_with_float16(test: &str) -> Option<(Gpu, Kernels)> {
+    let mut cfg = DeviceConfig::for_test(SMALL_SHAPES_MIN_BUFFER_BYTES);
+    cfg.cooperative = true;
+    gpu_with(test, cfg)
+}
+
+/// Like [`gpu`], for kernels with packed integer dot products.
+pub fn gpu_with_integer_dot(test: &str) -> Option<(Gpu, Kernels)> {
+    let mut cfg = DeviceConfig::for_test(SMALL_SHAPES_MIN_BUFFER_BYTES);
+    cfg.integer_dot = true;
+    gpu_with(test, cfg)
+}
+
 /// Like [`gpu`], with the device configuration `cfg`.
 pub fn gpu_with(test: &str, cfg: DeviceConfig) -> Option<(Gpu, Kernels)> {
     let gpu = match Gpu::new(cfg) {

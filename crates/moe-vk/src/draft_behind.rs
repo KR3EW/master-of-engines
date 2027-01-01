@@ -220,7 +220,7 @@ fn took(drawn: &[u32], tokens: &[u32]) -> usize {
 
 fn behind_specs(specs: Option<&[SampleSpec]>, live: usize) -> bool {
     // The draft uses the first row's parameters. A greedy target may now draw on device
-    // even when draft_drawable will keep the caller from taking the prepared draft.
+    // even when draft_params will keep the caller from taking the prepared draft.
     specs.is_some_and(|s| s.len() == live && s.first().is_some_and(|d| d.top_p >= 1.0))
 }
 

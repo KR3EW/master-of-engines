@@ -59,7 +59,7 @@ fn expert(seed: u32) -> ExpertWeights {
 
 #[test]
 fn small_tiles_have_the_bits_of_the_write_path() {
-    let Some((mut gpu, mut kernels)) = common::gpu("small_experts") else {
+    let Some((mut gpu, mut kernels)) = common::gpu_with_float16("small_experts") else {
         return;
     };
     let (l, h) = (SHAPE.latent as usize, SHAPE.hidden as usize);

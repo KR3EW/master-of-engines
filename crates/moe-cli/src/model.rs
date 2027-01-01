@@ -265,6 +265,11 @@ pub struct BackendArgs {
         default_value_if("device_profile", clap::builder::ArgPredicate::IsPresent, "device-f16")
     )]
     pub prefill_rounding: String,
+    /// Vulkan backend, without --device-profile: with --prefill-rounding device-f16, rows of the
+    /// matrix operands in workgroup memory a multiple of 16 bytes apart, as Vulkan asks. Same
+    /// bits; its speed is not measured. A profile has `prefill.even_rows` for it.
+    #[arg(long)]
+    pub prefill_even_rows: bool,
     /// Vulkan backend: GDP state kernel of the prefill path: auto (device profile), head,
     /// default, l4-g8-ahead, l4-g16-ahead. Same bits.
     #[arg(long, default_value = "auto")]
@@ -284,10 +289,17 @@ pub struct BackendArgs {
     /// `moe kernels`: what the modules read and write.
     #[arg(skip)]
     pub kernel_access: std::sync::Arc<moe_vk::compile::AccessTable>,
+    /// `moe kernels`: the kernels asked for become the list of the profile. Everything else with a
+    /// profile asks only for what the list has.
+    #[arg(skip)]
+    pub writes_list: bool,
     /// A start with everything a server does before it opens, on the driver that computes nothing
     /// (`moe rehearse`).
     #[arg(skip)]
     pub rehearsal: bool,
+    /// Host memory for conversations that leave the device (`moe serve --park-bytes`).
+    #[arg(skip)]
+    pub park_bytes: u64,
     /// Bytes the process may take for itself once the model is there. With it the load says the
     /// memory limit in any case, otherwise only if it may be too small.
     #[arg(skip)]
@@ -433,6 +445,9 @@ fn vision_options(form: &str) -> moe_vk::vision::VisionOptions {
     })
 }
 
+/// Tokens the memory for reading prompts is made for first with `--grow-context`.
+const FIRST_SIZE: u32 = 24_576;
+
 /// Conversations open at once with `--grow-context`; what they take decides, not their number.
 const GROW_OPEN: u32 = 1024;
 
@@ -457,7 +472,7 @@ fn grow_options(
     draft_window: u32,
 ) -> moe_vk::backend::memory::GrowOptions {
     // Each class has prefill kernels of its own, which every start uses once.
-    const CLASSES: [u32; 2] = [24_576, 131_072];
+    const CLASSES: [u32; 2] = [FIRST_SIZE, 131_072];
     let mut classes: Vec<u32> = CLASSES.into_iter().filter(|c| *c < context).collect();
     classes.push(context);
     moe_vk::backend::memory::GrowOptions {
@@ -470,6 +485,15 @@ fn grow_options(
         idle_release: (idle_release > 0).then(|| std::time::Duration::from_secs(idle_release)),
         machine: None,
     }
+}
+
+/// System memory a load leaves: for the rest of the machine at least what growing conversations
+/// leave it too, else the start would end at the first of them, after the load. What
+/// `--park-bytes` allows is taken from the same memory.
+fn host_margin(args: &BackendArgs) -> u64 {
+    let rest = if args.grow_context { args.keep_free } else { 0 };
+    rest.max(moe_vk::headroom::HOST_MARGIN)
+        .saturating_add(args.park_bytes)
 }
 
 /// The options of the Vulkan backend for these arguments and context length.
@@ -526,6 +550,7 @@ pub fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, Str
                 None
             },
             max_device_bytes: args.max_gpu_bytes,
+            host_margin: host_margin(args),
             ..LoadOptions::default()
         },
         device: moe_vk::DeviceConfig {
@@ -583,6 +608,10 @@ pub fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, Str
                 "--prefill-rounding: unknown class {} (exact, device-f16)",
                 args.prefill_rounding
             ))?;
+            p.even_rows = args.prefill_even_rows;
+            if p.even_rows && args.prefill_rounding != "device-f16" {
+                return Err("--prefill-even-rows needs --prefill-rounding device-f16".into());
+            }
             if args.prefill_standard_experts {
                 p.expert_kernels = moe_vk::prefill::run::kern2::ExpertKernels::Standard;
             }
@@ -629,6 +658,7 @@ pub fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, Str
             grow.machine = Some(moe_vk::backend::memory::UNLIMITED.into());
         }
         options.max_conversations = GROW_OPEN;
+        options.users = users;
         // Follow-ups continue at a checkpoint, with the tokens of a cold read.
         options.reuse = true;
     }
@@ -762,7 +792,7 @@ pub fn held_that_fit(
     let ((one, max, states), (three, _, more)) = (need(3)?, need(5)?);
     let each = (three.saturating_sub(one) / 2).max(1);
     let max = free.map_or(max, |f| {
-        max.min(f.saturating_sub(moe_vk::headroom::HOST_MARGIN + SPARE))
+        max.min(f.saturating_sub(host_margin(args).saturating_add(SPARE)))
     });
     // The states of all of them lie in one buffer.
     let state = (more.saturating_sub(states) / 2).max(1);
@@ -801,7 +831,56 @@ pub fn plan_with(
 ) -> Result<serde_json::Value, String> {
     let context = context_length(dir).min(args.max_context);
     let mut opts = vulkan_options(&planned(dir, args)?, context)?;
-    vulkan_plan(checkpoint, &mut opts, args.hold)
+    let mut plan = vulkan_plan(checkpoint, &mut opts, args.hold)?;
+    plan["weights"] = args.weights().into();
+    Ok(plan)
+}
+
+/// What tells the weights in `dir` from others with the same names and sizes: a fingerprint of the
+/// parameters, and of each weight file its size, a fingerprint and its times. The fingerprint reads
+/// the header and a few places, so it can miss a model of which only some layers were trained
+/// further; a copy can keep the time of the last change, but on Unix nothing keeps the time of the
+/// last change of the file itself (ctime). A file that was only moved or copied counts as another
+/// one. Takes milliseconds.
+pub fn identity(dir: &Path) -> Result<serde_json::Value, String> {
+    use std::io::Read as _;
+    let named = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let since = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH);
+    let mut out = serde_json::Map::new();
+    for entry in std::fs::read_dir(dir).map_err(named)? {
+        let path = entry.map_err(named)?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let weights = name.ends_with(".safetensors");
+        if !weights && name != "params.json" {
+            continue;
+        }
+        let source = if weights {
+            // The header: its length in eight bytes, then the table.
+            let mut length = [0; 8];
+            std::fs::File::open(&path)
+                .and_then(|mut f| f.read_exact(&mut length))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let header = u64::from_le_bytes(length).saturating_add(8);
+            moe_pack::SourceFingerprint::quick(&path, header)
+        } else {
+            moe_pack::SourceFingerprint::full(&path)
+        }
+        .map_err(|e| e.to_string())?;
+        let mut entry =
+            serde_json::json!({"bytes": source.size, "fingerprint": source.digest.to_string()});
+        if weights {
+            let meta = std::fs::metadata(&path).map_err(named)?;
+            let written = meta.modified().map_err(named)?;
+            entry["written"] = format!("{:?}", since(written)).into();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                entry["changed"] = format!("{}.{:09}", meta.ctime(), meta.ctime_nsec()).into();
+            }
+        }
+        out.insert(name.into_owned(), entry);
+    }
+    Ok(out.into())
 }
 
 /// Opens the checkpoint in `dir`. No weight is read.
@@ -823,8 +902,11 @@ pub fn check_open_at(args: &BackendArgs) -> Result<(), String> {
     if args.profile.is_none() {
         return Err("--open-at needs --device-profile".into());
     }
-    if args.grow_context {
-        return Err("--open-at does not go with --grow-context".into());
+    if args.grow_context && (tokens != FIRST_SIZE || args.max_context <= FIRST_SIZE) {
+        // Everything up to there is proven together, whatever comes later.
+        return Err(format!(
+            "--open-at: with --grow-context only {FIRST_SIZE} goes, and a longer --max-context"
+        ));
     }
     if tokens < OPEN_AT_LEAST || tokens >= args.max_context {
         return Err(format!(
@@ -885,6 +967,7 @@ pub fn load_vulkan(
     let mut opts = vulkan_options(args, context)?;
     opts.device.half_buffers |= args.half_buffers;
     let mut plan = vulkan_plan(&open_headers(dir)?, &mut opts, args.hold)?;
+    plan["weights"] = args.weights().into();
     let first_use = first_use_limit(args.abort_after, args.first_use_abort_after)?;
     if args.profile.is_some() && plan["fits_max_device_bytes"] != true {
         return Err("device profile exceeds the memory limit".into());
@@ -895,6 +978,8 @@ pub fn load_vulkan(
     opts.record_sources = moe_vk::null_driver::enabled() && !args.rehearsal;
     opts.stand_ins = args.rehearsal.then_some(crate::profile::ACCESS);
     opts.record_access = args.kernel_access.clone();
+    let known = args.profile.is_some() && !args.writes_list;
+    opts.listed = known.then_some(crate::profile::KEYS);
     let shortlist = opts.draft_shortlist;
     let start = std::time::Instant::now();
     let mut backend = VkBackend::open_replay(
@@ -942,6 +1027,10 @@ pub fn load_vulkan(
         keep: true,
         context: args.open_at.map_or(all, |n| n as usize),
         beside: false,
+        prompts: match args.open_at {
+            Some(_) => WarmPrompts::First,
+            None => WarmPrompts::All,
+        },
     };
     for (round, isolated) in [true, true, false].into_iter().enumerate().skip(first) {
         moe_vk::audit::advance();
@@ -990,14 +1079,33 @@ pub fn load_vulkan(
     plan["first_use_abort_after_s"] = serde_json::json!(first_use);
     if let Some(open_at) = args.open_at {
         plan["open_at"] = serde_json::json!(open_at);
+        // Longer sizes are proven with one conversation, which goes from prompt to prompt.
+        let places = if args.grow_context {
+            1
+        } else {
+            proof_places(how.users)
+        };
+        // Without it a start with everything proven first would end as well.
+        backend
+            .room_for_proof()
+            .map_err(|e| format!("first use: {e}"))?;
         let later = LaterRounds {
             rounds: WarmRounds {
                 long: None,
                 keep: true,
                 context: all,
                 beside: true,
+                prompts: if args.grow_context {
+                    WarmPrompts::Longer
+                } else {
+                    WarmPrompts::First
+                },
             },
-            how,
+            how: WarmUse {
+                // As in a start that proves everything first: longer sizes are for prompts.
+                write: !args.grow_context,
+                ..how
+            },
             next: 1,
             budget: args.budget,
             abort_after: args.abort_after,
@@ -1005,7 +1113,7 @@ pub fn load_vulkan(
             fold: how.one && !moe_vk::null_driver::enabled(),
             seconds: 0.0,
         };
-        backend.prove_later(u64::from(open_at), proof_places(how.users), Box::new(later));
+        backend.prove_later(u64::from(open_at), places, Box::new(later));
         eprintln!(
             "{}",
             serde_json::json!({"event":"ready","up_to_tokens":open_at,"complete":false})
@@ -1103,7 +1211,12 @@ fn open_early(vk: &mut VkBackend, open_at: usize, chunk: usize) -> Result<(), St
         .and_then(|()| read_prompt(vk, conversation, longest, chunk))
         .and_then(|()| vk.close(conversation))
         .map_err(|e| format!("long prompt: {e}"))?;
-    proven_alone(vk, "requests after", WALK_BEFORE + 1, &[LATER_ROUND])
+    // Longer sizes of growing memory add to the first proof, a longer context repeats it.
+    let first_too: &[u8] = match vk.further_classes().is_empty() {
+        true => &[LATER_ROUND],
+        false => &[0, LATER_ROUND],
+    };
+    proven_alone(vk, "requests after", WALK_BEFORE + 1, first_too)
 }
 
 fn read_prompt(
@@ -1251,8 +1364,19 @@ struct WarmRounds {
     keep: bool,
     /// The context the long prompt nearly fills.
     context: usize,
-    /// Only the long prompt, in conversations beside those of requests.
+    /// In conversations beside those of requests, without a short prompt.
     beside: bool,
+    prompts: WarmPrompts,
+}
+
+/// Which prompts the rounds read.
+#[derive(Clone, Copy, PartialEq)]
+enum WarmPrompts {
+    All,
+    /// Those within [`WarmRounds::context`].
+    First,
+    /// Those for the longer sizes of memory that grows ([`VkBackend::further_classes`]).
+    Longer,
 }
 
 /// How the rounds use the backend; the same in all of them.
@@ -1294,7 +1418,7 @@ impl moe_vk::backend::LaterProof for LaterRounds {
         let isolated = round < 3;
         eprintln!(
             "{}",
-            serde_json::json!({"event":"proof","round":round,"of":3,"up_to_tokens":self.rounds.context})
+            serde_json::json!({"event":"proof","round":round,"of":3,"up_to_tokens":vk.max_context()})
         );
         if round == 1 {
             vk.begin_proof();
@@ -1306,14 +1430,28 @@ impl moe_vk::backend::LaterProof for LaterRounds {
         vk.note_walk_round(LATER_ROUND + round - 1);
         moe_vk::audit::enter_round(round);
         vk.warm_mode(isolated);
-        if !isolated {
+        if !isolated && self.how.write {
             vk.forget_folds();
         }
         let budget = if isolated { 1.0 } else { 0.5 } * self.budget;
         vk.set_submission_limits(budget, self.abort_after);
         vk.set_prefill_budget((!isolated).then_some(self.budget * 0.2));
         self.rounds.keep = isolated;
-        let (elapsed, _) = warm_up(vk, &mut self.rounds, self.how)?;
+        let elapsed = match warm_up(vk, &mut self.rounds, self.how) {
+            Ok((elapsed, _)) => elapsed,
+            Err(e @ moe_vk::Error::NoRoom(_)) if self.rounds.prompts == WarmPrompts::Longer => {
+                // Other programs took the memory: the round is due again as a whole.
+                if moe_core::Backend::committed_len(vk, BESIDE + 1).is_some() {
+                    moe_core::Backend::close(vk, BESIDE + 1)?;
+                }
+                vk.end_warm_classes()?;
+                vk.reset_prefill_learning();
+                moe_vk::audit::leave_round();
+                self.next = round;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         self.seconds += elapsed;
         vk.reset_prefill_learning();
         moe_vk::audit::leave_round();
@@ -1321,7 +1459,7 @@ impl moe_vk::backend::LaterProof for LaterRounds {
             vk.end_proof();
             eprintln!(
                 "{}",
-                serde_json::json!({"event":"ready","up_to_tokens":self.rounds.context,"complete":true,"proof_s":self.seconds})
+                serde_json::json!({"event":"ready","up_to_tokens":vk.max_context(),"complete":true,"proof_s":self.seconds})
             );
         }
         Ok(!isolated)
@@ -1412,6 +1550,11 @@ impl Reproof {
             // Longer than the indexer takes without choosing, so that it chooses once.
             context: context.max(topk + 600).min(vk.max_context() as usize),
             beside: self.beside,
+            prompts: if self.beside {
+                WarmPrompts::First
+            } else {
+                WarmPrompts::All
+            },
         };
         let how = WarmUse {
             write: changed == Changed::Writing,
@@ -1566,7 +1709,11 @@ fn warm_up(
         }
         // The long conversation stays open next to the short one, a copy or all users.
         let stays = vk.max_conversations() as usize >= (users as usize + 2).max(3);
-        let (skip, first) = if rounds.beside { (1, BESIDE) } else { (0, 0) };
+        let (skip, first) = match (rounds.prompts, rounds.beside) {
+            (WarmPrompts::Longer, _) => (2, BESIDE),
+            (_, true) => (1, BESIDE),
+            (_, false) => (0, 0),
+        };
         for (i, want) in [short, longest].into_iter().enumerate().skip(skip) {
             let conversation = first + i as u64 + 1;
             let chunk = vk.prefill_chunk().unwrap_or(2048).max(1);
@@ -1688,34 +1835,53 @@ fn warm_up(
             }
             if i == 0 {
                 vk.close(conversation)?;
+                // Chunks up to a limit have expert kernels of their own. The short prompt ran them
+                // too, but this is the largest work they get.
+                let limit = (vk.small_experts_rows() as usize).min(longest);
+                if limit > short {
+                    warm_prompt(vk, conversation, limit, options)?;
+                }
             } else if !rounds.keep || rounds.long.is_none() {
                 rounds.long = None;
                 vk.close(conversation)?;
             }
         }
-        if rounds.beside {
+        if rounds.prompts == WarmPrompts::First {
             return Ok(());
         }
         // The prompt kernels of longer contexts, on a prompt of two chunks.
+        let conversation = first + 1;
         for class in vk.further_classes() {
             vk.warm_prefill_class(class)?;
             for n in [short, vk.prefill_chunk().unwrap_or(2048).max(1) + short] {
-                vk.open(1)?;
-                let mut task = vk.prefill_begin(moe_core::prefill::PrefillRequest {
-                    conversation: 1,
-                    tokens: warm_tokens(10, n, vocab),
-                    options,
-                    checkpoints_at: vec![n as u64],
-                    outputs: Vec::new(),
-                    chunk: vk.prefill_chunk().unwrap_or(2048).max(1),
-                })?;
-                while !vk.prefill_step(&mut task)?.done {}
-                vk.close(1)?;
+                warm_prompt(vk, conversation, n, options)?;
             }
         }
         vk.end_warm_classes()
     })();
     result.map(|()| (started.elapsed().as_secs_f64(), two_rows))
+}
+
+/// Reads a prompt of `n` tokens in a conversation that is closed again.
+fn warm_prompt(
+    vk: &mut VkBackend,
+    conversation: u64,
+    n: usize,
+    options: moe_core::PassOptions,
+) -> Result<(), moe_vk::Error> {
+    use moe_core::Backend as _;
+    let vocab = vk.desc().vocab;
+    vk.open(conversation)?;
+    let mut task = vk.prefill_begin(moe_core::prefill::PrefillRequest {
+        conversation,
+        tokens: warm_tokens(10, n, vocab),
+        options,
+        checkpoints_at: vec![n as u64],
+        outputs: Vec::new(),
+        chunk: vk.prefill_chunk().unwrap_or(2048).max(1),
+    })?;
+    while !vk.prefill_step(&mut task)?.done {}
+    vk.close(conversation)
 }
 
 /// Rows of `n` in total over conversations that all stand at their entry of `at`, handed out
@@ -2037,6 +2203,17 @@ pub fn check_dir(dir: &Path) -> Result<(), String> {
             missing.join(", ")
         ))
     }
+}
+
+/// [`load`] for a server: afterwards the file of `head_screen` (half a GB) is on the device only.
+pub fn load_once(
+    dir: &Path,
+    model_id: Option<&str>,
+    args: &mut BackendArgs,
+) -> Result<Loaded, String> {
+    let loaded = load(dir, model_id, args)?;
+    args.screen = None;
+    Ok(loaded)
 }
 
 /// Opens the checkpoint and the tokenizer in `dir` on the chosen backend. Every failure names
@@ -2415,6 +2592,60 @@ mod tests {
         assert_eq!(free(200), all);
         assert!(free(97) < all && free(97) > 1);
         assert_eq!(free(20), 1);
+        // Memory promised to parked conversations is not free for places on the device.
+        let parked = |gb: u64| {
+            let mut args = args.clone();
+            args.park_bytes = gb * 1_000_000_000;
+            held_that_fit(&dir, &args, None, Some(107_000_000_000)).unwrap()
+        };
+        assert_eq!((parked(0), parked(10)), (free(107), free(97)));
+        assert!(parked(10) < parked(0));
+    }
+
+    /// A load leaves what `--keep-free` and `--park-bytes` ask for, not only its own distance.
+    #[test]
+    fn a_load_leaves_what_was_promised() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: BackendArgs,
+        }
+        let margin = |words: &[&str], park: u64| {
+            let line = [&["moe", "--backend", "vulkan"][..], words].concat();
+            let mut args = Line::try_parse_from(line).unwrap().backend;
+            args.park_bytes = park;
+            vulkan_options(&args, 8192).unwrap().load.host_margin
+        };
+        let usual = moe_vk::headroom::HOST_MARGIN;
+        assert_eq!(margin(&[], 0), usual);
+        assert_eq!(margin(&[], 5 << 30), usual + (5 << 30));
+        let grow = |free| margin(&["--grow-context", "--keep-free", free], 0);
+        assert_eq!(grow("40G"), parse_bytes("40G").unwrap());
+        assert_eq!(grow("1G"), usual);
+    }
+
+    /// The server keeps no copy of the screen in its own memory once it is on the device.
+    #[test]
+    fn the_screen_goes_after_the_load() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: BackendArgs,
+        }
+        let Some(dir) = std::env::var_os("MOE_TINY_MODEL_DIR") else {
+            eprintln!("skipped: MOE_TINY_MODEL_DIR is not set");
+            return;
+        };
+        let line = ["moe", "--backend", "reference"];
+        let mut args = Line::try_parse_from(line).unwrap().backend;
+        let screen = std::sync::Arc::new(moe_vk::head::screen::ScreenData::blank(64));
+        let held = std::sync::Arc::downgrade(&screen);
+        args.screen = Some(screen);
+        let loaded = load_once(Path::new(&dir), None, &mut args).unwrap();
+        assert!(held.upgrade().is_none());
+        drop(loaded);
     }
 
     #[test]

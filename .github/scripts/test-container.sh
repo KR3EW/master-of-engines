@@ -53,6 +53,23 @@ RENDER_NODE=/dev/null compose run --rm --no-deps --entrypoint bash moe -c '
 RENDER_NODE=/dev/null MOE_UID=12345 compose run --rm --no-deps --entrypoint bash moe -c 'touch /cache/y && rm /cache/y'
 passed "compose.yaml: starts, writes to its cache only, also as another user"
 
+# Conversations on a disk: a directory from outside, in which the server makes its own.
+with_disk() { docker compose --file "$HERE/container/compose.yaml" --file "$HERE/container/disk.yaml" "$@"; }
+if (unset DISK_DIR && with_disk config >/dev/null 2>&1); then fail "disk.yaml does without DISK_DIR"; fi
+DISK_DIR="$(mktemp -d)"
+export DISK_DIR
+chmod 777 "$DISK_DIR"
+with_disk config >disk.txt
+grep -q -e '--disk-dir=/conversations/moe' disk.txt || fail "disk.yaml does not name the directory"
+if grep -q -e '--copy-blocks' disk.txt; then fail "both lists of options are used"; fi
+RENDER_NODE=/dev/null with_disk run --rm --no-deps --entrypoint bash moe -c '
+  set -e
+  mkdir -m 700 /conversations/moe; touch /conversations/moe/x; rm -r /conversations/moe'
+if RENDER_NODE=/dev/null DISK_DIR="$DISK_DIR/none" with_disk run --rm --no-deps --entrypoint true moe 2>/dev/null; then
+  fail "disk.yaml makes a directory where the disk is not mounted"
+fi
+passed "disk.yaml: writes conversations to the directory it is given, and needs one"
+
 # With the profile and without the GPU it has to end by itself, with a reason.
 got=0
 RENDER_NODE=/dev/null timeout 120 docker compose --file "$HERE/container/compose.yaml" run --rm --no-deps moe \

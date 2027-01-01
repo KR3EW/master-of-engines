@@ -1,0 +1,18 @@
+[package]
+name = "moe-grammar"
+description = "Token masks for JSON and JSON Schema output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+moe-tokenizer = { path = "../moe-tokenizer" }
+serde_json = "1"
+
+[lints]
+workspace = true

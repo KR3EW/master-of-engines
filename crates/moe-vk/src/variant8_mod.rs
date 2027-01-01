@@ -51,6 +51,9 @@ pub struct FastChoice {
     pub draft_one: bool,
     /// How several conversations draft.
     pub draft_group: crate::head::DraftGroup,
+    /// Drafts of requests with a nucleus filter are drawn without it, on the device. The pass
+    /// that verifies them keeps the filter, so no token depends on it. No kernel of its own.
+    pub draft_free: bool,
     /// Packed proposal panel size for a one-row draft chain. Zero keeps the exact list.
     pub draft_panel: u32,
     /// Router with the grouping by all lanes.
@@ -100,6 +103,8 @@ pub struct FastChoice {
     /// One rounding per weight in the products of the write path ([`crate::fuse`]): other bits,
     /// the same at every row count.
     pub mul_add: bool,
+    /// The weights are loaded past the caches ([`crate::weight_loads`]).
+    pub weight_stream: bool,
     /// The scans of the head read their logits through shared memory.
     pub head_copy: bool,
     /// The screened head draws with `top_k` and `top_p` too ([`crate::head::HeadSpec::rank`]).
@@ -155,6 +160,7 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
             "draft_group",
             vec!["std".into(), "kept".into(), "together".into()],
         ),
+        ("draft_filter", vec!["std".into(), "free".into()]),
         ("router", vec!["std".into(), "group".into()]),
         ("router_next", vec!["std".into(), "free".into()]),
         ("host_read", vec!["std".into(), "lean".into()]),
@@ -178,6 +184,7 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
         ("wave_load", vec!["std".into(), "ahead".into()]),
         ("mtp_context", vec!["std".into(), "rows".into()]),
         ("mul_add", vec!["std".into(), "fma".into()]),
+        ("weight_loads", vec!["std".into(), "stream".into()]),
         ("head_scan", vec!["std".into(), "copy".into()]),
         ("head_rank", vec!["std".into(), "free".into()]),
         ("index_sieve", vec!["std".into(), "coarse".into()]),
@@ -235,6 +242,7 @@ impl FastChoice {
                 ("wave_load", n) => c.wave_load = n == "ahead",
                 ("mtp_context", n) => c.context_rows = n == "rows",
                 ("mul_add", n) => c.mul_add = n == "fma",
+                ("weight_loads", n) => c.weight_stream = n == "stream",
                 ("head_scan", n) => c.head_copy = n == "copy",
                 ("head_rank", n) => c.head_rank = n == "free",
                 ("index_sieve", n) => c.index_sieve = n == "coarse",
@@ -271,6 +279,7 @@ impl FastChoice {
                         _ => crate::head::DraftGroup::Apart,
                     }
                 }
+                ("draft_filter", n) => c.draft_free = n == "free",
                 ("router", n) => c.router_group = n == "group",
                 ("router_next", n) => c.router_free = n == "free",
                 ("host_read", n) => c.host_lean = n == "lean",
@@ -316,6 +325,7 @@ impl FastChoice {
             (self.dattn_tile_wave, "dattn_tile", "wave"),
             (self.head_keep, "head_rows", "keep"),
             (self.draft_chains, "draft_order", "chains"),
+            (self.draft_free, "draft_filter", "free"),
             (self.up_first, "moe_up", "first"),
             (self.expert_early == 5, "expert_start", "early"),
             (self.expert_early == 2, "expert_start", "all"),
@@ -325,6 +335,7 @@ impl FastChoice {
             (self.context_rows, "mtp_context", "rows"),
             (self.wave_load, "wave_load", "ahead"),
             (self.mul_add, "mul_add", "fma"),
+            (self.weight_stream, "weight_loads", "stream"),
             (self.head_copy, "head_scan", "copy"),
             (self.head_rank, "head_rank", "free"),
             (self.index_sieve, "index_sieve", "coarse"),
@@ -526,6 +537,8 @@ mod tests {
             ("draft_panel", "32768"),
             ("wave_load", "ahead"),
             ("draft_group", "together"),
+            ("draft_filter", "free"),
+            ("weight_loads", "stream"),
         ] {
             m.insert(k.into(), v.into());
         }

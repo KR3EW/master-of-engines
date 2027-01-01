@@ -38,6 +38,10 @@ struct DiskArgs {
     /// until the next day.
     #[arg(long, value_name = "BYTES", value_parser = model::parse_bytes, default_value = "200G", requires = "disk_dir")]
     disk_bytes_per_day: u64,
+    /// Bytes of that disk that stay free for everything else (suffix K, M, G, T). If less would be
+    /// left nothing more is written, whoever filled it, until there is room again. 0: not looked at.
+    #[arg(long, value_name = "BYTES", value_parser = model::parse_bytes, default_value = "0", requires = "disk_dir")]
+    disk_keep_free: u64,
     /// Conversations with fewer tokens are read again instead.
     #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1024..), default_value_t = 8192, requires = "disk_dir")]
     disk_min_tokens: u32,
@@ -46,18 +50,19 @@ struct DiskArgs {
     /// longer than that before it is killed (`docker stop` waits 10 s). 0: none.
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u32).range(..=3600), default_value_t = 7, requires = "disk_dir")]
     save_on_stop: u32,
+    /// `on`: while all --users write, the conversation of the request that is next comes back from
+    /// disk already, if there is memory for it beside the others. The order stays, and the answers
+    /// are the same. `off` (default): it is fetched when it is its turn, and that place waits.
+    #[arg(long, default_value = "off", value_parser = ["on", "off"], requires = "disk_dir")]
+    fetch_ahead: String,
 }
 
 impl DiskArgs {
-    /// The options for the engine. The directory is opened once here, so that one that cannot
-    /// be used is an error before anything is served.
-    fn options(&self, origin: String) -> Result<Option<moe_engine::DiskOptions>, String> {
-        use moe_engine::shelf::{Keep, Shelf, ShelfConfig};
-        let Some(dir) = &self.disk_dir else {
-            return Ok(None);
-        };
-        let shelf = ShelfConfig {
-            dir: dir.clone(),
+    /// The directory and its limits.
+    fn shelf(&self, origin: String) -> Option<moe_engine::shelf::ShelfConfig> {
+        use moe_engine::shelf::{Keep, ShelfConfig};
+        Some(ShelfConfig {
+            dir: self.disk_dir.clone()?,
             keep: if self.disk_keep == "restarts" {
                 Keep::Restarts
             } else {
@@ -65,10 +70,26 @@ impl DiskArgs {
             },
             max_bytes: self.disk_bytes,
             max_bytes_per_day: self.disk_bytes_per_day,
+            keep_free: self.disk_keep_free,
             page: 1,
             origin,
+        })
+    }
+
+    /// Whether the directory can be used, if there is one.
+    fn check(&self) -> Result<(), String> {
+        self.shelf(String::new()).map_or(Ok(()), |shelf| {
+            moe_engine::shelf::Shelf::check_dir(&shelf).map_err(|e| format!("--disk-dir: {e}"))
+        })
+    }
+
+    /// The options for the engine. The directory is looked at once more, so that one that cannot
+    /// be used is an error before anything is served.
+    fn options(&self, origin: String) -> Result<Option<moe_engine::DiskOptions>, String> {
+        self.check()?;
+        let Some(shelf) = self.shelf(origin) else {
+            return Ok(None);
         };
-        Shelf::check_dir(&shelf).map_err(|e| format!("--disk-dir: {e}"))?;
         Ok(Some(moe_engine::DiskOptions {
             shelf,
             min_tokens: self.disk_min_tokens as usize,
@@ -152,7 +173,7 @@ pub(crate) fn prompts_of(args: &model::BackendArgs) -> String {
     }
     for name in args.profile.iter().flat_map(|p| p.rounding_prompts()) {
         out.push_str("\nprompts: ");
-        out.push_str(name);
+        out.push_str(&name);
     }
     out
 }
@@ -162,6 +183,11 @@ pub(crate) fn prompts_of(args: &model::BackendArgs) -> String {
 fn weights_of(args: &model::BackendArgs) -> String {
     match &args.packed {
         Some(p) => format!("\n{}", p.recipe.hash()),
+        // A file can be edited under its name.
+        None if args.tier.ends_with(".json") => match model::recipe(&args.tier) {
+            Ok(recipe) => format!("\n{:?}", recipe.map(|r| r.hash())),
+            Err(e) => format!("\n{e}"),
+        },
         None => format!("\n{}", args.tier),
     }
 }
@@ -212,9 +238,10 @@ fn disk_origin(
     files.sort();
     let part = |name: &str| plan.map(|p| p[name].to_string()).unwrap_or_default();
     Ok(format!(
-        "{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}",
         env!("CARGO_PKG_VERSION"),
         files.join("\n"),
+        model::identity(model)?,
         part("kernels"),
         part("profile_startup"),
         crate::profile::KEYS
@@ -249,8 +276,8 @@ pub struct Args {
     /// Open the server as soon as conversations of up to this many tokens are proven on the
     /// device. Longer ones are proven when no request is there; a request that needs one
     /// waits for it, and so do the others meanwhile. `/health` says how far the server is
-    /// (`ready_up_to_tokens`). Needs --device-profile; not with --grow-context. Default:
-    /// everything is proven before the server opens.
+    /// (`ready_up_to_tokens`). Needs --device-profile; with --grow-context only 24576 goes.
+    /// Default: everything is proven before the server opens.
     #[arg(long, value_name = "TOKENS")]
     open_at: Option<u32>,
     /// If the memory of the machine runs out, let the system end this server before other
@@ -272,6 +299,13 @@ pub struct Args {
     /// May be given up to eight times. Needs room for finished conversations.
     #[arg(long, value_name = "FILE")]
     read_first: Vec<PathBuf>,
+    /// Reuse what was read only for requests with the same `prompt_cache_key` (or `user`), so
+    /// that nobody learns from `cached_tokens` or from the time to the first word what others
+    /// have asked. A request without a key reads its whole prompt every time. What --read-first
+    /// reads is shared by all. Keys must be hard to guess. Off: every common beginning is shared.
+    /// Not with --vision.
+    #[arg(long)]
+    separate_keys: bool,
     /// With --device-profile radeon-8060s: switch on what `moe tune` found faster on this
     /// machine. Results of another device, driver, version of moe or power setting are not
     /// used, and the log says so.
@@ -365,6 +399,14 @@ pub struct Args {
     /// a profile switches them on: blocks can change tokens.
     #[arg(long)]
     copy_numbered: bool,
+    /// `on`: a chat model opens its reasoning with a marker nobody sees. Expect it, and check it in
+    /// the first writing pass together with what comes behind it: the first visible text comes a
+    /// pass sooner, and beside prompts that wait also up to `--read-pause-ms`. Where the answer
+    /// begins otherwise it costs one row. The tokens are the same, except that with
+    /// `--copy-blocks` changes in scheduling can change individual ones. Needs drafts (not
+    /// `--draft off`). `off` (default): nothing is expected.
+    #[arg(long, default_value = "off", value_parser = ["on", "off"])]
+    expect_reasoning: String,
     /// With --vision: longest side a picture is read with, in pixels (default 1540, the most the
     /// model takes). A photo of 4032 x 3024 takes 2352 tokens at 1540 and 1064 at 1024, and the
     /// encoder about a third of the time; small print may become unreadable.
@@ -588,6 +630,23 @@ fn copies_numbered(
     Ok(true)
 }
 
+/// `--expect-reasoning`, a draft like any other: without drafts nothing is checked.
+fn expects_reasoning(
+    args: &Args,
+    backend: &model::BackendArgs,
+    variable: Option<&str>,
+) -> Result<bool, String> {
+    if args.expect_reasoning != "on" {
+        return Ok(false);
+    }
+    if draft_policy(args, backend, variable)? == moe_engine::Policy::Off {
+        return Err(
+            "--expect-reasoning needs drafts: leave out --draft off or MOE_DRAFT=off".into(),
+        );
+    }
+    Ok(true)
+}
+
 /// One sentence for the start log: what the free memory is enough for.
 fn room_message(
     room: moe_vk::backend::memory::ConversationRoom,
@@ -639,6 +698,12 @@ fn no_disk_message(conversations: u64, context: u32, format: &str) -> Option<Str
     ))
 }
 
+/// Requests the server hands to the engine at once: those it computes and, with `--fetch-ahead on`,
+/// the next one, whose conversation it cannot fetch before it knows of it.
+fn handed_over(config: &moe_engine::EngineConfig) -> usize {
+    config.max_active + usize::from(config.fetch_ahead)
+}
+
 /// How `users` conversations share the passes and the reading of prompts.
 pub(crate) fn share_passes(
     config: &mut moe_engine::EngineConfig,
@@ -679,6 +744,7 @@ pub(crate) fn share_passes(
 
 /// How many finished conversations fit beside the users, for the weights of this start.
 fn count_places(args: &Args, backend: &mut model::BackendArgs) -> Result<(), String> {
+    backend.park_bytes = args.park_bytes;
     if backend.profile.is_some() || args.hold.is_some() {
         // A plan is made for the memory of the profile, a start for what is free now as well.
         let real = !args.plan_only;
@@ -689,6 +755,8 @@ fn count_places(args: &Args, backend: &mut model::BackendArgs) -> Result<(), Str
         // The later rounds take places of finished conversations, and two must be left.
         let needed = model::proof_places(backend.users.unwrap_or(1)) as u32 + 2;
         if let (Some(_), Some(held)) = (backend.open_at, backend.hold)
+            // Memory that grows holds what fits, not a number of conversations.
+            && !backend.grow_context
             && held < needed
         {
             log(
@@ -740,6 +808,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     grows_with_blocks(&backend)?;
     let draft_variable = std::env::var("MOE_DRAFT").ok();
     let copy_numbered = copies_numbered(args, &backend, draft_variable.as_deref())?;
+    let expect_reasoning = expects_reasoning(args, &backend, draft_variable.as_deref())?;
     if backend.profile.is_some() && backend.vision.is_some() && !backend.rehearsal {
         // Known now, not after minutes of loading.
         return Err(
@@ -762,6 +831,9 @@ pub fn run(args: &Args) -> Result<String, String> {
         log(&json!({"event": "linux", "warning": warning}));
     }
     // Before the model is loaded, like everything that can be wrong with the arguments.
+    if args.separate_keys && backend.vision.is_some() {
+        return Err("--separate-keys does not go with --vision: a picture is computed once for all who send it".into());
+    }
     if args.read_first.len() > crate::begin::MOST {
         return Err(format!(
             "--read-first: at most {} files",
@@ -785,6 +857,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     if !backend.rehearsal {
         Server::check_address(&config)
             .map_err(|e| format!("cannot listen on {}:{}: {e}", config.host, config.port))?;
+        args.disk.check()?;
     }
     let draft = draft_policy(args, &backend, draft_variable.as_deref())?;
     // Without the file the server starts all the same and makes it when it is idle.
@@ -851,7 +924,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         ),
     ];
     backend.process_bytes = Some(planned.iter().map(|p| p.1).sum());
-    let mut loaded = model::load(&args.model, args.model_id.as_deref(), &backend)?;
+    let mut loaded = model::load_once(&args.model, args.model_id.as_deref(), &mut backend)?;
     if let Some(line) = &oom {
         log(line);
     }
@@ -867,9 +940,18 @@ pub fn run(args: &Args) -> Result<String, String> {
         if let Some(work) = work {
             vk.set_spare_work(work);
         }
+        if let Some(first) = &vk.model().report.pack_cache {
+            crate::calibrate::record_later(&args.model, first);
+        }
     }
     if let Some(plan) = &loaded.memory_plan {
         log(&json!({"event": "memory_plan", "plan": plan}));
+    }
+    if let Some(c) = moe_vk::null_driver::counted_memory() {
+        log(
+            &json!({"event": "counted_memory", "peak": c.peak, "expected": c.expected,
+            "at_peak": c.at_peak}),
+        );
     }
     let mut engine_config = model::engine_config(&loaded, draft);
     if backend.profile.is_some() || backend.users.is_some() {
@@ -903,6 +985,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         origin.push_str(chains_of(&backend));
         origin.push_str(&driver_of(&loaded.backend));
         engine_config.disk = args.disk.options(origin)?;
+        engine_config.fetch_ahead = args.disk.fetch_ahead == "on";
     }
     let (held_limit, held_source) = match args.max_held_bytes {
         Some(bytes) => (bytes, "command line".to_owned()),
@@ -923,6 +1006,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     };
     config.priority = engine_config.priority != moe_engine::Priority::Off;
     config.copy_numbered = copy_numbered;
+    config.expect_reasoning = expect_reasoning;
     engine_config.read_in_turns = args.read_in_turns == "on";
     if engine_config.background && engine_config.max_held < 2 {
         return Err(
@@ -930,6 +1014,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         );
     }
     choose_sources(&mut engine_config, &args.draft_sources);
+    engine_config.separate_keys = args.separate_keys;
     engine_config.pictures = backend.vision.is_some();
     engine_config.picture_side = args.vision_side;
     if engine_config.pictures && std::env::var_os("MOE_MAX_BODY_BYTES").is_none() {
@@ -975,6 +1060,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     let rehearsal = backend.rehearsal;
     if rehearsal
         && backend.grow_context
+        && !moe_vk::null_driver::counts_memory()
         && let model::AnyBackend::Vulkan(vk) = &mut loaded.backend
     {
         let users = backend.users.unwrap_or(1) as usize;
@@ -987,12 +1073,19 @@ pub fn run(args: &Args) -> Result<String, String> {
     let model::Loaded {
         backend, tokenizer, ..
     } = loaded;
-    let codec: Arc<dyn ChatCodec> =
-        Arc::new(TekkenCodec::new(tokenizer).map_err(|e| format!("prompt format: {e}"))?);
+    let mut codec = TekkenCodec::new(tokenizer).map_err(|e| format!("prompt format: {e}"))?;
+    if config.structured_output {
+        let masks = crate::masks::JsonMasks::new(codec.tokenizer())
+            .map_err(|e| format!("structured output: {e}"))?;
+        codec = codec
+            .with_masks(Arc::new(masks))
+            .map_err(|e| format!("structured output: {e}"))?;
+    }
+    let codec: Arc<dyn ChatCodec> = Arc::new(codec);
     // The engine shares passes between conversations; let the server use that unless the
     // operator set a limit.
     if std::env::var_os("MOE_MAX_CONCURRENT").is_none() {
-        config.max_concurrent = engine_config.max_active;
+        config.max_concurrent = handed_over(&engine_config);
     }
     let with_pictures = engine_config.pictures;
     let engine = Arc::new(
@@ -1085,6 +1178,33 @@ mod tests {
         assert_eq!(usual.1, original.1);
     }
 
+    /// The engine can only fetch for a request it has. Off by default, and nothing without a disk.
+    #[test]
+    fn with_fetch_ahead_the_engine_gets_one_request_more() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[arg(long)]
+            grow_context: bool,
+            #[command(flatten)]
+            disk: DiskArgs,
+        }
+        let disk = ["moe", "--grow-context", "--disk-dir", "x"];
+        let usual = Line::try_parse_from(disk).unwrap();
+        assert!(usual.grow_context);
+        assert_eq!(usual.disk.fetch_ahead, "off");
+        let on = disk.iter().chain(&["--fetch-ahead", "on"]);
+        assert_eq!(Line::try_parse_from(on).unwrap().disk.fetch_ahead, "on");
+        assert!(Line::try_parse_from(["moe", "--fetch-ahead", "on"]).is_err());
+        let mut config = moe_engine::EngineConfig {
+            max_active: 2,
+            ..Default::default()
+        };
+        assert_eq!(handed_over(&config), 2);
+        config.fetch_ahead = true;
+        assert_eq!(handed_over(&config), 3);
+    }
+
     /// Without a disk the ones that do not stay are read again, and nobody would know why.
     #[test]
     fn few_long_conversations_without_a_disk_are_a_warning() {
@@ -1164,6 +1284,7 @@ mod tests {
                 keep: Keep::Restarts,
                 max_bytes: 1 << 20,
                 max_bytes_per_day: 1 << 20,
+                keep_free: 0,
                 page: 1,
                 origin: format!("everything else{origin}"),
             })
@@ -1191,6 +1312,100 @@ mod tests {
             drop(s);
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn the_limits_of_the_disk_reach_the_shelf() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            disk: DiskArgs,
+            #[arg(long)]
+            grow_context: bool,
+        }
+        let dir = std::env::temp_dir().join(format!("moe-limits-{}", std::process::id()));
+        let limits = |more: &[&str]| {
+            let mut words = vec!["moe", "--grow-context", "--disk-dir", dir.to_str().unwrap()];
+            words.extend(more);
+            let cli = Cli::parse_from(words);
+            assert!(cli.grow_context);
+            let shelf = cli.disk.options(String::new()).unwrap().unwrap().shelf;
+            (shelf.max_bytes, shelf.max_bytes_per_day, shelf.keep_free)
+        };
+        let gb = 1 << 30;
+        assert_eq!(limits(&[]), (100 * gb, 200 * gb, 0));
+        let named = [
+            "--disk-bytes=30G",
+            "--disk-bytes-per-day=60G",
+            "--disk-keep-free=20G",
+        ];
+        assert_eq!(limits(&named), (30 * gb, 60 * gb, 20 * gb));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Another model under the same names and with the same sizes, as after fine-tuning: rows of the
+    /// old weights must not go on with the new ones, wherever the difference is and whatever the
+    /// time of the last change says.
+    #[test]
+    fn weights_of_the_same_size_are_another_origin() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let base = moe_format::testing::TempDir::new("moe-replaced").unwrap();
+        let model = base.path().join("model");
+        crate::kernels::write_headers(&model).unwrap();
+        let of = || moe_pack::Digest::of(disk_origin(&model, None).unwrap().as_bytes());
+        let first = of();
+        assert_eq!(first, of());
+        let mut files = std::fs::read_dir(&model)
+            .unwrap()
+            .map(|f| f.unwrap().path());
+        let weights = files
+            .find(|f| f.extension().is_some_and(|e| e == "safetensors"))
+            .unwrap();
+        let before = std::fs::metadata(&weights).unwrap();
+        let write = |at: u64| {
+            let mut file = std::fs::File::options().write(true).open(&weights).unwrap();
+            file.seek(SeekFrom::Start(at)).unwrap();
+            file.write_all(&[7; 64]).unwrap();
+            // As a copy that keeps the times.
+            file.set_modified(before.modified().unwrap()).unwrap();
+            drop(file);
+            let now = std::fs::metadata(&weights).unwrap();
+            assert_eq!(now.len(), before.len());
+            assert_eq!(now.modified().unwrap(), before.modified().unwrap());
+        };
+        write(before.len() - 64);
+        let second = of();
+        assert_ne!(first, second);
+        // Between the places a fingerprint reads. Only the system knows of it.
+        #[cfg(unix)]
+        {
+            write(before.len() / 2 + (1 << 20));
+            assert_ne!(second, of());
+        }
+    }
+
+    /// A recipe file can be edited under its name.
+    #[test]
+    fn an_edited_recipe_is_another_origin() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: model::BackendArgs,
+        }
+        let base = moe_format::testing::TempDir::new("moe-recipe").unwrap();
+        let file = base.path().join("mine.json");
+        let line = ["moe", "--tier", file.to_str().unwrap()];
+        let args = Line::try_parse_from(line).unwrap().backend;
+        let of = |recipe: moe_pack::Recipe| {
+            std::fs::write(&file, serde_json::to_string(&recipe).unwrap()).unwrap();
+            weights_of(&args)
+        };
+        assert_ne!(
+            of(moe_pack::Recipe::fast_v0()),
+            of(moe_pack::Recipe::dense8_v0())
+        );
     }
 
     /// Saved conversations hold rows of the weights they were computed with.
@@ -1276,6 +1491,27 @@ mod tests {
         ] {
             let e = on(none).unwrap_err();
             assert!(e.contains("--copy-rows"), "{e}");
+        }
+    }
+
+    /// Off unless asked for, and refused where nothing is drafted.
+    #[test]
+    fn the_marker_of_the_reasoning_is_expected_when_asked_for() {
+        let on = |more: &[&str], variable| {
+            let line = [&["serve", "--model", "m"], more].concat();
+            let args = Line::try_parse_from(line).map_err(|e| e.to_string())?.args;
+            expects_reasoning(&args, &args.backend, variable)
+        };
+        assert_eq!(on(&[], None), Ok(false));
+        assert_eq!(on(&["--expect-reasoning", "off"], Some("off")), Ok(false));
+        assert_eq!(on(&["--expect-reasoning", "on"], None), Ok(true));
+        assert!(on(&["--expect-reasoning", "maybe"], None).is_err());
+        for e in [
+            on(&["--expect-reasoning", "on", "--draft", "off"], None),
+            on(&["--expect-reasoning", "on"], Some("off")),
+        ] {
+            let e = e.unwrap_err();
+            assert!(e.contains("--expect-reasoning needs drafts"), "{e}");
         }
     }
 

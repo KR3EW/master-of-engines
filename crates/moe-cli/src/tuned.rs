@@ -112,6 +112,11 @@ fn power(sys: &Path) -> String {
     }
 }
 
+/// The power setting now, as in [`Key::power`].
+pub fn power_now() -> String {
+    power(Path::new("/sys"))
+}
+
 /// What was found for one number of users.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Found {
@@ -277,7 +282,13 @@ impl Tuned {
     }
 }
 
+/// Not in tests: they write thousands of files.
+const TO_THE_DISK: bool = !cfg!(test);
+
 /// A file as a whole or not at all, readable by its owner's programs only as others here are.
+///
+/// It is on the disk when this returns. A switch may take the whole machine down with it, and the
+/// note that says which one it was is written just before.
 pub fn write(file: &Path, text: &str) -> Result<(), String> {
     let io = |e: std::io::Error| format!("{}: {e}", file.display());
     if let Some(dir) = file.parent() {
@@ -285,7 +296,18 @@ pub fn write(file: &Path, text: &str) -> Result<(), String> {
     }
     let new = file.with_extension("new");
     std::fs::write(&new, format!("{}\n", text.trim_end())).map_err(io)?;
-    std::fs::rename(&new, file).map_err(io)
+    if TO_THE_DISK {
+        let written = std::fs::OpenOptions::new().write(true).open(&new);
+        written.and_then(|f| f.sync_all()).map_err(io)?;
+    }
+    std::fs::rename(&new, file).map_err(io)?;
+    // The new name as well. Some file systems cannot do that for a directory.
+    if let Some(dir) = file.parent().filter(|_| TO_THE_DISK)
+        && let Ok(dir) = std::fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// Where the switches are set, for the file.
@@ -295,7 +317,9 @@ pub fn settings(names: &[&str]) -> BTreeMap<String, Value> {
     let fast = |k: &str| (format!("write.fast.{k}"), plain["write"]["fast"][k].clone());
     let place = |n: &&str| match rules::find(n).map(|s| s.set) {
         None => Vec::new(),
-        Some(Set::Prefill(k)) => vec![(format!("prefill.{k}"), plain["prefill"][k].clone())],
+        Some(Set::Prefill(k) | Set::PrefillRows(k, _)) => {
+            vec![(format!("prefill.{k}"), plain["prefill"][k].clone())]
+        }
         Some(Set::Write(k, _)) => vec![fast(k)],
         Some(Set::Writes(list)) => list.iter().map(|(k, _)| fast(k)).collect(),
         Some(Set::Top(k, _)) => vec![(k.to_owned(), plain[k].clone())],

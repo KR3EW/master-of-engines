@@ -384,3 +384,37 @@ async fn numbered_files_have_no_control_tokens() {
         assert!(tokens.iter().all(|&t| !tokenizer.is_special(t)));
     }
 }
+
+/// With the real tokenizer: `[THINK]` for a new answer, also behind the result of a tool, and
+/// nothing where the client has begun the answer.
+#[test]
+fn an_answer_is_expected_to_begin_with_its_reasoning() {
+    let Some(codec) = codec() else { return };
+    let think = codec.tokenizer().special_id("[THINK]");
+    assert!(think.is_some());
+    let user = Message::User {
+        content: vec![ContentPart::Text("Hallo".into())],
+    };
+    let begun = Message::Assistant {
+        content: vec![ContentPart::Text("Guten".into())],
+        tool_calls: Vec::new(),
+        prefix: true,
+    };
+    let opening = |messages, reasoning_effort| {
+        let request = ChatRequest {
+            messages,
+            reasoning_effort,
+            ..ChatRequest::default()
+        };
+        let prompt = codec.encode_chat(&request).unwrap();
+        codec.opening(&request, &prompt)
+    };
+    for effort in [
+        None,
+        Some(ReasoningEffort::Low),
+        Some(ReasoningEffort::High),
+    ] {
+        assert_eq!(opening(vec![user.clone()], effort), think, "{effort:?}");
+    }
+    assert_eq!(opening(vec![user, begun], None), None);
+}

@@ -47,6 +47,9 @@ pub struct KernelSource {
     pub module: String,
     /// The generated GLSL.
     pub glsl: String,
+    /// Push constants that were no multiple of four in some dispatch of the walk, as bits
+    /// ([`crate::kernels::Kernels::recorded`]).
+    pub uneven: u16,
 }
 
 /// What modules read and write, by name ([`crate::cache_list::parse_access`]).
@@ -59,6 +62,8 @@ pub struct Compiler {
     glslc: String,
     memory: HashMap<u64, Vec<u32>>,
     pinned: Option<HashMap<String, Vec<u32>>>,
+    /// Names of the list for a walk that does not read its modules ([`Compiler::set_listed`]).
+    listed: Option<std::collections::HashSet<String>>,
     /// Usage statistics.
     pub stats: CompileStats,
     /// Kernels the cache lacked, in the order they were asked for.
@@ -74,6 +79,10 @@ pub struct Compiler {
     fuse: bool,
     /// Even row distances for kernels with matrix instructions ([`crate::even_rows`]).
     even_rows: bool,
+    /// Weights of the write path past the caches ([`crate::weight_loads`]).
+    weight_stream: bool,
+    /// Kernels of it that the list has only without, by name.
+    unstreamed: std::collections::BTreeSet<String>,
 }
 
 fn fnv1a64(text: &str) -> u64 {
@@ -106,6 +115,7 @@ impl Compiler {
             glslc: std::env::var("GLSLC").unwrap_or_else(|_| "glslc".to_string()),
             memory: HashMap::new(),
             pinned: None,
+            listed: None,
             stats: CompileStats::default(),
             misses: Vec::new(),
             walk: false,
@@ -113,6 +123,8 @@ impl Compiler {
             access: Default::default(),
             fuse: false,
             even_rows: false,
+            weight_stream: false,
+            unstreamed: Default::default(),
         }
     }
 
@@ -155,6 +167,7 @@ impl Compiler {
                 list.push(KernelSource {
                     module,
                     glsl: glsl.to_owned(),
+                    uneven: 0,
                 });
                 list.len() - 1
             });
@@ -217,6 +230,20 @@ impl Compiler {
         self.pinned = Some(crate::cache_list::stand_ins(list, table)?);
         Ok(())
     }
+    /// For a walk with a device profile that does not read the modules of its `list`: says which
+    /// there are, so that the walk asks for the kernels a start asks for. Only what writes the
+    /// list goes without.
+    pub fn set_listed(&mut self, list: &str) -> Result<()> {
+        self.listed = Some(crate::cache_list::names(list)?);
+        Ok(())
+    }
+
+    /// Whether the list has this module; `None` without a list.
+    fn lists(&self, module: &str) -> Option<bool> {
+        let pinned = self.pinned.as_ref().map(|p| p.contains_key(module));
+        pinned.or_else(|| self.listed.as_ref().map(|l| l.contains(module)))
+    }
+
     pub fn pinned_modules(&self) -> Vec<Vec<u32>> {
         let entries = self.pinned.iter().flatten();
         entries.map(|(_, words)| words.clone()).collect()
@@ -240,6 +267,7 @@ impl Compiler {
     /// change ([`crate::kernels::Kernels::set_fuse`]).
     pub(crate) fn set_fuse(&mut self, on: bool) {
         self.fuse = on;
+        self.unstreamed.clear();
     }
 
     /// Whether [`crate::fuse`] is on.
@@ -258,6 +286,42 @@ impl Compiler {
         self.even_rows
     }
 
+    /// Switches [`crate::weight_loads`] on or off. No output bit depends on it. Every kernel has to
+    /// be asked for again after a change ([`crate::kernels::Kernels::set_weight_stream`]).
+    pub fn set_weight_stream(&mut self, on: bool) {
+        self.weight_stream = on;
+        self.unstreamed.clear();
+    }
+
+    /// Whether [`crate::weight_loads`] is on.
+    pub(crate) fn weight_stream(&self) -> bool {
+        self.weight_stream
+    }
+
+    /// Covered kernels that run without it because the list has no such form of them.
+    pub fn unstreamed(&self) -> &std::collections::BTreeSet<String> {
+        &self.unstreamed
+    }
+
+    /// The source of a kernel that loads its weights past the caches, if that is wanted. The list
+    /// of a device profile has the kernels of the profile in this form, not those of every other
+    /// switch; as both forms give the same bits, a kernel it lacks runs as it is.
+    fn stream(&mut self, glsl: &str) -> Option<String> {
+        if !self.weight_stream {
+            return None;
+        }
+        let source = crate::weight_loads::streamed(glsl)?;
+        let module = format!("{:016x}.spv", fnv1a64(&source));
+        if self.lists(&module) != Some(false) {
+            return Some(source);
+        }
+        let name = glsl
+            .lines()
+            .find_map(|l| l.strip_prefix("// generated kernel: "));
+        self.unstreamed.extend(name.map(str::to_owned));
+        None
+    }
+
     /// The source of a kernel with matrix instructions as the switches want it; `None`: as it is.
     pub(crate) fn matrix_source(&self, glsl: &str) -> Result<Option<String>> {
         match self.even_rows {
@@ -273,6 +337,8 @@ impl Compiler {
             false => None,
         };
         let glsl = fused.as_deref().unwrap_or(glsl);
+        let streamed = self.stream(glsl);
+        let glsl = streamed.as_deref().unwrap_or(glsl);
         let hash = fnv1a64(glsl);
         if let Some(words) = self.record(hash, false, glsl) {
             return Ok(words);
@@ -326,8 +392,12 @@ impl Compiler {
             id,
             compiled: true,
         });
-        let w =
+        let mut w =
             words(&bytes).ok_or_else(|| Error::Compile("glslc produced no valid SPIR-V".into()))?;
+        if let Some(bindings) = crate::weight_loads::listed(glsl) {
+            crate::weight_loads::hint(&mut w, &bindings)?;
+        }
+        let bytes: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
         if let (Some(dir), Some(file)) = (&self.cache_dir, &file) {
             // A cache that cannot be written is not an error: the kernel works anyway.
             let _ = std::fs::create_dir_all(dir);
@@ -437,5 +507,54 @@ mod tests {
         );
         assert!(c.misses().iter().all(|m| !m.compiled));
         assert_eq!(c.misses()[0].hash, format!("{:016x}", fnv1a64(KERNEL)));
+    }
+
+    /// A pinned list has some kernels with their weights past the caches; the others run as they
+    /// are and are named.
+    #[test]
+    fn a_kernel_that_is_not_listed_with_the_hint_runs_without() {
+        let kernel = |name: &str| format!("// generated kernel: dense/{name}\nvoid main() {{}}\n");
+        let [a, b] = ["a", "b"].map(kernel);
+        let streamed = crate::weight_loads::streamed(&a).unwrap();
+        let entry = |glsl: &str, word| (format!("{:016x}.spv", fnv1a64(glsl)), vec![word]);
+        let mut c = without_glslc();
+        c.pinned = Some([entry(&a, 1), entry(&b, 2), entry(&streamed, 3)].into());
+        assert_eq!(
+            (c.spirv(&a).unwrap(), c.spirv(&b).unwrap()),
+            (vec![1], vec![2])
+        );
+        assert!(c.unstreamed().is_empty());
+        c.set_weight_stream(true);
+        assert_eq!(
+            (c.spirv(&a).unwrap(), c.spirv(&b).unwrap()),
+            (vec![3], vec![2])
+        );
+        assert_eq!(c.unstreamed().iter().collect::<Vec<_>>(), ["dense/b"]);
+        c.set_weight_stream(false);
+        assert_eq!(c.spirv(&a).unwrap(), vec![1]);
+    }
+
+    /// A walk that knows the list only by its names chooses like a start that read the modules.
+    #[test]
+    fn a_walk_that_knows_the_list_asks_for_the_same_kernels() {
+        let kernel = |name: &str| format!("// generated kernel: dense/{name}\nvoid main() {{}}\n");
+        let [a, b] = ["a", "b"].map(kernel);
+        let streamed = crate::weight_loads::streamed(&a).unwrap();
+        let module = |glsl: &str| format!("{:016x}.spv", fnv1a64(glsl));
+        let asked = |list: Option<[String; 3]>| -> Vec<String> {
+            let mut c = without_glslc();
+            c.record_sources();
+            c.listed = list.map(|l| l.into());
+            c.set_weight_stream(true);
+            for glsl in [&a, &b] {
+                c.spirv(glsl).unwrap();
+            }
+            c.recorded_sources().into_iter().map(|s| s.module).collect()
+        };
+        let list = [&a, &b, &streamed].map(|s| module(s));
+        assert_eq!(asked(Some(list)), [module(&streamed), module(&b)]);
+        // Without a list, as when it is written: every covered kernel has the form.
+        let other = crate::weight_loads::streamed(&b).unwrap();
+        assert_eq!(asked(None), [module(&streamed), module(&other)]);
     }
 }

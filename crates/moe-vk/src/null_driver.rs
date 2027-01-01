@@ -15,9 +15,12 @@
 use crate::device::WalkIdentity;
 use ash::vk::{self, Handle};
 use std::alloc::Layout;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::panic::Location;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 static IDENTITY: OnceLock<WalkIdentity> = OnceLock::new();
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -38,6 +41,42 @@ pub enum Answer {
     Refused = 3,
     /// The wait itself fails for lack of memory; the work goes on.
     WaitFails = 4,
+    /// Every submission takes its time, one after the other ([`take_times`]).
+    Timed = 5,
+}
+
+/// The queue of [`Answer::Timed`].
+#[derive(Default)]
+struct Queue {
+    /// How long the next submissions take; those behind them end at once.
+    times: VecDeque<Duration>,
+    /// When the last submission ends.
+    free_at: Option<Instant>,
+    /// When the submission of a fence ends.
+    ends: HashMap<u64, Instant>,
+}
+
+static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+
+fn queue<T>(f: impl FnOnce(&mut Queue) -> T) -> T {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    f(queue.get_or_insert_default())
+}
+
+fn timed() -> bool {
+    ANSWER.load(Ordering::SeqCst) == Answer::Timed as u64
+}
+
+/// Submissions go to this driver from now on, and the next ones take these times, one after the
+/// other as on a queue. For tests of the limits.
+pub fn take_times(times: &[Duration]) {
+    queue(|q| {
+        *q = Queue {
+            times: times.iter().copied().collect(),
+            ..Queue::default()
+        }
+    });
+    take_submissions(Answer::Timed);
 }
 
 /// From now on [`Gpu::run`](crate::Gpu::run) hands its work to this driver, which computes
@@ -88,6 +127,117 @@ pub fn enable(identity: WalkIdentity) {
 /// Lets `n` more allocations of memory succeed, then none; `u64::MAX`: all. For tests.
 pub fn let_memory_run_out_after(n: u64) {
     ALLOCATIONS.store(n, Ordering::SeqCst);
+}
+
+/// Whether memory is only counted ([`count_memory`]).
+static COUNTS: AtomicBool = AtomicBool::new(false);
+static COUNT: Mutex<Option<Ledger>> = Mutex::new(None);
+/// Allocations above this size get no memory while it is counted.
+const COUNTED_ONLY: u64 = 4 << 20;
+
+#[derive(Default)]
+struct Ledger {
+    /// Live allocations: size, and the place in the source that asked.
+    live: HashMap<u64, (u64, &'static Location<'static>)>,
+    bytes: u64,
+    peak: u64,
+    at_peak: BTreeMap<String, u64>,
+    expected: u64,
+}
+
+/// What a backend asked this driver for ([`counted_memory`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Counted {
+    /// Bytes held now.
+    pub now: u64,
+    /// Most bytes held at once since the last call.
+    pub peak: u64,
+    /// The bytes at that moment by the source file and line that asked for them.
+    pub at_peak: BTreeMap<String, u64>,
+    /// The most a wait for room ([`Gpu::wait_for_room`](crate::Gpu::wait_for_room)) counted as
+    /// taken in the end: what was held then and what it asked for besides.
+    pub expected: u64,
+}
+
+/// From now on every buffer and segment is counted, and large ones get neither memory nor
+/// addresses: what the host writes there is forgotten, and it reads zeros. So a start in the
+/// shape of a large model takes a few megabytes.
+pub fn count_memory() {
+    *COUNT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Ledger::default());
+    COUNTS.store(true, Ordering::SeqCst);
+}
+
+/// What was asked for; the next peak begins with what is held now. `None` without
+/// [`count_memory`].
+pub fn counted_memory() -> Option<Counted> {
+    let mut count = COUNT.lock().unwrap_or_else(PoisonError::into_inner);
+    let l = count.as_mut()?;
+    let counted = Counted {
+        now: l.bytes,
+        peak: l.peak,
+        at_peak: std::mem::take(&mut l.at_peak),
+        expected: std::mem::take(&mut l.expected),
+    };
+    l.peak = 0;
+    l.note_peak();
+    Some(counted)
+}
+
+impl Ledger {
+    fn note_peak(&mut self) {
+        if self.bytes <= self.peak {
+            return;
+        }
+        self.peak = self.bytes;
+        self.at_peak.clear();
+        for (bytes, place) in self.live.values() {
+            let file = place.file().rsplit('/').next().unwrap_or_default();
+            *self
+                .at_peak
+                .entry(format!("{file}:{}", place.line()))
+                .or_default() += bytes;
+        }
+    }
+}
+
+/// Whether an allocation of `bytes` exists as a number only.
+pub(crate) fn only_counted(bytes: u64) -> bool {
+    bytes > COUNTED_ONLY && COUNTS.load(Ordering::SeqCst)
+}
+
+/// Notes who asked for an allocation.
+pub(crate) fn note(mem: vk::DeviceMemory, bytes: u64, place: &'static Location<'static>) {
+    if !COUNTS.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut count = COUNT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(l) = count.as_mut() {
+        l.live.insert(mem.as_raw(), (bytes, place));
+        l.bytes += bytes;
+        l.note_peak();
+    }
+}
+
+/// Notes that somebody waits for room for `need` more bytes.
+pub(crate) fn note_need(need: u64) {
+    let mut count = COUNT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(l) = count.as_mut() {
+        l.expected = l.expected.max(l.bytes + need);
+    }
+}
+
+/// Whether memory is counted ([`count_memory`]).
+pub fn counts_memory() -> bool {
+    COUNTS.load(Ordering::SeqCst)
+}
+
+fn forget(mem: vk::DeviceMemory) {
+    let mut count = COUNT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(l) = count.as_mut()
+        && let Some((bytes, _)) = l.live.remove(&mem.as_raw())
+    {
+        l.bytes -= bytes;
+    }
 }
 
 /// Whether [`enable`] was called.
@@ -350,15 +500,38 @@ functions! {
         UNDER_WAY.fetch_add(1, Ordering::SeqCst);
         vk::Result::SUCCESS
     }
-    submit(_q: vk::Queue, n: u32, _s: *const c_void, _f: vk::Fence) -> vk::Result {
+    submit(_q: vk::Queue, n: u32, _s: *const c_void, f: vk::Fence) -> vk::Result {
         let refused = ANSWER.load(Ordering::SeqCst) == Answer::Refused as u64;
         if refused && UNDER_WAY.load(Ordering::SeqCst) > 0 {
             return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
         }
         UNDER_WAY.fetch_add(u64::from(n), Ordering::SeqCst);
+        if timed() {
+            queue(|q| {
+                let now = Instant::now();
+                let begin = q.free_at.map_or(now, |t| t.max(now));
+                let end = begin + q.times.pop_front().unwrap_or_default();
+                q.free_at = Some(end);
+                q.ends.insert(f.as_raw(), end);
+            });
+        }
         vk::Result::SUCCESS
     }
-    wait_fences(_d: vk::Device, _n: u32, _f: *const vk::Fence, _all: vk::Bool32, _ns: u64) -> vk::Result {
+    wait_fences(_d: vk::Device, n: u32, f: *const vk::Fence, _all: vk::Bool32, ns: u64) -> vk::Result {
+        if timed() {
+            let fences = std::slice::from_raw_parts(f, n as usize);
+            let end = queue(|q| fences.iter().filter_map(|f| q.ends.get(&f.as_raw()).copied()).max());
+            let left = end.map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()));
+            let most = Duration::from_nanos(ns);
+            std::thread::sleep(left.min(most));
+            if left > most {
+                return vk::Result::TIMEOUT;
+            }
+            if queue(|q| q.free_at.is_none_or(|t| t <= Instant::now())) {
+                UNDER_WAY.store(0, Ordering::SeqCst);
+            }
+            return vk::Result::SUCCESS;
+        }
         match ANSWER.load(Ordering::SeqCst) {
             a if a == Answer::RunsOut as u64 => vk::Result::TIMEOUT,
             a if a == Answer::WaitFails as u64 => vk::Result::ERROR_OUT_OF_HOST_MEMORY,
@@ -465,7 +638,9 @@ functions! {
             u64::MAX => {}
             n => ALLOCATIONS.store(n - 1, Ordering::SeqCst),
         }
-        let Ok(layout) = Layout::from_size_align((*ci).allocation_size.max(16) as usize, 16) else {
+        let bytes = (*ci).allocation_size.max(16);
+        let backed = if only_counted(bytes) { 16 } else { bytes };
+        let Ok(layout) = Layout::from_size_align(backed as usize, 16) else {
             return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
         };
         let p = zero_pages(layout);
@@ -478,6 +653,7 @@ functions! {
     free(_d: vk::Device, m: vk::DeviceMemory, _host: Host) {
         give_back();
         if m != vk::DeviceMemory::null() {
+            forget(m);
             let (p, layout) = *Box::from_raw(m.as_raw() as *mut (*mut u8, Layout));
             release(p, layout);
         }

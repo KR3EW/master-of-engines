@@ -229,6 +229,11 @@ pub struct EngineConfig {
     /// ([`crate::DiskOptions`]). Needs [`EngineConfig::exact_reuse`]. `None`: they are gone when
     /// their memory is needed, and nothing is ever written.
     pub disk: Option<crate::DiskOptions>,
+    /// With [`EngineConfig::disk`]: while all places are taken, the conversation of the request
+    /// that is next comes back from disk already, if there is memory for it beside the running
+    /// ones. The order of the requests stays. The caller has to hand over one request more than
+    /// [`EngineConfig::max_active`], or there is none to look at. The tokens are the same.
+    pub fetch_ahead: bool,
     /// A disk that does not answer for this long hangs: what was to come from there is read as a
     /// prompt, and what was to be written goes without.
     pub disk_silence: Duration,
@@ -236,6 +241,14 @@ pub struct EngineConfig {
     pub max_queue: usize,
     /// A held conversation is only reused if at least this many prompt tokens can be kept.
     pub min_reuse: usize,
+    /// A request goes on only from conversations last used under its own
+    /// [`Request::cache_key`] and from beginnings the operator gave ([`Request::common`]): in the
+    /// backend, in host memory and on disk. One without a key reuses nothing and leaves nothing
+    /// behind. So neither [`Summary::cached_tokens`] nor the time to the first token tells what
+    /// is in a conversation of another key. How much others ask still shows in how long
+    /// everything takes, and a key is only as good as it is hard to guess. Not with
+    /// [`EngineConfig::pictures`]. Off: any common beginning is shared.
+    pub separate_keys: bool,
     /// Reuse prompts only where the answer keeps the tokens of a cold read
     /// ([`crate::ExactReuse`]). `None`: wherever a held conversation agrees.
     pub exact_reuse: Option<crate::ExactReuse>,
@@ -307,9 +320,11 @@ impl Default for EngineConfig {
             max_held_bytes: 0,
             costly_tokens: 100_000,
             disk: None,
+            fetch_ahead: false,
             disk_silence: Duration::from_secs(30),
             max_queue: 64,
             min_reuse: 4,
+            separate_keys: false,
             exact_reuse: None,
             max_parked_bytes: 0,
             max_picture_bytes: 512 << 20,
@@ -345,10 +360,19 @@ pub struct Request {
     /// the same with and without. At most [`moe_draft::COPY_TEXT_TOKENS`] tokens count, the last
     /// texts first.
     pub copy_texts: Vec<Vec<u32>>,
+    /// The token the output most likely begins with, for example the marker a chat model opens its
+    /// reasoning with. The first writing pass checks it in a row of its own
+    /// ([`moe_draft::Driver::set_opening`]): right, the token behind it comes in the same pass;
+    /// wrong, the row was in vain. The output is the same either way.
+    pub opening: Option<u32>,
     /// A key the client gave for its conversation (`prompt_cache_key`, or `user`). A held
     /// conversation last used under the same key is reused first; one under another key is
     /// never taken over, only copied. `None`: placement by the longest common prefix alone.
     pub cache_key: Option<u64>,
+    /// With [`EngineConfig::separate_keys`]: what this prompt leaves may be the beginning of any
+    /// other request, and it has no key. Only for texts of the operator, never for a request
+    /// from outside.
+    pub common: bool,
     /// Drafts for this request: `Some(true)` also with more writing conversations than
     /// [`EngineConfig::draft_conversations`], as far as the rows fit; `Some(false)` never.
     /// `None`: as the engine is set. The output is the same either way.
@@ -367,6 +391,10 @@ pub struct Request {
     /// [`crate::Engine::picture_numbers`]. All of them, also those a held conversation has
     /// read: only what is missing is computed.
     pub pictures: Vec<moe_core::Picture>,
+    /// Which tokens the output may consist of. An end token ([`EngineConfig::eos`]) comes only
+    /// where the mask may end; `max_tokens` cuts the output all the same. `None`: every token,
+    /// and nothing is computed otherwise than without this field.
+    pub mask: Option<moe_sample::OutputMask>,
 }
 
 impl Request {
@@ -381,12 +409,15 @@ impl Request {
             logprobs: None,
             prediction: Vec::new(),
             copy_texts: Vec::new(),
+            opening: None,
             cache_key: None,
+            common: false,
             draft: None,
             pass_rule: None,
             background: false,
             urgent: false,
             pictures: Vec::new(),
+            mask: None,
         }
     }
 }

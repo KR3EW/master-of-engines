@@ -16,6 +16,8 @@ const MAX_DEVICE_BYTES: u64 = 85_000_000_000;
 pub const KEYS: &str = include_str!("radeon-8060s.keys");
 /// What each of these modules reads and writes, for the check of barriers in `moe kernels`.
 pub const ACCESS: &str = include_str!("radeon-8060s.access");
+/// How far apart the rows of their matrix operands lie, for the check in `moe kernels`.
+pub const ROWS: &str = include_str!("radeon-8060s.rows");
 /// Where archives with the listed modules are published, if a version has one.
 const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
 
@@ -57,6 +59,11 @@ const PRESET: &str = include_str!("radeon-8060s.json");
 /// Rows of a rest that joins the last chunk with `prefill.sieve`.
 const TAIL: u32 = 512;
 const CHUNKS: [usize; 4] = [4096, 8192, 10240, 12288];
+
+/// Rows up to which a chunk can have small expert tiles while longer ones do not
+/// (`prefill.small_experts_rows`): between the lengths of the prompts `moe tune` reads, and below
+/// the smallest chunk. The warm-up proves the kernels of the longer ones by a whole chunk.
+pub const SMALL_LIMITS: [u32; 2] = [768, 3072];
 /// Contexts the profile accepts.
 pub const CONTEXTS: [u32; 7] = [8192, 16384, 20480, 24576, 32768, 49152, 65536];
 
@@ -80,12 +87,14 @@ pub const WRITE_CHOICES: &[(&str, &[&str])] = &[
     ("mtp_context", &["rows"]),
     ("draft_order", &["chains"]),
     ("draft_group", &["kept", "together"]),
+    ("draft_filter", &["free"]),
     ("moe_up", &["first"]),
     ("wave_load", &["ahead"]),
     ("expert_start", &["early", "all"]),
     ("host_read", &["lean"]),
     ("ahead", &["tables", "draft"]),
     ("mul_add", &["fma"]),
+    ("weight_loads", &["stream"]),
 ];
 
 /// The profile of this name, as JSON.
@@ -105,6 +114,11 @@ pub const CLOSE: &str = "close";
 pub const FAST: &str = "accurate-";
 /// The same for `--accuracy near`.
 pub const NEAR: &str = "near-";
+
+/// Name of the setting with `write.fast.weight_loads`, as a server starts it: with the weights of
+/// `--accuracy fast` and the screened head. Other weights and other switches of the write path
+/// share some of its kernels and keep the rest as they are ([`moe_vk::weight_loads`]).
+pub const STREAM: &str = "accurate-weight-stream";
 
 /// Everything the profile accepts, as name, profile text, context and chunk capacity: what the
 /// list of modules must cover (`moe kernels`). The preset with every context and chunk, and every
@@ -149,6 +163,11 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     // `--accuracy close`: other formats, so other kernels, for the products of the trunk. Only with
     // the prompt and write path of the preset ([`BackendArgs::resolve_profile`]).
     add(format!("{CLOSE}-preset"), &preset, &CONTEXTS, &CHUNKS)?;
+    // The one switch of the prompt path it goes with. The kernels that depend on the context are
+    // those of `even-rows`.
+    let mut even = preset.clone();
+    even["prefill"]["even_rows"] = true.into();
+    add(format!("{CLOSE}-even"), &even, &CONTEXTS[3..4], &CHUNKS)?;
     for format in moe_vk::kvstore::StorePrecision::NAMES {
         let mut v = preset.clone();
         v["long_conversation_format"] = format.into();
@@ -177,6 +196,31 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     let mut small = preset.clone();
     small["prefill"]["small_experts"] = true.into();
     add("small".into(), &small, &CONTEXTS, &CHUNKS[..1])?;
+    // Small tiles in short chunks only: the kernels of both forms, none of its own.
+    let mut limit = preset.clone();
+    limit["prefill"]["small_experts_rows"] = SMALL_LIMITS[1].into();
+    add("small-limit".into(), &limit, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    for key in [
+        "expert_space",
+        "expert_lean",
+        "expert_blocks",
+        "even_rows",
+        "dense_blocks",
+        "pdense_live",
+        "gdp_beside",
+        "moe_beside",
+        "half_gdp",
+        "half_streams",
+        "half_experts",
+    ] {
+        limit["prefill"][key] = true.into();
+    }
+    add(
+        "small-limit-all".into(),
+        &limit,
+        &CONTEXTS[3..4],
+        &CHUNKS[2..3],
+    )?;
     // Other sources for all products of the prompt path; the attention kernels depend on the context.
     let mut even = preset.clone();
     even["prefill"]["even_rows"] = true.into();
@@ -456,6 +500,8 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         let on = |b: bool| if b { '1' } else { '0' };
         let flags: String = [wide, merged, fold].map(on).iter().collect();
         add(format!("switches-{flags}"), &v, contexts, &CHUNKS[..1])?;
+        v["prefill"]["even_rows"] = true.into();
+        add(format!("switches-{flags}-even"), &v, contexts, &CHUNKS[..1])?;
     }
     let mut v = preset.clone();
     v["copy_blocks"] = true.into();
@@ -595,7 +641,10 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         }
         let on = |b: bool| if b { '1' } else { '0' };
         let flags: String = [x, ppair, resident, next, pmix].map(on).iter().collect();
-        add(format!("prompt-{pair}-{flags}"), &v, contexts, &CHUNKS[..1])?;
+        let name = format!("prompt-{pair}-{flags}");
+        add(name.clone(), &v, contexts, &CHUNKS[..1])?;
+        v["prefill"]["even_rows"] = true.into();
+        add(format!("{name}-even"), &v, contexts, &CHUNKS[..1])?;
     }
     // Write path: the preset, whose kernels for wide passes come all together, then without
     // them the kernels for three rows or the expert products of two rows, each in both orders,
@@ -713,6 +762,16 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
             (name, text.clone(), CONTEXTS[3], CHUNKS[0])
         }));
     }
+    let mut v = preset.clone();
+    v["write"]["fast"]["weight_loads"] = "stream".into();
+    let (text, context, chunk) = (v.to_string(), CONTEXTS[3], CHUNKS[0]);
+    Profile::parse(&text).map_err(|e| format!("{STREAM}: {e}"))?;
+    out.push((
+        format!("{STREAM}/c{context}/p{chunk}"),
+        text,
+        context,
+        chunk,
+    ));
     Ok(out)
 }
 #[derive(Clone, Debug, Deserialize)]
@@ -799,6 +858,10 @@ struct Prompt {
     /// Expert tiles of few rows with the arithmetic of the write path.
     #[serde(default)]
     small_experts: bool,
+    /// The same in chunks of at most this many rows only, one of [`SMALL_LIMITS`]; longer chunks
+    /// have the experts the other switches ask for. 0: as `small_experts` says.
+    #[serde(default)]
+    small_experts_rows: u32,
     /// Attention with merged weight sums and spaced rows (`p64m` instead of `p64`).
     #[serde(default)]
     attn_merged: bool,
@@ -861,7 +924,7 @@ impl Profile {
 
     /// The switches of the prompt path that are on and round differently: rows read with one of
     /// them are other rows.
-    pub fn rounding_prompts(&self) -> Vec<&'static str> {
+    pub fn rounding_prompts(&self) -> Vec<String> {
         let p = &self.prefill;
         let all = [
             ("small_experts", p.small_experts),
@@ -869,7 +932,11 @@ impl Profile {
             ("half_streams", p.half_streams),
             ("half_experts", p.half_experts),
         ];
-        all.iter().filter(|s| s.1).map(|s| s.0).collect()
+        let on = all.iter().filter(|s| s.1).map(|s| s.0.to_owned());
+        // Another limit rounds other rows.
+        let limit = Some(p.small_experts_rows).filter(|n| *n > 0);
+        on.chain(limit.map(|n| format!("small_experts_rows={n}")))
+            .collect()
     }
 
     /// The draft policy of the profile, by its name.
@@ -901,6 +968,16 @@ impl Profile {
                     .into(),
             );
         }
+        for (other, on) in [
+            ("small_experts", p.small_experts),
+            ("compact_experts", p.compact_experts),
+        ] {
+            if on && p.small_experts_rows > 0 {
+                return Err(format!(
+                    "device profile: small_experts_rows does not go with {other}"
+                ));
+            }
+        }
         if !(1..=3).contains(&v.draft)
             || (v.one_or_two && v.draft != 2)
             || !matches!(v.copy_rows, 0 | 2..=4 | 8)
@@ -922,7 +999,8 @@ impl Profile {
             || (p.expert_space && p.pair != "h128v")
             || (p.compact_experts && p.pair != "h128v")
             || ((p.gdp_beside || p.experts_beside) && !(p.pdense_wide && p.gdp_fold))
-            || (p.small_experts && !p.pdense_x)
+            || ((p.small_experts || p.small_experts_rows > 0) && !p.pdense_x)
+            || (p.small_experts_rows > 0 && !SMALL_LIMITS.contains(&p.small_experts_rows))
             || (p.half_gdp && !(p.pdense_wide && p.gdp_fold))
             || (p.half_streams && !p.pdense_x)
             || (p.half_experts && !(p.pdense_x && p.pair == "h128v" && !p.pmix))
@@ -1067,6 +1145,7 @@ impl Profile {
         p.experts_beside = self.prefill.experts_beside;
         p.gdp_beside = self.prefill.gdp_beside;
         p.small_experts = self.prefill.small_experts;
+        p.small_experts_rows = self.prefill.small_experts_rows;
         p.pgdp_fold = self.prefill.gdp_fold;
         p.index_coop = self.prefill.sieve;
         p.expert_space = self.prefill.expert_space;
@@ -1150,12 +1229,15 @@ impl BackendArgs {
         // Without the option too: the kernels belong to the weights a start has, named or not.
         let accuracy = crate::calibrate::effective(self);
         if accuracy == Some(crate::calibrate::Accuracy::Close) {
-            let preset = Profile::parse(PRESET)?;
+            let mut preset = Profile::parse(PRESET)?;
+            // The same products with other distances in workgroup memory.
+            preset.prefill.even_rows = profile.prefill.even_rows;
             let same = (&profile.prefill, &profile.write) == (&preset.prefill, &preset.write);
             if !same {
                 return Err(format!(
                     "--accuracy close goes with the kernels of the profile {NAME}; leave `prefill` \
-                     and `write` of the profile file as they are there"
+                     and `write` of the profile file as they are there, except for \
+                     `prefill.even_rows`"
                 ));
             }
             for (form, one) in FP8_FORMS {
@@ -1186,6 +1268,7 @@ impl BackendArgs {
             || self.prefill_gbps.is_some()
             || self.prefill_gdp_us.is_some()
             || self.prefill_profile
+            || self.prefill_even_rows
             || self.max_pass_rows < 8
             || !(CONTEXTS.contains(&self.max_context)
                 || self.grow_context && GROWN.contains(&self.max_context))
@@ -1288,6 +1371,63 @@ mod tests {
             assert!(write(&["--accuracy", "plain"])["dense_by_form"][form].is_null());
         }
     }
+    /// Of the switches of the prompt path only the one that changes no product.
+    #[test]
+    fn close_weights_go_with_even_rows_alone() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: BackendArgs,
+        }
+        let dir = moe_format::testing::TempDir::new("close-even").unwrap();
+        let file = dir.path().join("profile.json");
+        let start = |keys: &[&str]| {
+            let mut v = preset().unwrap();
+            for key in keys {
+                v["prefill"][*key] = true.into();
+            }
+            std::fs::write(&file, v.to_string()).unwrap();
+            let line = ["moe", "--accuracy", "close", "--device-profile"].map(OsStr::new);
+            let line = line.into_iter().chain([file.as_os_str()]);
+            let mut args = Line::try_parse_from(line).unwrap().backend;
+            args.resolve_profile()
+                .map(|()| args.profile.unwrap().prefill.even_rows)
+        };
+        use std::ffi::OsStr;
+        assert_eq!(start(&[]), Ok(false));
+        assert_eq!(start(&["even_rows"]), Ok(true));
+        for more in ["gdp_beside", "expert_lean"] {
+            assert!(start(&["even_rows", more]).is_err_and(|e| e.contains("--accuracy close")));
+        }
+    }
+    /// The file `scripts/serve.sh` starts `--accuracy close` with: the preset and this one switch,
+    /// or the start would be refused.
+    #[test]
+    fn the_script_for_close_weights_has_even_rows_and_nothing_else() {
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/radeon-8060s-close-0.3.2.json"
+        );
+        let text = std::fs::read_to_string(file).unwrap();
+        let mut want = preset().unwrap();
+        want["prefill"]["even_rows"] = true.into();
+        let has: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(has, want);
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: BackendArgs,
+        }
+        for more in [&[][..], &["--grow-context", "--max-context", "262144"]] {
+            let line = ["moe", "--accuracy", "close", "--device-profile", file];
+            let line = line.iter().chain(more);
+            let mut args = Line::try_parse_from(line).unwrap().backend;
+            args.resolve_profile().unwrap();
+            assert!(args.profile.unwrap().prefill.even_rows);
+        }
+    }
     #[test]
     fn integrated_prompt_choices() {
         let mut v: serde_json::Value =
@@ -1363,6 +1503,44 @@ mod tests {
             let e = with(&[on(), ("pair", pair.into())]).unwrap_err();
             assert!(e.contains("unsupported device profile"), "{pair}: {e}");
         }
+    }
+
+    /// A limit for the small expert tiles goes with the spare values, which longer chunks have
+    /// then, and with nothing that contradicts it. Rows read with another limit are other rows.
+    #[test]
+    fn small_experts_can_end_at_a_number_of_rows() {
+        let with = |keys: &[(&str, Value)]| {
+            let mut v: Value = serde_json::from_str(PRESET).unwrap();
+            for (key, value) in keys {
+                v["prefill"][*key] = value.clone();
+            }
+            let profile = Profile::parse(&v.to_string())?;
+            let mut o = VkOptions::default();
+            profile.configure(&mut o)?;
+            Ok::<_, String>((o.prefill, profile.rounding_prompts()))
+        };
+        let limit = |n: u32| ("small_experts_rows", Value::from(n));
+        let (p, rounds) = with(&[]).unwrap();
+        assert_eq!((p.small_experts_rows, rounds.len()), (0, 0));
+        let mut seen = std::collections::BTreeSet::new();
+        for n in SMALL_LIMITS {
+            let (p, rounds) = with(&[limit(n), ("expert_space", true.into())]).unwrap();
+            assert!(p.small_experts_rows == n && p.expert_space && !p.small_experts);
+            assert_eq!(rounds.len(), 1);
+            assert!(seen.insert(rounds));
+        }
+        for other in ["small_experts", "compact_experts"] {
+            let e = with(&[limit(768), (other, true.into())]).unwrap_err();
+            let want = format!("small_experts_rows does not go with {other}");
+            assert!(e.contains(&want), "{e}");
+        }
+        assert!(with(&[limit(1000)]).is_err());
+        assert!(SMALL_LIMITS.iter().all(|n| (*n as usize) < CHUNKS[0]));
+        let narrow = [("pdense_x", false.into()), ("pair", "h128x".into())];
+        let wide = ["pdense_wide", "attn_merged", "gdp_fold"].map(|k| (k, false.into()));
+        let narrow = [&narrow[..], &wide].concat();
+        assert!(with(&narrow).is_ok());
+        assert!(with(&[&narrow[..], &[limit(768)]].concat()).is_err());
     }
 
     /// The screen comes with the profile, in the default directory; the command line can name

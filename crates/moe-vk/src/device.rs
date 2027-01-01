@@ -199,6 +199,17 @@ impl Default for DeviceConfig {
 /// default configuration; device tests always use it.
 pub const SUBMISSION_GUARD_ENV: &str = "MOE_VK_SUBMISSION_GUARD";
 
+/// What became of the first submission of a run ([`Gpu::front`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Front {
+    /// It was not handed over.
+    Kept,
+    /// It was, and nobody knows how much of it ran.
+    Unsure,
+    /// It is complete, whatever came after it.
+    Done,
+}
+
 /// Memory types by use, as indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MemoryTypes {
@@ -880,10 +891,8 @@ fn make_instance_api(entry: &Entry, vk13: bool) -> Result<Instance> {
         .api_version(vk::make_api_version(0, 1, if vk13 { 3 } else { 2 }, 0));
     let ci = vk::InstanceCreateInfo::default()
         .application_info(&app)
-        .enabled_extension_names(&names)
         .flags(flags);
-    // SAFETY: `ci` and everything it points to outlive the call.
-    match unsafe { entry.create_instance(&ci, None) } {
+    match crate::validation::create_instance(entry, ci, &names)? {
         Ok(instance) => Ok(instance),
         // A loader without any driver behind it: there is no device here, which callers
         // treat differently from a device that fails.
@@ -1001,6 +1010,12 @@ pub struct CacheWalk {
     /// Round of the warm-up, and the rounds each pipeline was used in, as bits.
     pub(crate) round: u8,
     pub(crate) rounds: HashMap<u32, u8>,
+    /// The commands of every chunk of a prompt as text, if asked for
+    /// ([`Gpu::note_chunk_commands`]).
+    pub(crate) commands: Option<Vec<String>>,
+    /// Push constants of each pipeline that were no multiple of four in some dispatch, as bits
+    /// ([`crate::matrix_rows`]).
+    pub(crate) uneven: HashMap<u32, u16>,
 }
 
 /// An empty compute kernel (`void main() {}`, 64 lanes): stands in, during a
@@ -1225,7 +1240,7 @@ pub fn probe() -> Result<Vec<Capabilities>> {
         .map_err(vk_err("enumerate devices"))
         .and_then(|pds| pds.iter().map(|pd| query_caps(&instance, *pd)).collect());
     // SAFETY: nothing created from the instance is alive.
-    unsafe { instance.destroy_instance(None) };
+    unsafe { crate::validation::destroy_instance(&instance) };
     out
 }
 
@@ -1236,7 +1251,7 @@ pub fn in_use() -> Result<Capabilities> {
     let instance = make_instance(&entry)?;
     let out = choose(&instance, index).and_then(|pd| query_caps(&instance, pd));
     // SAFETY: nothing created from the instance is alive.
-    unsafe { instance.destroy_instance(None) };
+    unsafe { crate::validation::destroy_instance(&instance) };
     out
 }
 
@@ -1297,6 +1312,10 @@ impl Buf {
             )));
         };
         let Some(bound) = &self.bound else {
+            if crate::null_driver::only_counted(self.size) {
+                f(vec![0u8; len].as_mut_ptr(), 0, len);
+                return Ok(());
+            }
             // SAFETY: the mapping covers the whole buffer, range checked above.
             f(unsafe { self.ptr.add(offset as usize) }, 0, len);
             return Ok(());
@@ -1309,6 +1328,13 @@ impl Buf {
                 )));
             };
             let take = (o + n).min(end) - at;
+            if p.is_null() {
+                // A segment that is only counted ([`crate::null_driver::count_memory`]).
+                let mut none = vec![0u8; take as usize];
+                f(none.as_mut_ptr(), (at - offset) as usize, take as usize);
+                at += take;
+                continue;
+            }
             // SAFETY: `at` lies inside this mapped range and `take` ends in it.
             f(
                 unsafe { p.add((at - o) as usize) },
@@ -1450,7 +1476,8 @@ impl Recorded {
 pub enum RunMode {
     /// Submit and wait one submission at a time; every duration is measured.
     Measured,
-    /// Submit everything, wait once; only the total is measured (hot path).
+    /// Submit everything, then wait; only the total is reported (hot path). The limits hold for
+    /// every submission all the same: its time is that from the end of the one before to its own.
     Batched,
 }
 
@@ -1478,12 +1505,16 @@ pub struct Gpu {
     memory_budget_ext: bool,
     sparse: sparse::Sparse,
     lost: bool,
+    /// See [`Gpu::front`].
+    front: Front,
     bufs: Vec<Option<Buf>>,
     pipes: Vec<vk::Pipeline>,
     pipe_keys: HashMap<String, PipelineId>,
     /// Digest of the module each pipeline was made from.
     pipe_modules: Vec<u64>,
     pipe_access: Vec<[crate::hazard::Access; BINDINGS]>,
+    /// Names of kernels for the messages of the validation layer ([`crate::validation`]).
+    names: Option<crate::validation::Names>,
     around: Option<(usize, usize)>,
     admitted: std::collections::BTreeMap<u32, u8>,
     /// The same for a further proof at longer contexts, which starts from nothing: what ran
@@ -1596,6 +1627,7 @@ impl Gpu {
                     sparse,
                 ) = parts;
                 Ok(Gpu {
+                    names: crate::validation::Names::new(&instance, &device),
                     _entry: entry,
                     instance,
                     device,
@@ -1613,6 +1645,7 @@ impl Gpu {
                     memory_budget_ext,
                     sparse,
                     lost: false,
+                    front: Front::Kept,
                     bufs: Vec::new(),
                     pipes: Vec::new(),
                     pipe_keys: HashMap::new(),
@@ -1642,6 +1675,8 @@ impl Gpu {
                         pipelines: Vec::new(),
                         round: 0,
                         rounds: HashMap::new(),
+                        commands: None,
+                        uneven: HashMap::new(),
                     }),
                     cfg,
                     abort_bound,
@@ -1651,7 +1686,7 @@ impl Gpu {
             }
             Err(e) => {
                 // SAFETY: no logical device exists on this path.
-                unsafe { instance.destroy_instance(None) };
+                unsafe { crate::validation::destroy_instance(&instance) };
                 Err(e)
             }
         }
@@ -2052,7 +2087,14 @@ impl Gpu {
     /// nobody knows when they end: the device counts as lost, and nothing it could use goes back.
     fn unfinished(&mut self, what: &'static str, code: vk::Result) -> Error {
         self.lost = true;
-        vk_err(what)(code)
+        match vk_err(what)(code) {
+            // Whatever the driver said, the caller has to learn what it means.
+            Error::Vk { what, code } => Error::Vk {
+                what,
+                code: format!("{code}: the device was lost"),
+            },
+            e => e,
+        }
     }
 
     /// Changes the per-submission limits (seconds). The abort limit stays
@@ -2116,6 +2158,7 @@ impl Gpu {
 
     /// Creates a zero-initialised, host-visible storage buffer in the
     /// memory type chosen for weights and device-side work.
+    #[track_caller]
     pub fn create_buffer(&mut self, bytes: u64) -> Result<BufferId> {
         self.alloc(bytes, true, false)
     }
@@ -2123,12 +2166,14 @@ impl Gpu {
     /// Like [`Gpu::create_buffer`], but the host does not touch the pages:
     /// the content is undefined until something is uploaded. For arena chunks,
     /// so that the CPU never writes pages the device will read at full rate.
+    #[track_caller]
     pub fn create_buffer_uninit(&mut self, bytes: u64) -> Result<BufferId> {
         self.alloc(bytes, false, false)
     }
 
     /// Creates a zero-initialised buffer for data the host exchanges with the
     /// device every pass (see [`DeviceConfig::io_host_cached`]).
+    #[track_caller]
     pub fn create_io_buffer(&mut self, bytes: u64) -> Result<BufferId> {
         self.alloc(bytes, true, true)
     }
@@ -2210,14 +2255,16 @@ impl Gpu {
 
     /// Waits until `need` more bytes fit into the memory of the machine, at most
     /// [`crate::headroom::WAIT`]; an error that says what is short otherwise. Checks nothing
-    /// where the driver of the card reports nothing.
-    pub fn wait_for_room(&self, need: u64) -> Result<()> {
+    /// where the driver of the card reports nothing. `host_margin`: system memory that is left
+    /// then ([`crate::headroom::HOST_MARGIN`] or more).
+    pub fn wait_for_room(&self, need: u64, host_margin: u64) -> Result<()> {
+        crate::null_driver::note_need(need);
         let Some(source) = &self.source else {
             return Ok(());
         };
         crate::headroom::wait_for(
             || source.room(),
-            need,
+            (need, host_margin),
             crate::headroom::WAIT,
             std::thread::sleep,
         )
@@ -2228,6 +2275,7 @@ impl Gpu {
         self.source.as_ref()
     }
 
+    #[track_caller]
     fn alloc(&mut self, bytes: u64, zero: bool, io: bool) -> Result<BufferId> {
         let size = bytes.max(16).next_multiple_of(16);
         if size > self.caps.max_buffer_bytes() {
@@ -2345,6 +2393,7 @@ impl Gpu {
                 }
             }
         };
+        crate::null_driver::note(vb.mem, size, std::panic::Location::caller());
         self.bufs.push(Some(vb));
         Ok(BufferId(self.bufs.len() as u32 - 1))
     }
@@ -2537,6 +2586,42 @@ impl Gpu {
         }
     }
 
+    /// From now on a walk keeps the commands of the chunks it reads, for comparisons between
+    /// settings; returns those since the last call.
+    pub fn note_chunk_commands(&mut self) -> Vec<String> {
+        let walk = self.cache_walk.as_mut();
+        let old = walk.and_then(|w| w.commands.replace(Vec::new()));
+        old.unwrap_or_default()
+    }
+
+    /// Notes the stages of a chunk, if a walk asked for them: kernels by their names, everything
+    /// else as recorded, without the estimated times.
+    pub(crate) fn note_commands<'a>(
+        &mut self,
+        stages: impl Iterator<Item = &'a crate::seq::Stage>,
+    ) {
+        use crate::seq::Stage;
+        let Some(walk) = &mut self.cache_walk else {
+            return;
+        };
+        let Some(commands) = &mut walk.commands else {
+            return;
+        };
+        for stage in stages {
+            let mut stage = stage.clone();
+            let kernel = match &mut stage {
+                Stage::Work(w) | Stage::Indirect { work: w, .. } | Stage::Piece { work: w, .. } => {
+                    w.seconds_per_unit = 0.0;
+                    let id = std::mem::replace(&mut w.pipeline, PipelineId(0));
+                    let made = walk.pipelines.get(id.0 as usize);
+                    made.map_or("?", |(_, key)| key.as_str())
+                }
+                _ => "",
+            };
+            commands.push(format!("{kernel} {stage:?}"));
+        }
+    }
+
     /// Forgets the rounds of a walk, for the next proof in it.
     pub fn forget_walk_rounds(&mut self) {
         if let Some(walk) = &mut self.cache_walk {
@@ -2583,6 +2668,9 @@ impl Gpu {
         let name = self.name_for(key, digest).into_owned();
         self.pipe_modules.resize(id.0 as usize, 0);
         self.pipe_modules.push(digest);
+        if let Some(names) = &mut self.names {
+            names.pipeline(self.pipes[id.0 as usize], &name);
+        }
         self.pipe_keys.insert(name, id);
     }
 
@@ -2934,6 +3022,15 @@ impl Gpu {
         } else {
             submissions
         };
+        if let Some(walk) = &mut self.cache_walk {
+            for c in submissions.iter().flatten() {
+                if let Cmd::Dispatch { pipeline, pc, .. } = c {
+                    let bits = pc.iter().enumerate().filter(|(_, v)| !v.is_multiple_of(4));
+                    let bits = bits.fold(0, |m, (i, _)| m | 1 << i);
+                    *walk.uneven.entry(pipeline.0).or_default() |= bits;
+                }
+            }
+        }
         let mut rec = Recorded {
             measured_decode: false,
             expected: submissions.iter().map(|_| Default::default()).collect(),
@@ -3257,6 +3354,9 @@ impl Gpu {
                                 Some((self.buf(*buffer)?.buf, *offset))
                             }
                         };
+                        if let Some(names) = &self.names {
+                            names.begin(cb, pipeline.0);
+                        }
                         // SAFETY: recording into our own command buffer with live objects.
                         unsafe {
                             self.device
@@ -3285,6 +3385,9 @@ impl Gpu {
                                 }
                                 _ => {}
                             }
+                        }
+                        if let Some(names) = &self.names {
+                            names.end(cb);
                         }
                         n += 1;
                     }
@@ -3476,6 +3579,16 @@ impl Gpu {
         }
     }
 
+    /// What became of the first submission of the last run, also if the run failed.
+    pub(crate) fn front(&self) -> Front {
+        self.front
+    }
+
+    /// A run is being prepared: nothing of it has been handed over.
+    pub(crate) fn not_begun(&mut self) {
+        self.front = Front::Kept;
+    }
+
     /// Replays a recorded sequence and waits until it is complete.
     ///
     /// The time measurement is host wall clock around submit and fence wait;
@@ -3495,6 +3608,7 @@ impl Gpu {
         mode: RunMode,
         meanwhile: &mut dyn FnMut(),
     ) -> Result<PassStats> {
+        self.front = Front::Kept;
         for b in &rec.buffers {
             self.buf(*b)?;
         }
@@ -3545,6 +3659,7 @@ impl Gpu {
             Some(g) => self.arm_guard(g, rec.cbs.len())?,
             None => Vec::new(),
         };
+        self.front = Front::Unsure;
         let start = Instant::now();
         if audit::active() {
             let phase = audit::phase();
@@ -3622,6 +3737,8 @@ impl Gpu {
             return Ok(stats);
         }
         let wait_ns = (self.cfg.fence_timeout_s.max(0.001) * 1e9) as u64;
+        // Longest submission of a batch.
+        let mut longest = 0.0f64;
         // SAFETY: command buffers are fully recorded and not pending (the
         // previous run waited for all fences and reset them).
         unsafe {
@@ -3653,6 +3770,7 @@ impl Gpu {
                         if let Some(g) = guard {
                             self.check_guard(g, s, &tokens)?;
                         }
+                        self.front = Front::Done;
                         let s = secs;
                         stats.seconds.push(s);
                         if s > self.cfg.abort_s {
@@ -3681,10 +3799,19 @@ impl Gpu {
                     self.pace.mark(Mark::Sent);
                     meanwhile();
                     if !rec.fences.is_empty() {
-                        let spent = start.elapsed().as_nanos();
-                        let left = u128::from(wait_ns).saturating_sub(spent) as u64;
-                        if let Err(e) = self.await_fences(&rec.fences, left) {
-                            return Err(self.unfinished("wait for fences", e));
+                        // One after the other, as the queue runs them: a pass may take longer
+                        // than one submission may, and a long one must not hide among short
+                        // ones. All have to end before anything goes back.
+                        let mut before = start;
+                        for fence in &rec.fences {
+                            let spent = before.elapsed().as_nanos();
+                            let left = u128::from(wait_ns).saturating_sub(spent) as u64;
+                            if let Err(e) = self.await_fences(&[*fence], left) {
+                                return Err(self.unfinished("wait for fences", e));
+                            }
+                            let now = Instant::now();
+                            longest = longest.max((now - before).as_secs_f64());
+                            before = now;
                         }
                         self.pace.mark(Mark::Done);
                         self.device
@@ -3694,19 +3821,18 @@ impl Gpu {
                     if let Some(g) = guard {
                         for s in 0..rec.cbs.len() {
                             self.check_guard(g, s, &tokens)?;
+                            self.front = Front::Done;
                         }
                     }
+                    self.front = Front::Done;
                 }
             }
         }
         stats.finish(start.elapsed().as_secs_f64(), self.cfg.budget_s);
         self.counters.add_pass(&stats);
-        // Batched mode cannot see single submissions; the average is the
-        // weakest statement that still catches a sequence planned far too long.
-        let average = stats.total_s / f64::from(stats.submissions.max(1));
-        if mode == RunMode::Batched && average > self.cfg.abort_s {
+        if mode == RunMode::Batched && longest > self.cfg.abort_s {
             return Err(Error::SafetyStop {
-                seconds: average,
+                seconds: longest,
                 limit: self.cfg.abort_s,
             });
         }
@@ -3755,6 +3881,7 @@ impl Gpu {
         parts: [&Recorded; 3],
         meanwhile: &mut dyn FnMut(),
     ) -> Result<PassStats> {
+        self.front = Front::Kept;
         for part in parts {
             for b in &part.buffers {
                 self.buf(*b)?;
@@ -3820,6 +3947,7 @@ impl Gpu {
         let cbs = parts.map(|p| p.cbs[0]);
         let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
         let fence = last.fences[0];
+        self.front = Front::Unsure;
         self.pace.mark(Mark::Ready);
         let start = Instant::now();
         // SAFETY: recorded command buffers, none pending: every earlier run waited for its
@@ -3869,6 +3997,7 @@ impl Gpu {
             }
         }
         checked?;
+        self.front = Front::Done;
         let seconds = ns as f64 * 1e-9;
         stats.seconds.push(seconds);
         stats.finish(seconds, self.cfg.budget_s);
@@ -3886,6 +4015,9 @@ impl Gpu {
     fn check_joined(&mut self, g: BufferId, token: u32) -> Result<()> {
         let kept = self.read_u32(g, guard_word(1, GUARD_END), 1)?[0];
         let end = self.read_u32(g, guard_word(0, GUARD_END), 1)?[0];
+        if kept == token {
+            self.front = Front::Done;
+        }
         if kept == token && end == token {
             return Ok(());
         }
@@ -3900,6 +4032,7 @@ impl Gpu {
 
     /// Records, runs once (measured) and frees a command list.
     pub fn run_once(&mut self, submissions: &[Vec<Cmd>]) -> Result<PassStats> {
+        self.front = Front::Kept;
         let rec = self.record_checked(submissions, true, &[])?;
         let r = self.run(&rec, RunMode::Measured);
         self.free_recorded(rec);
@@ -3945,7 +4078,7 @@ impl Drop for Gpu {
             self.device.destroy_descriptor_set_layout(self.dsl, None);
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
+            crate::validation::destroy_instance(&self.instance);
         }
         audit::complete();
     }

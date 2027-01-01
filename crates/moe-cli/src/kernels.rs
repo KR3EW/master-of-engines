@@ -46,7 +46,8 @@ pub struct Args {
     /// The translated modules of this version: reads from them what every kernel reads and
     /// writes, checks the barriers of all settings with it and writes it to `access.txt`,
     /// from which `radeon-8060s.access` comes. Without it that table is used. The check runs
-    /// in builds with debug assertions, or with `MOE_VK_CHECK_BARRIERS=1`.
+    /// in builds with debug assertions, or with `MOE_VK_CHECK_BARRIERS=1`. The same for how far
+    /// apart the rows of matrix operands lie: `rows.txt` and `radeon-8060s.rows`.
     #[arg(long, value_name = "DIR")]
     modules: Option<PathBuf>,
 }
@@ -112,16 +113,23 @@ impl Drop for Scratch {
 
 pub fn run(args: &Args) -> Result<String, String> {
     std::fs::create_dir(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
-    let table = match &args.modules {
-        None => profile::ACCESS.to_owned(),
+    let (table, rows) = match &args.modules {
+        None => (profile::ACCESS.to_owned(), profile::ROWS.to_owned()),
         Some(dir) => {
-            let table =
-                moe_vk::cache_list::access_table(dir, profile::KEYS).map_err(|e| e.to_string())?;
-            let file = args.out.join("access.txt");
-            std::fs::write(&file, &table).map_err(|e| format!("{}: {e}", file.display()))?;
-            table
+            let write = |name: &str, table: moe_vk::Result<String>| -> Result<String, String> {
+                let table = table.map_err(|e| e.to_string())?;
+                let file = args.out.join(name);
+                std::fs::write(&file, &table).map_err(|e| format!("{}: {e}", file.display()))?;
+                Ok(table)
+            };
+            use moe_vk::cache_list::{access_table, row_table};
+            (
+                write("access.txt", access_table(dir, profile::KEYS))?,
+                write("rows.txt", row_table(dir, profile::KEYS))?,
+            )
         }
     };
+    let rows = moe_vk::cache_list::parse_rows(&rows).map_err(|e| e.to_string())?;
     let access = moe_vk::cache_list::parse_access(&table).map_err(|e| e.to_string())?;
     let access = std::sync::Arc::new(access);
     moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
@@ -161,7 +169,8 @@ pub fn run(args: &Args) -> Result<String, String> {
                         .map_err(|e| format!("{}: {e}", file.display()))
                         .and_then(|()| {
                             use crate::calibrate::Accuracy;
-                            let screened = name.starts_with(profile::SCREENED);
+                            let screened = name.starts_with(profile::SCREENED)
+                                || name.starts_with(profile::STREAM);
                             let accuracy = if name.starts_with(profile::CLOSE) {
                                 Some(Accuracy::Close)
                             } else if name.starts_with(profile::NEAR) {
@@ -194,14 +203,20 @@ pub fn run(args: &Args) -> Result<String, String> {
     let mut all: BTreeMap<String, Kernel> = BTreeMap::new();
     let walked = settings.len();
     let mut results: Vec<(usize, Recorded)> = Vec::new();
+    let mut crooked = std::collections::BTreeSet::new();
     for (i, result) in done.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        results.push((i, result?));
+        let result = result?;
+        let text: Value = serde_json::from_str(&settings[i].1).map_err(|e| e.to_string())?;
+        let even = text["prefill"]["even_rows"] == true;
+        crooked.extend(crooked_rows(even, &result, &rows));
+        results.push((i, result));
     }
     if args.only.is_none() {
         // The checks `moe tune` begins with.
         let target = moe_vk::device::WalkDevice::Named(moe_vk::device::WALK_DEVICES[0].name.into());
         let sources =
             moe_vk::selfcheck::sources(target, access.clone()).map_err(|e| e.to_string())?;
+        crooked.extend(crooked_rows(true, &sources, &rows));
         results.push((settings.len(), sources));
         settings.push(("checks of moe tune".into(), String::new(), 0, 0));
     }
@@ -257,6 +272,13 @@ pub fn run(args: &Args) -> Result<String, String> {
         }
         eprintln!("{text}");
     }
+    if !crooked.is_empty() {
+        let list: Vec<String> = crooked.into_iter().collect();
+        return Err(format!(
+            "matrix rows not a multiple of 16 bytes apart:\n{}",
+            list.join("\n")
+        ));
+    }
     let mut list = Vec::new();
     for (module, k) in &mut all {
         k.keys.sort();
@@ -281,6 +303,35 @@ pub fn run(args: &Args) -> Result<String, String> {
     let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     std::fs::write(&file, text + "\n").map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(format!("{} kernels from {walked} settings", all.len()))
+}
+
+/// The kernels of one setting whose matrix loads or stores have addresses Vulkan does not allow
+/// ([`moe_vk::matrix_rows`]): with `even_rows` those made with odd distances, and always those
+/// that got push constants which make them wrong. A kernel without a line in the table is not
+/// judged; a test requires a line of every one that is listed.
+fn crooked_rows(
+    even: bool,
+    made: &Recorded,
+    rows: &std::collections::HashMap<String, moe_vk::matrix_rows::Rows>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (source, keys) in made {
+        let Some(r) = rows.get(&source.module) else {
+            continue;
+        };
+        let name = format!("{} ({})", source.module, keys.join(", "));
+        if even && r.odd {
+            out.push(format!("{name}: odd distances with `even_rows`"));
+        }
+        let wrong = source.uneven & r.words;
+        if wrong != 0 {
+            let words: Vec<_> = (0..16).filter(|w| wrong >> w & 1 == 1).collect();
+            out.push(format!(
+                "{name}: push constants {words:?} are not always multiples of four"
+            ));
+        }
+    }
+    out
 }
 
 type Recorded = Vec<(moe_vk::compile::KernelSource, Vec<String>)>;
@@ -322,6 +373,7 @@ fn walk(
     args.resolve_profile()?;
     args.kernel_cache = None;
     args.kernel_access = access.clone();
+    args.writes_list = true;
     // Not the file of this machine: settings with the screen get a blank one below.
     args.head_screen = None;
     args.all_rounds = rounds.is_some();
@@ -437,6 +489,28 @@ mod tests {
         assert!(parse_part("4/4").is_ok_and(|p| (p.k, p.n) == (4, 4)));
     }
 
+    #[test]
+    fn crooked_rows_are_named() {
+        use moe_vk::matrix_rows::Rows;
+        let made = |uneven| {
+            let source = moe_vk::compile::KernelSource {
+                module: "m".into(),
+                glsl: String::new(),
+                uneven,
+            };
+            vec![(source, vec!["key".to_owned()])]
+        };
+        let found = |even, uneven, odd, words| {
+            let rows = [("m".to_owned(), Rows { odd, words })].into();
+            crooked_rows(even, &made(uneven), &rows).len()
+        };
+        assert_eq!(found(true, 0b1000, false, 0b0110), 0);
+        assert_eq!(found(true, 0b0100, false, 0b0110), 1);
+        assert_eq!(found(false, 0b0100, true, 0b0110), 1);
+        assert_eq!(found(false, 0, true, 0b0110), 0);
+        assert_eq!(found(true, 0b0100, true, 0b0110), 2);
+    }
+
     /// The driver that computes nothing changes what the whole process says of its disk and
     /// memory, so a test with it runs in a process of its own. Whether this is that one.
     fn alone(test: &str) -> bool {
@@ -466,22 +540,56 @@ mod tests {
 
     impl Traced {
         fn open(direct: bool, more: &[&str]) -> Traced {
-            Self::with_experts(direct, false, more)
+            Self::start(direct, false, more, None)
         }
 
-        fn with_experts(direct: bool, compact: bool, more: &[&str]) -> Traced {
-            use clap::Parser as _;
-            moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
-            let root = moe_format::testing::TempDir::new("direct-kv").unwrap();
-            let dir = root.path().join("headers");
-            write_headers(&dir).unwrap();
+        fn start(direct: bool, compact: bool, more: &[&str], open_at: Option<u32>) -> Traced {
+            let keys = [
+                ("direct_kv", direct),
+                ("compact_experts", compact),
+                ("expert_space", compact),
+            ];
+            let text = Self::preset_with(&keys.map(|(k, on)| (k, on.into())));
+            Self::with_text(&text, more, |args| args.open_at = open_at)
+        }
+
+        /// Every switch of the prompt path that goes with the others.
+        fn with_all(more: &[&str]) -> Traced {
+            let all = include_str!("../../../scripts/radeon-8060s-all.json");
+            let mut text: Value = serde_json::from_str(all).unwrap();
+            text["prefill"]["direct_kv"] = true.into();
+            text["prefill"]["compact_experts"] = true.into();
+            Self::with_text(&text, more, |_| {})
+        }
+
+        /// The preset with these keys of `prefill`, with halves in the buffers.
+        fn with_profile(keys: &[(&str, Value)], more: &[&str]) -> Traced {
+            Self::with_text(&Self::preset_with(keys), more, |a| a.half_buffers = true)
+        }
+
+        /// The settings of [`Traced::with_profile`]; its files go to `root`.
+        fn settings(
+            root: &Path,
+            keys: &[(&str, Value)],
+            more: &[&str],
+        ) -> crate::model::BackendArgs {
+            let mut args = Self::settings_of(root, &Self::preset_with(keys), more);
+            args.half_buffers = true;
+            args
+        }
+
+        fn preset_with(keys: &[(&str, Value)]) -> Value {
             let mut text = profile::preset().unwrap();
-            text["prefill"]["direct_kv"] = direct.into();
-            text["prefill"]["compact_experts"] = compact.into();
-            text["prefill"]["expert_space"] = compact.into();
-            let file = root.path().join("profile.json");
+            for (key, value) in keys {
+                text["prefill"][*key] = value.clone();
+            }
+            text
+        }
+
+        fn settings_of(root: &Path, text: &Value, more: &[&str]) -> crate::model::BackendArgs {
+            use clap::Parser as _;
+            let file = root.join("profile.json");
             std::fs::write(&file, text.to_string()).unwrap();
-            let trace = root.path().join("trace.jsonl");
             let line = ["x".as_ref(), "--device-profile".as_ref(), file.as_os_str()];
             let line = line.into_iter().chain(more.iter().map(AsRef::as_ref));
             let mut args = Options::try_parse_from(line).unwrap().backend;
@@ -489,11 +597,27 @@ mod tests {
             args.resolve_profile().unwrap();
             args.kernel_cache = None;
             args.head_screen = None;
-            args.prefill_trace = Some(trace.clone());
+            args.prefill_trace = Some(root.join("trace.jsonl"));
             args.kernel_access =
                 std::sync::Arc::new(moe_vk::cache_list::parse_access(profile::ACCESS).unwrap());
             let device = moe_vk::device::WALK_DEVICES[0].name.to_owned();
             args.cache_walk = Some(moe_vk::device::WalkDevice::Named(device));
+            args
+        }
+
+        fn with_text(
+            text: &Value,
+            more: &[&str],
+            change: impl FnOnce(&mut crate::model::BackendArgs),
+        ) -> Traced {
+            moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
+            let root = moe_format::testing::TempDir::new("direct-kv").unwrap();
+            let dir = root.path().join("headers");
+            write_headers(&dir).unwrap();
+            let mut args = Self::settings_of(root.path(), text, more);
+            change(&mut args);
+            crate::model::check_open_at(&args).unwrap();
+            let trace = root.path().join("trace.jsonl");
             let (vk, _) = crate::model::load_vulkan(&dir, &args, args.max_context).unwrap();
             let mut out = Traced {
                 vk,
@@ -536,6 +660,31 @@ mod tests {
             self.seen = lines.len();
             new
         }
+    }
+
+    /// A walk sees what its dispatches have as push constants: they fit the table, and not one
+    /// that asks for more.
+    #[test]
+    fn a_walk_compares_its_push_constants() {
+        if !alone("a_walk_compares_its_push_constants") {
+            return;
+        }
+        moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
+        let root = moe_format::testing::TempDir::new("crooked").unwrap();
+        let (dir, file) = (root.path().join("headers"), root.path().join("p.json"));
+        write_headers(&dir).unwrap();
+        std::fs::write(&file, profile::preset().unwrap().to_string()).unwrap();
+        let access = moe_vk::cache_list::parse_access(profile::ACCESS).unwrap();
+        let access = std::sync::Arc::new(access);
+        let kinds = (false, None, None);
+        let made = walk(&dir, &file, 24576, 4096, kinds, (None, None), &access).unwrap();
+        let mut rows = moe_vk::cache_list::parse_rows(profile::ROWS).unwrap();
+        assert!(crooked_rows(false, &made, &rows).is_empty());
+        assert!(!crooked_rows(true, &made, &rows).is_empty());
+        for r in rows.values_mut() {
+            r.words = u16::MAX;
+        }
+        assert!(!crooked_rows(false, &made, &rows).is_empty());
     }
 
     /// Records of the eight attention layers, and their bytes.
@@ -616,10 +765,144 @@ mod tests {
         if !alone("direct_kv_and_compact_experts_share_a_chunk") {
             return;
         }
-        let mut t = Traced::with_experts(true, true, &["--max-context", "24576"]);
+        let mut t = Traced::start(true, true, &["--max-context", "24576"], None);
         t.vk.open(1).unwrap();
         assert_eq!(t.read(1, 5000)[1], json!([4096, 904, direct(1, 4096, 904)]));
         assert_eq!(t.read(1, 77), [json!([5000, 77, direct(1, 5000, 77)])]);
+    }
+
+    /// Whether two commands are the same but for the places of whole states in their pool, which
+    /// are handed out in no fixed order. `slots`: which place stands for which, one to one.
+    fn alike(a: &str, b: &str, state: u32, slots: &mut Vec<(u64, u64)>) -> bool {
+        let digit = |c: char| c.is_ascii_digit();
+        let texts = a.split(digit).filter(|t| !t.is_empty());
+        if !texts.eq(b.split(digit).filter(|t| !t.is_empty())) {
+            return false;
+        }
+        let numbers = |s: &str| -> Vec<u64> {
+            let list = s.split(|c| !digit(c)).filter(|n| !n.is_empty());
+            list.map(|n| n.parse().unwrap()).collect()
+        };
+        let (a, b, state) = (numbers(a), numbers(b), u64::from(state));
+        a.len() == b.len()
+            && a.into_iter().zip(b).filter(|(a, b)| a != b).all(|(a, b)| {
+                let pair = (a / state, b / state);
+                if !slots.contains(&pair) {
+                    if slots.iter().any(|s| s.0 == pair.0 || s.1 == pair.1) {
+                        return false;
+                    }
+                    slots.push(pair);
+                }
+                a % state == b % state
+            })
+    }
+
+    /// `prefill.small_experts_rows` at the real shape: a chunk up to the limit has the commands it
+    /// has with small tiles everywhere, a longer one those it has without any, down to the last
+    /// constant, buffer and barrier. Also a short rest behind a long chunk, a few rows behind a
+    /// long conversation, and two prompts in a chunk, which count together. The buffers have the
+    /// same sizes.
+    #[test]
+    fn a_chunk_has_small_expert_tiles_by_its_length() {
+        use moe_core::Backend as _;
+        if !alone("a_chunk_has_small_expert_tiles_by_its_length") {
+            return;
+        }
+        const LIMIT: usize = 768;
+        // Rows of the chunk that decide, and its commands.
+        type Chunks = Vec<(usize, Vec<String>)>;
+        let limit = || ("small_experts_rows", Value::from(LIMIT));
+        let read = |keys: &[(&str, Value)]| -> ((u64, u32), Chunks) {
+            let line = ["--max-context", "24576", "--users", "2"];
+            // All begin with the same warm-up, so that states and pages are handed out alike.
+            let mut t = Traced::with_profile(&[limit()], &line);
+            let args = Traced::settings(t._dir.path(), keys, &line);
+            let to = crate::model::vulkan_options(&args, args.max_context).unwrap();
+            t.vk.switch_to(&to).unwrap();
+            t.vk.chunk_commands();
+            let mut out = Vec::new();
+            for c in 1..=3 {
+                t.vk.open(c).unwrap();
+            }
+            for (c, n) in [
+                (1, 40),
+                (2, LIMIT),
+                (3, LIMIT + 1),
+                (1, 4095),
+                (1, 40),
+                (3, 5000),
+            ] {
+                let got = t.read(c, n);
+                let rows = got.iter().map(|c| c[1].as_u64().unwrap() as usize);
+                let rows: Vec<usize> = rows.collect();
+                let commands = t.vk.chunk_commands();
+                // One text for all chunks of a prompt: cut where the tokens are taken in.
+                let starts = commands.iter().enumerate();
+                let starts = starts.filter(|(_, c)| c.contains("label: \"embedding\""));
+                let mut starts: Vec<usize> = starts.map(|(i, _)| i).collect();
+                assert_eq!(starts.len(), rows.len(), "{n}");
+                starts.push(commands.len());
+                let parts = starts.windows(2).map(|w| commands[w[0]..w[1]].to_vec());
+                out.extend(rows.into_iter().zip(parts));
+            }
+            for (a, b) in [(300, 400), (400, 400)] {
+                for c in [2, 3] {
+                    t.vk.close(c).unwrap();
+                    t.vk.open(c).unwrap();
+                }
+                let both = [t.request(2, a), t.request(3, b)];
+                let mut tasks = t.vk.prefill_begin_joint(&both).unwrap().expect("one chunk");
+                while !t.vk.prefill_step_joint(&mut tasks).unwrap()[0].done {}
+                out.push((a + b, t.vk.chunk_commands()));
+            }
+            ((t.vk.gpu().allocated_bytes(), t.vk.state_words()), out)
+        };
+        let on = || Value::from(true);
+        let small = read(&[("small_experts", on())]);
+        // The last as `scripts/serve.sh` has them.
+        let all = [
+            "expert_space",
+            "expert_lean",
+            "expert_blocks",
+            "even_rows",
+            "dense_blocks",
+            "pdense_live",
+            "gdp_beside",
+            "moe_beside",
+            "half_gdp",
+            "half_streams",
+            "half_experts",
+        ];
+        for more in [&[][..], &["expert_space"], &all] {
+            let more: Vec<(&str, Value)> = more.iter().map(|k| (*k, on())).collect();
+            let long = read(&more);
+            let short = if more.len() > 1 {
+                read(&[&more[1..], &[("small_experts", on())]].concat())
+            } else {
+                small.clone()
+            };
+            let both = read(&[&more[..], &[limit()]].concat());
+            assert_eq!((both.0, both.0), (short.0, long.0));
+            let sizes: Vec<usize> = both.1.iter().map(|c| c.0).collect();
+            assert_eq!(sizes, [40, 768, 769, 4095, 40, 4096, 904, 700, 800]);
+            for (i, (rows, commands)) in both.1.iter().enumerate() {
+                let (want, other) = if *rows <= LIMIT {
+                    (&short, &long)
+                } else {
+                    (&long, &short)
+                };
+                let what = format!("{more:?}, chunk {i} of {rows} rows");
+                assert_eq!(commands.len(), want.1[i].1.len(), "{what}");
+                let mut slots = Vec::new();
+                for (got, want) in commands.iter().zip(&want.1[i].1) {
+                    assert!(
+                        alike(got, want, both.0.1, &mut slots),
+                        "{what}: {got}\n{want}"
+                    );
+                }
+                assert!(commands.len() > 100 && *commands != other.1[i].1, "{what}");
+            }
+        }
     }
 
     /// Off, nothing is said of it; and pages of another format take the copies.
@@ -643,5 +926,215 @@ mod tests {
             t.vk.open(1).unwrap();
             assert_eq!(t.read(1, 5000)[1], json!([4096, 904, want]), "{format}");
         }
+    }
+
+    /// Every switch of the prompt path at once, at the lengths where something is cut: one row,
+    /// the last group of 16, a whole chunk, a chunk with its rest and one row more. From nothing,
+    /// from the middle of a page, and where the first rows begin to select.
+    #[test]
+    fn prompts_of_odd_lengths_with_every_switch() {
+        use moe_core::Backend as _;
+        if !alone("prompts_of_odd_lengths_with_every_switch") {
+            return;
+        }
+        // Tokens, and the rows of the chunks they are read in.
+        let lengths: [(usize, &[u64]); 9] = [
+            (1, &[1]),
+            (15, &[15]),
+            (16, &[16]),
+            (17, &[17]),
+            (513, &[513]),
+            (10_240, &[10_240]),
+            (10_241, &[10_241]),
+            (10_752, &[10_752]),
+            (10_753, &[10_240, 513]),
+        ];
+        // Growing memory: a short rest takes the path of the prompt it goes on from.
+        let mut t = Traced::with_all(&[
+            "--max-context",
+            "131072",
+            "--grow-context",
+            "--conversation-format",
+            "f32",
+        ]);
+        let least = t.vk.prefill_threshold() as usize;
+        for base in [0, 33, 2040] {
+            for (n, want) in lengths {
+                // Whole prompts this short are read like generated tokens.
+                let want = if base + n < least { &[] } else { want };
+                t.vk.open(1).unwrap();
+                if base > 0 {
+                    t.read(1, base);
+                }
+                let mut request = t.request(1, n);
+                request.chunk = 10_240;
+                let mut task = t.vk.prefill_begin(request).unwrap();
+                loop {
+                    match t.vk.prefill_step(&mut task) {
+                        Ok(step) if step.done => break,
+                        Ok(_) => {}
+                        Err(e) => panic!("{n} tokens after {base}: {e}"),
+                    }
+                }
+                let mut at = base as u64;
+                let want: Vec<Value> = want
+                    .iter()
+                    .map(|&rows| {
+                        at += rows;
+                        let first = at - rows;
+                        let runs = u64::from(first > 0);
+                        json!([first, rows, direct(runs, first, rows)])
+                    })
+                    .collect();
+                assert_eq!(t.chunks(), want, "{n} tokens after {base}");
+                t.vk.close(1).unwrap();
+            }
+        }
+    }
+
+    /// The buffers of a longer context are refused one after the other: whatever was made before
+    /// goes back.
+    #[test]
+    fn a_longer_context_that_is_refused_keeps_no_memory() {
+        if !alone("a_longer_context_that_is_refused_keeps_no_memory") {
+            return;
+        }
+        let mut t = Traced::with_all(&[
+            "--max-context",
+            "262144",
+            "--grow-context",
+            "--conversation-format",
+            "f32",
+        ]);
+        let mut without = None;
+        let mut refused = 0;
+        for more in 0..40 {
+            t.vk.release_prefill().unwrap();
+            t.vk.warm_prefill_class(24_576).unwrap();
+            moe_vk::null_driver::let_memory_run_out_after(more);
+            let grown = t.vk.warm_prefill_class(262_144);
+            moe_vk::null_driver::let_memory_run_out_after(u64::MAX);
+            let ok = grown.is_ok();
+            t.vk.release_prefill().unwrap();
+            let left = t.vk.gpu().allocated_bytes();
+            println!("refused after {more}: {}, {left} bytes left", !ok);
+            assert_eq!(left, *without.get_or_insert(left), "after {more} buffers");
+            if ok {
+                break;
+            }
+            refused += 1;
+        }
+        assert!((8..39).contains(&refused), "{refused} buffers");
+    }
+
+    /// Rows on both sides of the length from which the indexer keeps bits instead of scores, in
+    /// buffers made for longer contexts.
+    #[test]
+    fn a_chunk_goes_on_into_the_long_contexts() {
+        use moe_core::Backend as _;
+        if !alone("a_chunk_goes_on_into_the_long_contexts") {
+            return;
+        }
+        let mut t = Traced::with_all(&[
+            "--max-context",
+            "262144",
+            "--grow-context",
+            "--conversation-format",
+            "f32",
+        ]);
+        t.vk.open(1).unwrap();
+        let mut base = 0;
+        for n in [130_900, 171, 1, 1, 10_753, 17] {
+            let mut request = t.request(1, n);
+            request.chunk = 10_240;
+            let mut task = t.vk.prefill_begin(request).unwrap();
+            while !t.vk.prefill_step(&mut task).unwrap().done {}
+            for chunk in t.chunks() {
+                assert_eq!(chunk[0], base);
+                let rows = chunk[1].as_u64().unwrap();
+                assert!((1..=10_752).contains(&rows), "{chunk}");
+                assert_eq!(chunk[2]["page_rows"], base * LAYERS, "{chunk}");
+                assert_eq!(chunk[2]["mirror_rows"], rows * LAYERS, "{chunk}");
+                assert_eq!(chunk[2]["kv_bytes_copied"], 0, "{chunk}");
+                base += rows;
+            }
+            assert_eq!(t.vk.committed_len(1), Some(base));
+        }
+        assert_eq!(base, 141_843);
+    }
+
+    /// The buffers for one longer size and back, as a round of the later proof has them.
+    struct OneClass(u32);
+    impl moe_vk::backend::LaterProof for OneClass {
+        fn round(&mut self, vk: &mut moe_vk::backend::VkBackend) -> moe_vk::Result<bool> {
+            vk.warm_prefill_class(self.0)?;
+            vk.end_warm_classes()?;
+            Ok(false)
+        }
+        fn serve(&mut self, vk: &mut moe_vk::backend::VkBackend) -> moe_vk::Result<()> {
+            vk.warm_mode(false);
+            Ok(())
+        }
+    }
+
+    /// `--open-at` with growing memory at the real shape: the rounds wait for memory that others
+    /// have, go on where they were, and leave nothing of a longer size to short prompts.
+    #[test]
+    fn a_growing_server_proves_its_longer_sizes_when_there_is_memory() {
+        use moe_core::Backend as _;
+        if !alone("a_growing_server_proves_its_longer_sizes_when_there_is_memory") {
+            return;
+        }
+        const FIRST: u32 = 24_576;
+        const NO_ROOM: &str = "out of conversation memory";
+        let more = ["--max-context", "262144", "--grow-context"];
+        let mut t = Traced::start(false, false, &more, Some(FIRST));
+        let context = |t: &Traced| t.vk.memory_state().unwrap().prefill_context;
+        let machine = t.vk.machine().unwrap();
+        let plenty = machine.bytes();
+        assert_eq!((t.vk.proven_len(), context(&t)), (Some(24_576), FIRST));
+        t.vk.open(1).unwrap();
+        t.read(1, 5000);
+        assert!(t.vk.prefill_begin(t.request(1, 20_000)).is_err());
+        // Others have the memory: nothing begins, and short prompts are served.
+        machine.set(machine.taken());
+        let no = t.vk.prove_longer().unwrap_err().to_string();
+        assert!(no.starts_with(NO_ROOM), "{no}");
+        machine.set(plenty);
+        t.vk.prove_longer().unwrap();
+        assert_eq!((t.vk.proven_len(), context(&t)), (Some(24_576), FIRST));
+        t.read(1, 100);
+        // They take it while a round runs: after its first prompt.
+        t.chunks();
+        let (trace, seen, others) = (t.trace.clone(), t.seen, machine.clone());
+        let others = std::thread::spawn(move || {
+            while std::fs::read_to_string(&trace).unwrap().lines().count() <= seen {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            others.set(others.taken());
+        });
+        let no = t.vk.prove_longer().unwrap_err().to_string();
+        others.join().unwrap();
+        assert!(no.starts_with(NO_ROOM), "{no}");
+        assert_eq!((t.vk.proven_len(), context(&t)), (Some(24_576), FIRST));
+        machine.set(plenty);
+        t.read(1, 100);
+        // The rounds two and three. Until then conversations leave free what the proof takes.
+        machine.set(machine.taken() + (40 << 30));
+        let before = t.vk.tokens_left();
+        for left in [Some(24_576), None] {
+            t.vk.prove_longer().unwrap();
+            assert_eq!(t.vk.proven_len(), left);
+        }
+        let after = t.vk.tokens_left();
+        assert!(before < after, "{before}, {after}");
+        machine.set(plenty);
+        // Then prompts of every length.
+        t.read(1, 30_000);
+        assert_eq!(context(&t), 131_072);
+        // Beside a conversation that long, back from disk, a proof keeps the first size as well.
+        t.vk.prove_later(24_576, 1, Box::new(OneClass(131_072)));
+        t.vk.prove_longer().unwrap();
+        assert_eq!(context(&t), FIRST);
     }
 }

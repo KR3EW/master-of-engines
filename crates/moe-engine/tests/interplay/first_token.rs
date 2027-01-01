@@ -20,34 +20,36 @@ const PAUSE: Duration = Duration::from_millis(200);
 /// Longer than a writing pass of the model with four rows.
 const PASS: Duration = Duration::from_millis(12);
 
-type Log = Vec<(Duration, Did)>;
-type Shared<T> = Arc<Mutex<T>>;
+pub(super) type Log = Vec<(Duration, Did)>;
+pub(super) type Shared<T> = Arc<Mutex<T>>;
 
-struct User {
-    request: Request,
-    got: Vec<u32>,
-    cached: Option<u32>,
-    first: Option<Duration>,
-    ended: bool,
+pub(super) struct User {
+    pub(super) request: Request,
+    pub(super) got: Vec<u32>,
+    pub(super) cached: Option<u32>,
+    pub(super) first: Option<Duration>,
+    pub(super) ended: bool,
+    /// What the engine says it was.
+    pub(super) seed: Option<u64>,
 }
 
 /// An engine whose rounds the test counts, and what its backend did.
-struct Table {
+pub(super) struct Table {
     // Goes before the engine does.
     rounds: Rounds,
-    engine: Engine,
-    machine: Arc<Machine>,
+    pub(super) engine: Engine,
+    pub(super) machine: Arc<Machine>,
     log: Shared<Log>,
-    answers: Shared<Vec<Generation>>,
+    pub(super) answers: Shared<Vec<Generation>>,
     /// Stops the answer of the second one when this happens.
     leaves: Shared<Option<(Did, usize)>>,
     /// Another program takes so many tokens of the memory when this happens.
-    squeeze: Shared<Option<(Did, u64)>>,
-    stage: Arc<Stage>,
-    users: Vec<User>,
+    pub(super) squeeze: Shared<Option<(Did, u64)>>,
+    pub(super) stage: Arc<Stage>,
+    pub(super) users: Vec<User>,
 }
 
-fn config(on: bool) -> EngineConfig {
+pub(super) fn config(on: bool) -> EngineConfig {
     EngineConfig {
         draft: Policy::Off,
         prefill_chunk: 128,
@@ -67,13 +69,13 @@ fn config(on: bool) -> EngineConfig {
 }
 
 /// The prompt of a user: they have nothing in common, and the first token is the name.
-fn prompt(name: u32, len: usize) -> Vec<u32> {
+pub(super) fn prompt(name: u32, len: usize) -> Vec<u32> {
     let mut p = text(name.into(), len);
     p[0] = name;
     p
 }
 
-fn ask(name: u32, len: usize, max: u32) -> Request {
+pub(super) fn ask(name: u32, len: usize, max: u32) -> Request {
     Request {
         seed: Some(5),
         sampler: SamplerParams::greedy(),
@@ -82,7 +84,7 @@ fn ask(name: u32, len: usize, max: u32) -> Request {
 }
 
 impl Table {
-    fn new(config: EngineConfig, room: u64) -> Table {
+    pub(super) fn new(config: EngineConfig, room: u64) -> Table {
         let stage = Arc::new(Stage::default());
         let machine = Arc::new(Machine::default());
         let log: Shared<Log> = Arc::default();
@@ -122,7 +124,7 @@ impl Table {
         }
     }
 
-    fn ask(&mut self, request: Request) {
+    pub(super) fn ask(&mut self, request: Request) {
         let answer = self.engine.generate(request.clone()).unwrap();
         self.answers.lock().unwrap().push(answer);
         self.users.push(User {
@@ -131,10 +133,11 @@ impl Table {
             cached: None,
             first: None,
             ended: false,
+            seed: None,
         });
     }
 
-    fn round(&mut self) {
+    pub(super) fn round(&mut self) {
         self.rounds.go(Duration::from_micros(10));
         let now = self
             .log
@@ -159,13 +162,13 @@ impl Table {
                         user.got.push(id);
                     }
                     Event::Prompt { cached, .. } => _ = user.cached.get_or_insert(cached),
-                    Event::End(_) => user.ended = true,
+                    Event::End(end) => (user.ended, user.seed) = (true, Some(end.seed)),
                 }
             }
         }
     }
 
-    fn until(&mut self, what: &str, done: impl Fn(&Table) -> bool) {
+    pub(super) fn until(&mut self, what: &str, done: impl Fn(&Table) -> bool) {
         for _ in 0..100_000 {
             if done(self) {
                 return;
@@ -176,18 +179,18 @@ impl Table {
     }
 
     /// Plays to the end; every answer has the tokens it has without an engine.
-    fn play(&mut self) {
+    pub(super) fn play(&mut self) {
         self.until("all answers end", |t| t.users.iter().all(|u| u.ended));
         for (i, u) in self.users.iter().enumerate() {
             assert_eq!(u.got, cold(&u.request.prompt, u.got.len()), "user {i}");
         }
     }
 
-    fn log(&self) -> Log {
+    pub(super) fn log(&self) -> Log {
         self.log.lock().unwrap().clone()
     }
 
-    fn did(&self) -> Vec<Did> {
+    pub(super) fn did(&self) -> Vec<Did> {
         self.log().into_iter().map(|l| l.1).collect()
     }
 }
@@ -518,6 +521,7 @@ fn a_pass_that_waits_for_the_disk_does_not_count() {
             keep: Keep::Run,
             max_bytes: 1 << 30,
             max_bytes_per_day: 1 << 40,
+            keep_free: 0,
             page: PAGE,
             origin: "test".into(),
         },
@@ -813,5 +817,74 @@ fn the_background_takes_no_block_before_a_prompt_that_waits() {
         assert_eq!(play(false, PAUSE), (vec![read.clone()], 0));
         let as_before = vec![(Did::Chain, false), (background, true), read];
         assert_eq!(play(false, Duration::ZERO), (as_before, 0), "{most}");
+    }
+}
+
+/// What the clients are waiting for is the second token, where the first one is a marker nobody
+/// sees. Expected ([`Request::opening`]) it comes with the first, not behind the next prompts, and
+/// the others wait no longer for it. A wrong guess changes nothing but a row.
+#[test]
+fn an_expected_marker_brings_the_first_visible_token_a_pass_sooner() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Guess {
+        None,
+        Right,
+        Wrong,
+    }
+    let play = |first, users: u32, guess| {
+        let c = EngineConfig {
+            draft: Policy::OneOrTwo,
+            ..config(first)
+        };
+        let mut t = Table::new(c, 1 << 20);
+        for name in 10..10 + users {
+            // So long that reading the next one takes more than one pause.
+            let mut request = ask(name, 4000, 40);
+            let marker = cold(&request.prompt, 1)[0];
+            request.opening = match guess {
+                Guess::None => None,
+                Guess::Right => Some(marker),
+                Guess::Wrong => Some(marker ^ 1),
+            };
+            t.ask(request);
+        }
+        let mut seen = vec![None; users as usize];
+        while seen.contains(&None) {
+            t.round();
+            let now = t.stage.time();
+            for (at, u) in seen.iter_mut().zip(&t.users) {
+                if u.got.len() > 1 {
+                    at.get_or_insert(now);
+                }
+            }
+        }
+        t.play();
+        let openings = t.engine.stats().openings;
+        (seen, (openings.rows, openings.accepted))
+    };
+    let ms = |t: Option<Duration>| t.unwrap().as_secs_f64() * 1e3;
+    for first in [false, true] {
+        for users in [1, 2, 4] {
+            let n = u64::from(users);
+            let (before, none) = play(first, users, Guess::None);
+            let (after, right) = play(first, users, Guess::Right);
+            let (wrong, missed) = play(first, users, Guess::Wrong);
+            assert_eq!((none, right, missed), ((0, 0), (n, n), (n, 0)));
+            let [before, after, wrong] =
+                [before, after, wrong].map(|l| l.into_iter().map(ms).collect::<Vec<_>>());
+            println!("first {first}, {users}: {before:.1?} {after:.1?} {wrong:.1?}");
+            // Alone it is a pass, beside others also the reading between the two passes, which for
+            // long prompts is half a pause.
+            let least = match users {
+                1 => 5.0,
+                _ => PAUSE.as_secs_f64() * 1e3 / 4.0,
+            };
+            assert!(before[0] - after[0] > least, "{before:?} {after:?}");
+            let pass = PASS.as_secs_f64() * 1e3;
+            for i in 0..users as usize {
+                assert!(after[i] <= before[i] + pass, "{i}: {before:?} {after:?}");
+                assert!(wrong[i] <= before[i] + pass, "{i}: {before:?} {wrong:?}");
+            }
+        }
     }
 }

@@ -12,8 +12,14 @@
 //! also what the reference tokenizer finally encodes); the nesting limit is
 //! fixed at [`MAX_DEPTH`] levels instead of Python's recursion limit.
 
+use std::collections::HashMap;
+
 /// Deepest nesting of arrays and objects that [`parse`] accepts.
 pub(crate) const MAX_DEPTH: usize = 512;
+
+/// Members of an object from which on a repeated key is found by its hash. Smaller objects are
+/// searched, which is faster there.
+const HASHED_FROM: usize = 16;
 
 /// Python refuses to convert integer literals with more digits than this.
 const MAX_INT_DIGITS: usize = 4300;
@@ -249,6 +255,8 @@ impl Parser<'_> {
         }
         self.pos += 1; // '{'
         let mut members: Vec<(String, Value)> = Vec::new();
+        // Places of the keys; empty while the object is small.
+        let mut places: HashMap<String, usize> = HashMap::new();
         self.skip_whitespace();
         if self.peek()? == b'}' {
             self.pos += 1;
@@ -267,9 +275,23 @@ impl Parser<'_> {
             self.pos += 1;
             self.skip_whitespace();
             let value = self.value(depth + 1)?;
-            match members.iter_mut().find(|(existing, _)| *existing == key) {
-                Some(member) => member.1 = value,
-                None => members.push((key, value)),
+            let known = if places.is_empty() {
+                members.iter().position(|(existing, _)| *existing == key)
+            } else {
+                places.get(&key).copied()
+            };
+            match known {
+                Some(at) => members[at].1 = value,
+                None => {
+                    if !places.is_empty() {
+                        places.insert(key.clone(), members.len());
+                    }
+                    members.push((key, value));
+                    if members.len() == HASHED_FROM {
+                        let keys = members.iter().enumerate();
+                        places = keys.map(|(at, (key, _))| (key.clone(), at)).collect();
+                    }
+                }
             }
             self.skip_whitespace();
             match self.peek()? {

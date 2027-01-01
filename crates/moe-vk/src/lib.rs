@@ -61,6 +61,7 @@ pub mod kernelgen;
 pub mod kernels;
 pub mod kvstore;
 pub mod mathfn_attn;
+pub mod matrix_rows;
 pub mod model;
 pub mod moe_block;
 pub mod mtp;
@@ -89,6 +90,7 @@ pub mod trunk_run;
 pub mod trunk_selftest;
 pub mod trunkgen;
 pub mod tune;
+pub mod validation;
 #[path = "variant_mod.rs"]
 pub mod variant;
 #[path = "variant2_mod.rs"]
@@ -104,6 +106,7 @@ pub mod variant7;
 #[path = "variant8_mod.rs"]
 pub mod variant8;
 pub mod vision;
+pub mod weight_loads;
 
 /// Scalar twin of the expert block (see [`moe_twin::expert`]).
 pub use moe_twin::expert as expert_ref;

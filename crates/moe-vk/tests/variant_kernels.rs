@@ -220,7 +220,7 @@ fn table_decoder_gives_the_bits_of_the_field_decoder() {
 
 #[test]
 fn expert_variants_match_their_twins_on_the_device() {
-    let Some((mut gpu, mut kernels)) = common::gpu("variant experts") else {
+    let Some((mut gpu, mut kernels)) = common::gpu_with_integer_dot("variant experts") else {
         return;
     };
     let mut ledger = Ledger::search();

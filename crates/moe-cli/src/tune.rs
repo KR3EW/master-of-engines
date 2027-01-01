@@ -30,6 +30,11 @@ use crate::tuned::{self, Found, Key, Tuned};
 
 #[path = "tune_long.rs"]
 mod long;
+#[path = "tune_mixed.rs"]
+mod mixed;
+#[cfg(test)]
+#[path = "tune_sim.rs"]
+mod sim;
 
 /// Arguments of `moe tune`.
 #[derive(clap::Args)]
@@ -62,12 +67,13 @@ pub struct Args {
     #[arg(long, requires = "long", value_name = "FILE")]
     long_text: Option<PathBuf>,
     /// Begin nothing new that would not be done after this many minutes, loading included.
-    /// Default: 45, with --quick 15. The next call goes on with what is left.
+    /// Default: 45, with --quick 15, with --mixed 60. The next call goes on with what is left.
     #[arg(long, value_parser = clap::value_parser!(u32).range(5..=600))]
     minutes: Option<u32>,
     /// Also measure and switch on what is faster but rounds differently: `copy_blocks`,
-    /// `mul_add` (alone and with `gdp_waves`), `small_experts`, `half_gdp`, `half_streams` and `half_experts`. Answers may
-    /// then have other words than without --tuned, where two words are nearly equally likely.
+    /// `mul_add` (alone and with `gdp_waves`), `small_experts` (everywhere and only in short
+    /// prompts), `half_gdp`, `half_streams` and `half_experts`. Answers may then have other words
+    /// than without --tuned, where two words are nearly equally likely.
     /// With `copy_blocks`, changes in load can move block boundaries and change the answer.
     #[arg(long)]
     allow_rounding: bool,
@@ -75,6 +81,16 @@ pub struct Args {
     /// can be measured with either.
     #[arg(long, value_enum, default_value = "packed")]
     prompt_weights: model::PromptWeights,
+    /// Measure every winner a second time before it counts. Takes about two minutes for each. Of twenty switches without any
+    /// effect one wins by chance; hardly any does so twice.
+    #[arg(long, conflicts_with = "long")]
+    repeat: bool,
+    /// With `--users 8`: measure several switches at once, in 24 fixed rows, which finds smaller
+    /// gains in the same time. The winners are then measured as one set, and only that is on; so
+    /// there is no `--repeat` here. Default: 60 minutes; the next call goes on, and a stop costs one
+    /// row at most.
+    #[arg(long, conflicts_with_all = ["quick", "sampling", "long", "repeat", "allow_rounding"])]
+    mixed: bool,
     /// Forget what earlier calls measured for this number of users.
     #[arg(long)]
     fresh: bool,
@@ -84,6 +100,8 @@ pub struct Args {
 enum End {
     /// Ctrl-C or a signal.
     Asked,
+    /// The machine is no longer the one of the key. Nothing is wrong with what was measured.
+    Changed(String),
     Broken(String),
 }
 impl From<String> for End {
@@ -116,18 +134,49 @@ struct Work {
     /// Of `--long`, by length.
     #[serde(default)]
     long: BTreeMap<u32, Block>,
+    /// Winners that were measured a second time (`--repeat`).
+    #[serde(default)]
+    again: BTreeMap<String, Block>,
+    /// What was being measured when somebody ended the program. That is tried once more.
+    #[serde(default)]
+    ended: BTreeSet<String>,
+    /// Of `--mixed`.
+    #[serde(default)]
+    mixed: mixed::Mixed,
 }
 
 impl Progress {
     fn file(dir: &Path, key: &Key) -> PathBuf {
         Tuned::path(dir, key).with_extension("progress")
     }
-    /// What is there for this key; a damaged file counts as none.
+    /// There while a signal ends the program: what is being measured then did not end it.
+    fn asked(dir: &Path, key: &Key) -> PathBuf {
+        Tuned::path(dir, key).with_extension("asked")
+    }
+    /// Whether a signal had come when the last call ended without a word. Asked once.
+    fn was_asked(dir: &Path, key: &Key) -> bool {
+        std::fs::remove_file(Progress::asked(dir, key)).is_ok()
+    }
+    /// What is there for this key; a damaged file counts as none, but it is kept and said.
     fn open(dir: &Path, key: &Key) -> Progress {
-        let mut progress: Progress = std::fs::read_to_string(Progress::file(dir, key))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let file = Progress::file(dir, key);
+        let read = match std::fs::read_to_string(&file) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Progress::default()),
+            Err(e) => Err(e.to_string()),
+        };
+        let mut progress: Progress = read.unwrap_or_else(|why| {
+            let aside = file.with_extension("damaged");
+            let kept = match std::fs::rename(&file, &aside) {
+                Ok(()) => format!("it is kept as {}", aside.display()),
+                Err(e) => format!("it cannot be kept: {e}"),
+            };
+            say(&format!(
+                "the file with the measurements so far cannot be read ({why}); {kept}. Everything \
+                 is measured again, also what ended the program before"
+            ));
+            Progress::default()
+        });
         let old = progress.forget_uncounted();
         if old > 0 {
             say(&format!(
@@ -149,6 +198,7 @@ impl Progress {
             // Reading prompts has no such rows, and `--long` does not count them.
             let prompts = |n: &str| rules::find(n).is_some_and(|s| s.part == Part::Prompts);
             work.blocks.retain(|n, b| keep(b.counted() || prompts(n)));
+            work.again.retain(|n, b| b.counted() || prompts(n));
             for set in [&mut work.together, &mut work.small] {
                 *set = set.take().filter(|(_, b)| keep(b.counted()));
             }
@@ -156,6 +206,11 @@ impl Progress {
         old
     }
     fn save(&self, dir: &Path, key: &Key) -> Result<(), String> {
+        // Thousands of simulated runs keep nothing.
+        #[cfg(test)]
+        if dir.as_os_str().is_empty() {
+            return Ok(());
+        }
         let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
         tuned::write(&Progress::file(dir, key), &text)
     }
@@ -164,7 +219,7 @@ impl Progress {
     fn verdicts(&self, users: u32, rounding: bool) -> BTreeMap<String, Verdict> {
         let none = Work::default();
         let work = self.users.get(&users).unwrap_or(&none);
-        let blocks: Vec<&Block> = work.blocks.values().collect();
+        let blocks: Vec<&Block> = work.all();
         let mut out = BTreeMap::new();
         let sampled = if users == 1 {
             let long = rules::SWITCHES.iter().filter(|s| s.part == Part::Long);
@@ -187,7 +242,10 @@ impl Progress {
                 (Some(b), _) if b.upon != rules::won(&here, &out) => {
                     Verdict::NotMeasured("not yet beside the switches that have won".into())
                 }
-                (Some(b), _) => rules::judge(&here, b, &blocks, rounding),
+                (Some(b), _) => match work.second(s.name) {
+                    Some(again) => rules::judge_again(&here, b, again, &blocks, rounding),
+                    None => rules::judge(&here, b, &blocks, rounding),
+                },
                 (None, None) if s.part == Part::Long => {
                     let long = long::verdict(work).map(|(v, _)| v);
                     long.unwrap_or_else(|| Verdict::NotMeasured("only with --long".into()))
@@ -254,16 +312,37 @@ struct Call {
 }
 
 impl Work {
+    /// Every measurement of a single switch, for the spread.
+    fn all(&self) -> Vec<&Block> {
+        self.blocks.values().chain(self.again.values()).collect()
+    }
+
+    /// The second measurement of a switch, if it has the same beneath it as the first.
+    fn second(&self, name: &str) -> Option<&Block> {
+        let first = self.blocks.get(name)?;
+        self.again.get(name).filter(|b| b.upon == first.upon)
+    }
+
     /// The measurement of `pass_rule`, if that has won.
     fn rule(&self, verdicts: &BTreeMap<String, Verdict>) -> Option<&Block> {
         let won = matches!(verdicts.get("pass_rule"), Some(Verdict::Faster(_)));
         self.blocks.get("pass_rule").filter(|_| won)
     }
 
-    /// Locks what was being tried when the program ended without a word.
-    fn after_a_crash(&mut self) -> Option<String> {
+    /// Locks what was being tried when the program ended without a word. After a signal
+    /// (`asked`) it was somebody who ended it, or whoever stops services and does not wait: then
+    /// it is tried again, but only once, because it may also hang.
+    fn after_a_crash(&mut self, asked: bool) -> Option<String> {
+        if let Some(row) = self.mixed.after_a_crash(asked, &mut self.ended) {
+            return Some(row);
+        }
         let names = self.trying.take()?;
         let list = names.join("+");
+        if asked && !names.is_empty() && self.ended.insert(list.clone()) {
+            return Some(format!(
+                "{list} was being measured when the last call was ended; it is measured again"
+            ));
+        }
         match &*names {
             [] => {}
             [one] => {
@@ -274,7 +353,7 @@ impl Work {
             }
             _ => self.not_together.push(list.clone()),
         }
-        (!names.is_empty()).then_some(list)
+        (!names.is_empty()).then(|| format!("{list} ended the last call and is left out"))
     }
 }
 
@@ -312,6 +391,12 @@ const PROMPTS: [(&str, usize, usize); 3] = [
     (rules::READ_MIDDLE, 1058, 3),
     (rules::READ_LONG, 8000, 2),
 ];
+/// Tokens of the prompt a measure is about.
+#[cfg(test)]
+pub fn prompt_tokens(measure: &str) -> Option<usize> {
+    let of = |(m, tokens, _): &(&str, usize, usize)| (*m == measure).then_some(*tokens);
+    PROMPTS.iter().find_map(of)
+}
 const WRITE_TOKENS: u32 = 256;
 /// Tokens of each user in the round before a measurement with `--pass-rule cost`.
 const LEARN_TOKENS: u32 = 64;
@@ -389,10 +474,12 @@ struct Machine {
 
 /// Whether a switch changes kernels, so that a proof has to follow.
 fn new_kernels(s: &Switch) -> bool {
-    matches!(
-        s.set,
-        Set::Prefill(_) | Set::Write(..) | Set::Writes(_) | Set::Top("join", _)
-    )
+    matches!(s.set, Set::Write(..) | Set::Writes(_) | Set::Top("join", _)) || for_prompts(s)
+}
+
+/// Whether a switch changes the kernels that read prompts, and no others.
+fn for_prompts(s: &Switch) -> bool {
+    matches!(s.set, Set::Prefill(_) | Set::PrefillRows(..))
 }
 
 impl Machine {
@@ -400,10 +487,8 @@ impl Machine {
     fn set(&mut self, names: &[&'static str], writing: bool) -> Result<(), String> {
         let differs = |s: &&Switch| names.contains(&s.name) != self.now.contains(&s.name);
         let changed: Vec<&Switch> = rules::SWITCHES.iter().filter(differs).collect();
-        let prompts = changed.iter().any(|s| matches!(s.set, Set::Prefill(_)));
-        let passes = changed
-            .iter()
-            .any(|s| new_kernels(s) && !matches!(s.set, Set::Prefill(_)));
+        let prompts = changed.iter().any(|s| for_prompts(s));
+        let passes = changed.iter().any(|s| new_kernels(s) && !for_prompts(s));
         let args = with(&self.line, &self.args, names)?;
         let options = model::vulkan_options(&args, args.max_context)?;
         let mut vk = self.shared.lock();
@@ -534,12 +619,15 @@ fn answer(
             logprobs: (draw == Draw::BestAndList).then_some(LISTED),
             prediction: Vec::new(),
             copy_texts: Vec::new(),
+            opening: None,
             cache_key: None,
+            common: false,
             draft: None,
             pass_rule: None,
             background: false,
             urgent: false,
             pictures: Vec::new(),
+            mask: None,
         })
         .map_err(|e| e.to_string())?;
     let (mut tokens, mut at, mut lists) = (Vec::new(), Vec::new(), Vec::new());
@@ -701,7 +789,9 @@ enum Task {
         sampling: bool,
     },
     Together,
-    /// The same with `--pass-rule cost`: that rule learns the times of the passes first, in a round
+    /// The same, but only once in each language.
+    TogetherOnce,
+    /// As [`Task::Together`] with `--pass-rule cost`: that rule learns the times of the passes first, in a round
     /// that is not measured.
     ByCost,
 }
@@ -735,8 +825,9 @@ impl Machine {
             if matches!(task, Task::Sampling | Task::Both { sampling: true, .. }) {
                 self.sampled(&engine, p, how.1, &mut out)?;
             }
-            if matches!(task, Task::Together | Task::ByCost) {
-                self.together(&engine, p, how, &mut out, &mut texts)?;
+            if matches!(task, Task::Together | Task::TogetherOnce | Task::ByCost) {
+                let times = if task == Task::TogetherOnce { 1 } else { 2 };
+                self.together(&engine, (p, times), how, &mut out, &mut texts)?;
             }
             Ok(())
         })();
@@ -744,7 +835,14 @@ impl Machine {
         let ended = self.finish(engine);
         measured?;
         ended?;
+        // Several users write at the same time, so their times do not add up.
+        let whole = out.whole.take().filter(|_| self.users == 1);
         if task != Task::Prompts {
+            let ms = |v: f64| (v * 1e4).round() / 1e4;
+            out.whole = whole.map(|w| rules::Whole {
+                wall: ms(w.wall),
+                drafts: ms(stats.mtp_seconds * 1e3),
+            });
             out.rows = passes(&stats.passes_by_rows, &learnt);
             for (measure, rows) in rules::PASS {
                 if let Some((_, ms)) = out.rows.get(&rows).filter(|r| r.0 >= rules::ENOUGH) {
@@ -806,6 +904,7 @@ impl Machine {
             if a.summary.cached_tokens > 0 {
                 return Err(End::Broken("a prompt was not read as a whole".into()));
             }
+            wrote(out, &a);
             let ms = a.summary.prompt_time.as_secs_f64() * 1e3;
             times.entry(measure).or_default().push(ms);
             out.answers.insert(name.clone(), digest(&a.tokens));
@@ -829,6 +928,7 @@ impl Machine {
         let mut sums: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
         for (measure, name, prompt) in &p.write {
             let a = answer(engine, prompt.clone(), WRITE_TOKENS, draw, stop)?;
+            wrote(out, &a);
             let sum = sums.entry(measure).or_default();
             sum.0 += a.tokens.len() as f64;
             sum.1 += a.summary.generation_time.as_secs_f64();
@@ -856,6 +956,7 @@ impl Machine {
             let (mut tokens, mut seconds) = (0.0, 0.0);
             for (_, name, prompt) in p.write.iter().filter(|w| w.0 == rules::WRITE) {
                 let a = answer(engine, prompt.clone(), WRITE_TOKENS, draw, stop)?;
+                wrote(out, &a);
                 tokens += a.tokens.len() as f64;
                 seconds += a.summary.generation_time.as_secs_f64();
                 let name = format!("{name}-{measure}");
@@ -880,6 +981,7 @@ impl Machine {
         let mut files = Vec::new();
         for (measure, prompt, most) in &p.round {
             let a = answer(engine, prompt.clone(), *most, draw, stop)?;
+            wrote(out, &a);
             let seconds = a.summary.generation_time.as_secs_f64();
             if seconds > 0.0 {
                 let rate = a.tokens.len() as f64 / seconds;
@@ -925,19 +1027,18 @@ impl Machine {
         })
     }
 
-    /// All users ask at the same moment, twice in each language.
+    /// All users ask at the same moment, so many `times` in each language.
     fn together(
         &self,
         engine: &moe_engine::Engine,
-        p: &Prompts,
+        (p, times): (&Prompts, usize),
         (draw, stop): (Draw, &AtomicBool),
         out: &mut Reading,
         texts: &mut Texts,
     ) -> Result<(), End> {
         let mut sums: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
         let mut last_first = Vec::new();
-        const TIMES: usize = 2;
-        let rounds = (0..TIMES).flat_map(|t| p.users.iter().map(move |u| (t, u)));
+        let rounds = (0..times).flat_map(|t| p.users.iter().map(move |u| (t, u)));
         for (time, (measure, prompts)) in rounds {
             let asked = Instant::now();
             let answers: Vec<Result<Answer, End>> = std::thread::scope(|scope| {
@@ -983,6 +1084,11 @@ impl Machine {
     }
 }
 
+/// Adds the time an answer took to write.
+fn wrote(out: &mut Reading, a: &Answer) {
+    out.whole.get_or_insert_default().wall += a.summary.generation_time.as_secs_f64() * 1e3;
+}
+
 /// Power and clock every second, only written down.
 struct Watch {
     stop: Arc<AtomicBool>,
@@ -1024,8 +1130,9 @@ impl Watch {
     }
 }
 
-/// Sets the flag at the first signal; the second one ends the program.
-fn listen(stop: Arc<AtomicBool>) -> Result<(), String> {
+/// Sets the flag at the first signal; the second one ends the program. `asked`: a file that says
+/// so to the next call, should this one not come to its end ([`Progress::asked`]).
+fn listen(stop: Arc<AtomicBool>, asked: PathBuf) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -1035,6 +1142,8 @@ fn listen(stop: Arc<AtomicBool>) -> Result<(), String> {
         runtime.block_on(async {
             crate::serve::signal().await;
             stop.store(true, Ordering::Relaxed);
+            // Without it the next call only leaves out more than it has to.
+            let _ = std::fs::write(&asked, "");
             say("stopping after the work on the device; what is measured stays");
             crate::serve::signal().await;
             std::process::exit(130);
@@ -1165,7 +1274,7 @@ fn seconds_of(task: Task, users: u32) -> f64 {
         Task::Rounding => 2.0 * (read(900) + 0.8 * f64::from(FILE_TOKENS) / 130.0 + prose),
         Task::Sampling => 2.0 * (2.0 * prose + question),
         Task::Both { .. } => seconds_of(Task::Prompts, users) + seconds_of(Task::Writing, users),
-        Task::Together | Task::ByCost => {
+        Task::Together | Task::TogetherOnce | Task::ByCost => {
             // From one word of a user to the next one of the same user.
             let word = match users {
                 2 => 0.020,
@@ -1178,7 +1287,8 @@ fn seconds_of(task: Task, users: u32) -> f64 {
                 Task::ByCost => round(LEARN_TOKENS),
                 _ => 0.0,
             };
-            learn + 4.0 * round(WRITE_TOKENS)
+            let rounds = if task == Task::TogetherOnce { 2.0 } else { 4.0 };
+            learn + rounds * round(WRITE_TOKENS)
         }
     }
 }
@@ -1352,6 +1462,9 @@ trait Measure {
         task: Task,
         base: Option<Reading>,
     ) -> Result<Block, End>;
+
+    /// One reading with these switches on, a row of `--mixed`.
+    fn row(&mut self, run: &Run, names: &[&'static str]) -> Result<Reading, End>;
 }
 
 impl Measure for Machine {
@@ -1397,6 +1510,17 @@ impl Measure for Machine {
             upon: upon.iter().map(|n| (*n).to_owned()).collect(),
         })
     }
+
+    fn row(&mut self, run: &Run, names: &[&'static str]) -> Result<Reading, End> {
+        self.set(names, true)?;
+        match run.stop.load(Ordering::Relaxed) {
+            true => Err(End::Asked),
+            false => {
+                let how = (Draw::Usual, run.stop);
+                Ok(self.reading(Task::TogetherOnce, &run.prompts, how)?.0)
+            }
+        }
+    }
 }
 
 /// Everything one call needs beside the machine.
@@ -1410,10 +1534,24 @@ struct Run<'a> {
     users: u32,
     allow_rounding: bool,
     quick: bool,
+    repeat: bool,
     /// The longest time one switch took.
     longest: Duration,
     /// The clock.
     now: &'a dyn Fn() -> Instant,
+    /// The power setting now.
+    power: &'a dyn Fn() -> String,
+}
+
+/// Whether the results still belong to the key: a file says for which power setting it holds.
+fn same_power(key: &Key, now: &str) -> Result<(), End> {
+    if key.power == now {
+        return Ok(());
+    }
+    Err(End::Changed(format!(
+        "the power setting changed from `{}` to `{now}` while something was measured",
+        key.power
+    )))
 }
 
 impl Run<'_> {
@@ -1433,6 +1571,7 @@ impl Run<'_> {
         self.work().trying = Some(names.iter().map(|n| (*n).to_owned()).collect());
         self.progress.save(&self.dir, &self.key)?;
         let block = m.block(self, names, upon, task, base);
+        let block = block.and_then(|b| same_power(&self.key, &(self.power)()).map(|()| b));
         // Kept only if the device or a rule ended it: the next call must not walk into it again.
         if !matches!(block, Err(End::Broken(_))) {
             self.work().trying = None;
@@ -1488,7 +1627,7 @@ impl Run<'_> {
                 break;
             };
             done.insert(s.name);
-            if (self.now)() + self.longest * TIME_LEFT > self.deadline {
+            if !self.has_time() {
                 say("the time is used up; the next call goes on with what is left");
                 break;
             }
@@ -1498,6 +1637,7 @@ impl Run<'_> {
             let beside = if upon.is_empty() { "" } else { " on top of " };
             say(&format!("measuring {}{beside}{}", s.name, upon.join("+")));
             let block = self.tried(m, &[s.name], &upon, task, before)?;
+            self.longest = self.longest.max((self.now)() - from);
             base = (!s.rounds).then(|| (task, upon, block.after.clone()));
             if let Some(l) = &block.likeness {
                 say(&format!("{}: {}", s.name, l.text()));
@@ -1505,13 +1645,56 @@ impl Run<'_> {
             let rows = block.rows_text();
             self.work().blocks.insert(s.name.into(), block);
             self.progress.save(&self.dir, &self.key)?;
-            self.longest = self.longest.max((self.now)() - from);
             let verdict = &self.verdicts()[s.name];
             let seconds = ((self.now)() - from).as_secs();
             say(&format!("{}: {} ({seconds} s)", s.name, verdict.text()));
             if let Some(rows) = rows.filter(|_| !matches!(verdict, Verdict::OtherRows(_))) {
                 say(&format!("{}: rows of the passes: {rows}", s.name));
             }
+        }
+        Ok(())
+    }
+
+    /// Whether there is time for one more switch and the winners together.
+    fn has_time(&self) -> bool {
+        (self.now)() + self.longest * TIME_LEFT <= self.deadline
+    }
+
+    /// The winners that were measured only once.
+    fn once(&self) -> Vec<&'static str> {
+        let mut verdicts = self.verdicts();
+        verdicts.retain(|n, _| rules::find(n).is_some_and(|s| s.part != Part::Long));
+        let work = self.progress.users.get(&self.users);
+        let again = |n: &&str| work.is_some_and(|w| w.second(n).is_none());
+        rules::together(&verdicts)
+            .into_iter()
+            .filter(again)
+            .collect()
+    }
+
+    /// With `--repeat`: every winner a second time. Without a gain it is none.
+    fn repeat(&mut self, m: &mut impl Measure) -> Result<(), End> {
+        while let Some(name) = self.once().first().copied().filter(|_| self.repeat) {
+            if !self.has_time() {
+                say(&format!(
+                    "no time left to measure again: {}; the next call with --repeat goes on",
+                    self.once().join(", ")
+                ));
+                break;
+            }
+            let Some(s) = rules::find(name) else { break };
+            let first = self.work().blocks.get(name);
+            let beneath = first.map(|b| b.upon.clone()).unwrap_or_default();
+            let beneath = beneath.iter().filter_map(|n| rules::find(n));
+            let upon: Vec<&'static str> = beneath.map(|s| s.name).collect();
+            let task = task_upon(s, &upon, self.users);
+            say(&format!("measuring {name} again"));
+            let from = (self.now)();
+            let block = self.tried(m, &[name], &upon, task, None)?;
+            self.longest = self.longest.max((self.now)() - from);
+            self.work().again.insert(name.into(), block);
+            self.progress.save(&self.dir, &self.key)?;
+            say(&format!("{name}: {}", self.verdicts()[name].text()));
         }
         Ok(())
     }
@@ -1591,7 +1774,7 @@ impl Run<'_> {
     fn small_verdict(&self) -> Option<(String, Verdict)> {
         let work = self.progress.users.get(&self.users)?;
         let (list, block) = work.small.as_ref()?;
-        let blocks: Vec<&Block> = work.blocks.values().chain([block]).collect();
+        let blocks: Vec<&Block> = work.all().into_iter().chain([block]).collect();
         let verdict = rules::judge(&rules::SMALL, block, &blocks, false);
         Some((list.clone(), verdict))
     }
@@ -1599,6 +1782,7 @@ impl Run<'_> {
     /// All winners at once; without the weakest if they are not good together. Only a set that
     /// was measured as a whole is returned.
     fn winners(&mut self, m: &mut impl Measure) -> Result<(Vec<&'static str>, Option<Block>), End> {
+        self.repeat(m)?;
         let mut verdicts = self.verdicts_of(1);
         verdicts.extend(self.verdicts());
         let mut names = self.prompts_won_alone();
@@ -1634,6 +1818,21 @@ impl Run<'_> {
             }
             if !self.work().not_together.contains(&list) {
                 if (self.now)() + self.longest * 2 > self.deadline {
+                    // What an earlier call measured as a whole is better than one of it.
+                    let best = names.iter().map(|n| gain(n)).fold(0.0, f64::max);
+                    let set = self.work().together.clone().filter(|(l, _)| {
+                        let of: Vec<&str> = l.split('+').collect();
+                        of.iter().all(|n| names.contains(n))
+                            && of.iter().map(|n| gain(n)).sum::<f64>() >= best
+                    });
+                    if let Some((list, block)) = set {
+                        say(&format!(
+                            "no time left to measure the winners together: those that were \
+                             measured together before stay on, {list}; the next call goes on"
+                        ));
+                        names.retain(|n| list.split('+').any(|o| o == *n));
+                        return Ok((names, Some(block)));
+                    }
                     say(
                         "no time left to measure the winners together: only the best one is on; \
                          the next call goes on",
@@ -1650,9 +1849,9 @@ impl Run<'_> {
                 let block = self.tried(m, &names, &[], task_of_all(self.users, &names), None)?;
                 self.longest = self.longest.max((self.now)() - from);
                 let work = self.work();
-                let mut blocks: Vec<&Block> = work.blocks.values().collect();
+                let mut blocks = work.all();
                 blocks.push(&block);
-                let good = rules::judge_together(&block, &blocks, &names);
+                let good = rules::judge_together(&block, &blocks, &names, &work.blocks);
                 match &good {
                     Ok(()) => work.together = Some((list, block.clone())),
                     Err(_) => work.not_together.push(list),
@@ -1696,6 +1895,10 @@ impl Run<'_> {
             let block = blocks.and_then(|b| b.get(&name));
             let gains = block.map(rules::table);
             let mut entry = json!({"verdict": verdict.text(), "gains": gains});
+            let work = self.progress.users.get(&self.users);
+            if let Some(b) = work.and_then(|w| w.second(&name)) {
+                entry["again"] = rules::table(b);
+            }
             if let Some(b) = block.filter(|b| !b.upon.is_empty()) {
                 entry["on_top_of"] = json!(b.upon);
             }
@@ -1749,9 +1952,9 @@ fn load(args: &Args, line: &BackendArgs) -> Result<Option<(Machine, Prompts)>, S
     backend.copy_blocks = args.allow_rounding && args.users == 1 && !args.long;
     backend.half_buffers = true;
     backend.resolve_profile()?;
-    // What is measured is what a server has later, so the weights are made first if they are missing.
-    backend.accuracy = crate::calibrate::effective(&backend);
-    crate::calibrate::choose(&args.model, &mut backend, false)?;
+    // What is measured is what a server has later, so the weights are made first if they are missing,
+    // and nothing is measured without them.
+    crate::calibrate::choose_exactly(&args.model, &mut backend)?;
     let users = args.users;
     let screen = match backend.head_screen {
         None => None,
@@ -1869,8 +2072,16 @@ pub fn run(args: &Args) -> Result<String, String> {
     if args.long {
         return long::run(args);
     }
+    if args.mixed {
+        mixed::goes_with(args.users)?;
+    }
     let begun = Instant::now();
-    let minutes = args.minutes.unwrap_or(if args.quick { 15 } else { 45 });
+    let usual = match (args.quick, args.mixed) {
+        (true, _) => 15,
+        (_, true) => 60,
+        _ => 45,
+    };
+    let minutes = args.minutes.unwrap_or(usual);
     let deadline = begun + Duration::from_secs(u64::from(minutes) * 60);
     let dir = model::own_cache_dir()?;
     let key = Key::here()?;
@@ -1879,9 +2090,10 @@ pub fn run(args: &Args) -> Result<String, String> {
         progress.users.remove(&args.users);
         progress.checks.clear();
     }
+    let asked = Progress::was_asked(&dir, &key);
     let work = progress.users.entry(args.users).or_default();
-    if let Some(what) = work.after_a_crash() {
-        say(&format!("{what} ended the last call and is left out"));
+    if let Some(what) = work.after_a_crash(asked) {
+        say(&what);
     }
     if !work.blocks.is_empty() {
         let n = work.blocks.len();
@@ -1918,13 +2130,16 @@ pub fn run(args: &Args) -> Result<String, String> {
     };
     let left = progress.left(call, &list);
     let left: Vec<&Switch> = left.into_iter().map(|(s, _)| s).collect();
-    say(&outlook(args.users, &left, minutes, args.quick));
+    say(&match args.mixed {
+        true => mixed::outlook(minutes),
+        false => outlook(args.users, &left, minutes, args.quick),
+    });
     say("loading the model; this takes minutes");
     let Some((mut machine, prompts)) = load(args, &line)? else {
         return again();
     };
     let stop = Arc::new(AtomicBool::new(false));
-    listen(stop.clone())?;
+    listen(stop.clone(), Progress::asked(&dir, &key))?;
     let mut run = Run {
         prompts,
         stop: &stop,
@@ -1935,22 +2150,39 @@ pub fn run(args: &Args) -> Result<String, String> {
         users: args.users,
         allow_rounding: args.allow_rounding,
         quick: args.quick,
+        repeat: args.repeat,
         longest: LONGEST,
         now: &Instant::now,
+        power: &tuned::power_now,
     };
     let watch = Watch::start(Path::new("/sys"));
-    let done = run
-        .switches(&mut machine, &list)
-        .and_then(|()| run.winners(&mut machine));
+    let done = if args.mixed {
+        run.mixed(&mut machine)
+    } else {
+        let done = run.switches(&mut machine, &list);
+        done.and_then(|()| run.winners(&mut machine)).map(Some)
+    };
     let sensors = watch.medians();
+    // This call came to its end, so nobody has to know that it was asked to.
+    Progress::was_asked(&run.dir, &run.key);
     if !matches!(done, Err(End::Broken(_)))
-        && let Some(open) = run.open(&list)
+        && let Some(open) = match args.mixed {
+            true => run.not_in_rows(),
+            false => run.open(&list),
+        }
     {
         say(&open);
     }
     match done {
-        Ok((names, block)) => {
-            let t = run.found(&names, block.as_ref(), sensors);
+        Ok(None) => {
+            say("not done yet, so the file for --tuned is as before");
+            Ok(String::new())
+        }
+        Ok(Some((names, block))) => {
+            let mut t = run.found(&names, block.as_ref(), sensors);
+            if args.mixed {
+                run.enter_mixed(&mut t);
+            }
             let file = t.save(&run.dir)?;
             say(&format!("written: {}", file.display()));
             if let Some(l) = block.as_ref().and_then(|b| b.likeness.as_ref()) {
@@ -1984,6 +2216,10 @@ pub fn run(args: &Args) -> Result<String, String> {
             say("stopped; the same command goes on from here. The file for --tuned is as before");
             Ok(String::new())
         }
+        Err(End::Changed(e)) => Err(format!(
+            "stopped: {e}. That measurement does not count, the others stay for the setting before. \
+             Set it back, or start again to measure with the new one"
+        )),
         Err(End::Broken(e)) => Err(format!(
             "stopped: {e}. What was being measured is left out from now on; the same command goes \
              on with the rest"
@@ -2189,7 +2425,7 @@ fn rehearse_steps(
 ) -> Result<serde_json::Value, String> {
     let text = |e: End| match e {
         End::Asked => "stopped".to_owned(),
-        End::Broken(e) => e,
+        End::Changed(e) | End::Broken(e) => e,
     };
     let scratch = crate::kernels::Scratch::new("moe-tune-steps");
     let stop = AtomicBool::new(false);
@@ -2203,8 +2439,10 @@ fn rehearse_steps(
         users,
         allow_rounding: true,
         quick: false,
+        repeat: false,
         longest: Duration::ZERO,
         now: &Instant::now,
+        power: &tuned::power_now,
     };
     let two = if users > 1 {
         ["join_prompts", "mtp_context"]
@@ -2248,6 +2486,7 @@ fn rehearse_steps(
         // The part that is measured only on request, and its winner beside others.
         for names in [
             &["head_rank"][..],
+            &["draft_filter"],
             &["join", "head_rank"],
             &["head_rank", "mul_add"],
         ] {
@@ -2312,6 +2551,17 @@ fn rehearse_steps(
             return Err("the small ones are not in the state on disk".into());
         }
     }
+    // The row of `--mixed` with the most switches.
+    if let Some(names) = mixed::widest(users) {
+        let [a, b] = [m.row(&run, &names), m.row(&run, &names)];
+        let (a, b) = (a.map_err(text)?, b.map_err(text)?);
+        if a.answers != b.answers || a.answers.is_empty() || a.values.is_empty() {
+            return Err(format!(
+                "{}: a row is empty or not repeatable",
+                names.join("+")
+            ));
+        }
+    }
     let (names, block) = run.winners(m).map_err(text)?;
     let t = run.found(&names, block.as_ref(), (None, None));
     let file = t.save(&run.dir)?;
@@ -2372,6 +2622,38 @@ mod tests {
         assert!(args.abort_after <= 0.3 && args.fence_timeout <= 0.3);
     }
 
+    /// A server has the weights of its accuracy once their file is there. Where it cannot be made,
+    /// nothing is measured with others.
+    #[test]
+    fn no_other_weights_are_measured() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            args: Args,
+        }
+        let Some(tiny) = std::env::var_os("MOE_TINY_MODEL_DIR") else {
+            eprintln!("skipped: MOE_TINY_MODEL_DIR is not set");
+            return;
+        };
+        let base = moe_format::testing::TempDir::new("moe-tune-weights").unwrap();
+        let model = base.path().join("model");
+        crate::kernels::write_headers(&model).unwrap();
+        let tekken = Path::new(&tiny).join("tekken.json");
+        std::fs::copy(tekken, model.join("tekken.json")).unwrap();
+        let blocked = base.path().join("file");
+        std::fs::write(&blocked, b"no directory").unwrap();
+        let mut line = backend_args(1, None).unwrap();
+        line.pack_cache = Some(blocked);
+        line.head_screen = Some("off".into());
+        let args = Line::try_parse_from(["tune", "--model", model.to_str().unwrap()]);
+        let said = load(&args.unwrap().args, &line).err().unwrap();
+        assert!(
+            said.contains("fast-v1") && said.contains("moe prepare"),
+            "{said}"
+        );
+    }
+
     #[test]
     fn quick_takes_three_for_each_part() {
         let of = |users, quick, rounding| -> Vec<&str> {
@@ -2384,10 +2666,10 @@ mod tests {
             list.iter().filter(|s| s.part == p).count()
         };
         assert_eq!((part(Part::Prompts), part(Part::Writing)), (3, 3));
-        assert_eq!(names(1, false).len(), 22);
+        assert_eq!(names(1, false).len(), 23);
         // The promising ones come first in a long run too.
         assert_eq!(names(1, false)[..6], names(1, true));
-        assert_eq!(names(8, false).len(), 11);
+        assert_eq!(names(8, false).len(), 12);
         assert_eq!(
             names(4, false),
             [
@@ -2396,6 +2678,7 @@ mod tests {
                 "expert_start_all_users",
                 "attn_fetch_users",
                 "attn_uniform_users",
+                "weight_loads_users",
                 "final_stretch_users",
                 "small_ones_users",
                 "gdp_waves_users",
@@ -2409,11 +2692,11 @@ mod tests {
         assert!(names(2, true).contains(&"pass_rule"));
         // What needs its own work is in none of these.
         let own: Vec<&str> = sampling().iter().map(|s| s.name).collect();
-        assert_eq!(own, ["head_rank"]);
+        assert_eq!(own, ["head_rank", "draft_filter"]);
         assert!(
             [1, 4, 8]
                 .iter()
-                .all(|u| !names(*u, false).contains(&own[0]))
+                .all(|u| own.iter().all(|n| !names(*u, false).contains(n)))
         );
         let both = |rounding, sampling| Task::Both { rounding, sampling };
         assert!(task_of_all(1, &["join"]) == both(false, false));
@@ -2429,6 +2712,8 @@ mod tests {
                         "copy_blocks",
                         "mul_add",
                         "mul_add_waves",
+                        "small_experts_768",
+                        "small_experts_3072",
                         "half_gdp",
                         "half_streams",
                         "half_experts",
@@ -2526,17 +2811,21 @@ mod tests {
             // The promising one at least.
             assert!(of(users, true, true).0.len() < chosen(users, true, true).len());
         }
-        // 21 of the 28 with those that round fit; a second call takes the others.
-        assert_eq!(of(1, false, true).0.len(), 7);
+        // 21 of the 31 with those that round fit; a second call takes the others.
+        assert_eq!(of(1, false, true).0.len(), 10);
         // What docs/tuning.md says.
         for users in [1, 2, 4] {
             let (waiting, text) = of(users, false, false);
             assert!(waiting.is_empty() && text.contains("45 minutes are enough"));
         }
         let (waiting, text) = of(8, false, false);
-        let late = ["small_ones_users", "eight_rows_quad4", "gdp_waves_users"];
+        let late = [
+            "final_stretch_users",
+            "small_ones_users",
+            "eight_rows_quad4",
+        ];
         assert_eq!(waiting[..3], late);
-        assert_eq!(waiting[3..], ["mtp_context"]);
+        assert_eq!(waiting[3..], ["gdp_waves_users", "mtp_context"]);
         assert!(text.contains("The next call goes on"));
         assert!(of(8, false, true).0.contains(&"mul_add_waves_users"));
         let list = chosen(8, true, false);
@@ -2663,6 +2952,10 @@ mod tests {
                 upon: upon.iter().map(|n| (*n).to_owned()).collect(),
             })
         }
+
+        fn row(&mut self, _: &Run, _: &[&'static str]) -> Result<Reading, End> {
+            unreachable!("only with --mixed")
+        }
     }
 
     /// One call of `moe tune` on a [`Bench`], with the state of the calls before. `minutes`: what
@@ -2673,6 +2966,9 @@ mod tests {
         minutes: u64,
         noisy: Option<&'static str>,
         clash: [&'static str; 2],
+        repeat: bool,
+        /// The power setting after this many measurements is another one.
+        power_until: usize,
         scratch: crate::kernels::Scratch,
         progress: Progress,
     }
@@ -2686,6 +2982,8 @@ mod tests {
                 minutes,
                 noisy: None,
                 clash: ["none"; 2],
+                repeat: false,
+                power_until: usize::MAX,
                 scratch: crate::kernels::Scratch::new(&name),
                 progress: Progress::default(),
             }
@@ -2712,7 +3010,13 @@ mod tests {
             };
             let stop = AtomicBool::new(false);
             let work = self.progress.users.entry(self.users).or_default();
-            work.after_a_crash();
+            work.after_a_crash(false);
+            let begun = clock.get();
+            let until = Duration::from_secs(150) * u32::try_from(self.power_until).unwrap_or(9999);
+            let power = || match clock.get() - begun > until {
+                true => "saver".to_owned(),
+                false => Key::sample().power,
+            };
             let mut run = Run {
                 prompts: Prompts {
                     read: Vec::new(),
@@ -2729,8 +3033,10 @@ mod tests {
                 users: self.users,
                 allow_rounding: false,
                 quick: self.quick,
+                repeat: self.repeat,
                 longest: LONGEST,
                 now: &now,
+                power: &power,
             };
             run.progress.save(&run.dir, &run.key).unwrap();
             let list = chosen(self.users, self.quick, false);
@@ -3130,16 +3436,101 @@ mod tests {
         let mut back = Progress::open(&dir, &key);
         assert_eq!(back, p);
         let work = back.users.get_mut(&1).unwrap();
-        assert_eq!(work.after_a_crash().as_deref(), Some("join"));
+        assert!(work.after_a_crash(false).unwrap().contains("join ended"));
         assert!(work.left_out.contains_key("join"));
-        assert_eq!(work.after_a_crash(), None);
+        assert_eq!(work.after_a_crash(false), None);
         work.trying = Some(vec!["join".into(), "moe_up".into()]);
-        work.after_a_crash();
+        work.after_a_crash(false);
         assert_eq!(work.not_together, ["join+moe_up"]);
-        // Half a file counts as none.
+        // Half a file counts as none, but nobody writes over it.
         std::fs::write(Progress::file(&dir, &key), "{\"users\":").unwrap();
         assert_eq!(Progress::open(&dir, &key), Progress::default());
+        Progress::default().save(&dir, &key).unwrap();
+        let kept = Progress::file(&dir, &key).with_extension("damaged");
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "{\"users\":");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Somebody who ends the program with a second signal, or a service manager that does not
+    /// wait, says nothing against the switch. But one that hangs is not tried for ever.
+    #[test]
+    fn a_signal_locks_nothing_the_first_time() {
+        for names in [
+            vec!["join".to_owned()],
+            vec!["join".into(), "moe_up".into()],
+        ] {
+            let mut work = Work {
+                trying: Some(names.clone()),
+                ..Work::default()
+            };
+            assert!(work.after_a_crash(true).unwrap().contains("again"));
+            assert!(work.left_out.is_empty() && work.not_together.is_empty());
+            let text = serde_json::to_string(&work).unwrap();
+            let mut work: Work = serde_json::from_str(&text).unwrap();
+            work.trying = Some(names);
+            work.after_a_crash(true);
+            assert_eq!(work.left_out.len() + work.not_together.len(), 1);
+        }
+        let scratch = crate::kernels::Scratch::new("moe-tune-asked");
+        let key = Key::sample();
+        assert!(!Progress::was_asked(&scratch.0, &key));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        std::fs::write(Progress::asked(&scratch.0, &key), "").unwrap();
+        assert!(Progress::was_asked(&scratch.0, &key) && !Progress::was_asked(&scratch.0, &key));
+    }
+
+    /// A later winner and no time for all of them: what was good together stays on.
+    #[test]
+    fn a_short_call_does_not_take_back_a_set() {
+        let set = ["pass_rule", "eight_rows_quad8"];
+        let gains = [("pass_rule", 5.0), (set[1], 4.0), ("mtp_context", 4.0)];
+        let mut calls = Calls::new(4, 600);
+        assert_eq!(calls.call(&gains[..2], 500, None).1, set);
+        let work = calls.progress.users.get_mut(&4).unwrap();
+        work.blocks.remove("mtp_context");
+        calls.minutes = 5;
+        let (done, on, _) = calls.call(&gains, 500, None);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert_eq!(on, set);
+        calls.minutes = 600;
+        assert_eq!(calls.call(&gains, 500, None).1.len(), 3);
+    }
+
+    /// What was measured with another power setting does not get into the file of this one, and
+    /// the switch is not locked for it.
+    #[test]
+    fn another_power_setting_ends_the_run() {
+        let mut calls = Calls::new(4, 600);
+        calls.power_until = 2;
+        let (done, on, _) = calls.call(&[("pass_rule", 5.0)], 500, None);
+        assert_eq!((done.len(), on.len()), (3, 0));
+        let work = &calls.progress.users[&4];
+        assert!(work.blocks.len() == 2 && work.trying.is_none() && work.left_out.is_empty());
+    }
+
+    /// With `--repeat` every winner is measured twice, in this call or the next, and never more.
+    #[test]
+    fn winners_are_measured_again_once() {
+        let gains = [("pass_rule", 5.0), ("eight_rows_quad8", 4.0)];
+        for minutes in [600, 13] {
+            let mut calls = Calls::new(4, minutes);
+            calls.repeat = true;
+            let (mut all, mut last) = (Vec::new(), Vec::new());
+            for _ in 0..20 {
+                let (done, on, _) = calls.call(&gains, 500, None);
+                last = on;
+                if done.is_empty() {
+                    break;
+                }
+                all.extend(done);
+            }
+            assert_eq!(last, ["pass_rule", "eight_rows_quad8"]);
+            assert_eq!(upon(&all, "pass_rule"), ["", ""], "{all:?}");
+            assert_eq!(upon(&all, "eight_rows_quad8"), ["pass_rule"; 2]);
+            assert_eq!(upon(&all, "mtp_context"), [""]);
+            let set = all.iter().filter(|d| d.0.contains('+'));
+            assert_eq!(set.count(), 1);
+        }
     }
 
     /// Conversations on disk go on only with prompts read by the same sums. The kernels that write
@@ -3151,12 +3542,12 @@ mod tests {
         assert_eq!(of(&[]), "");
         let mut seen = BTreeSet::new();
         for s in rules::SWITCHES {
-            if let Set::Prefill(_) = s.set {
+            if for_prompts(s) {
                 assert_eq!(s.rounds, !of(&[s.name]).is_empty(), "{}", s.name);
                 assert!(!s.rounds || seen.insert(of(&[s.name])), "{}", s.name);
             }
         }
-        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.len(), 6);
         assert!(seen.insert(of(&["half_gdp", "half_streams"])));
     }
 
@@ -3169,6 +3560,7 @@ mod tests {
             for b in &rules::SWITCHES[i + 1..] {
                 let two_values = match (a.set, b.set) {
                     (Set::Write(k, v), Set::Write(l, w)) => k == l && v != w,
+                    (Set::PrefillRows(k, v), Set::PrefillRows(l, w)) => k == l && v != w,
                     _ => false,
                 };
                 // One of them is the other and more, for the same number of users.

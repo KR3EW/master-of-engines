@@ -254,7 +254,7 @@ fn run(
 
 #[test]
 fn leaving_out_empty_rows_changes_no_word() {
-    let Some((mut gpu, mut kernels)) = common::gpu("live_rows") else {
+    let Some((mut gpu, mut kernels)) = common::gpu_with_float16("live_rows") else {
         return;
     };
     for c in cases() {

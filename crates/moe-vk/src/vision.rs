@@ -1057,6 +1057,8 @@ impl VisionEncoder {
                         (7, m.cols / 2),
                         (5, out + first),
                         (6, stride),
+                        // Not read by the kernel: for the check of the barriers.
+                        (8, rows),
                     ],
                     1,
                     rows,

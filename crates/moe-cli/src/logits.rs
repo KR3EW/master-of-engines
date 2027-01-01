@@ -325,14 +325,19 @@ pub fn run(args: &Args) -> Result<String, String> {
         "driver": crate::serve::driver_of(&loaded.backend).trim().trim_start_matches("driver: "),
         "device_profile": profile,
         "weights": line.packed.as_ref().map_or_else(
-            || json!({"recipe": line.tier}),
+            || {
+                let recipe = model::recipe(&line.tier).ok().flatten();
+                json!({"recipe": line.tier, "sha256": recipe.map(|r| r.hash().to_string())})
+            },
             |p| json!({"recipe": p.recipe.name, "sha256": p.recipe.hash().to_string()}),
         ),
         "prompts": crate::serve::prompts_of(&line).trim(),
+        "prompt_rounding": line.prefill_rounding,
         "conversation_format": line.conversation_format(),
         "prompt_chunk": chunk,
         "tokens_per_pass": args.rows,
         "model_files": model_files(&args.model)?,
+        "model_identity": model::identity(&args.model)?,
         "input_sha256": input_sha,
         "vocab": vocab,
     });
