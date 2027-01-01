@@ -1,6 +1,40 @@
 # Changelog
 
-## Unreleased
+## 0.3.2
+
+**This build has not run on a Radeon.** The [verification report](docs/verification-0.3.2.md) says what was checked without one and what
+is open. Most of this version is repairs. The new switches are off by default, except `prefill.even_rows` with `--accuracy close` in
+`scripts/serve.sh`.
+
+### Before you update from 0.3.1
+
+- **Use the kernel cache of this release.** The list of kernels has changed, and the two caches cannot be exchanged.
+- **If you use `--tuned`, run `moe tune` again.** The results of 0.3.1 are not used; the start says so and goes on without them.
+- **Conversations on disk are read again once.** With `--disk-keep restarts` the first request in each saved conversation reads it again from
+  its text. The old files stay until their space is needed.
+- **Packed weights stay** if they were made after the last change of the model files. The first start reads about 7 GB of the model once in
+  the background, to note what they were made from. Otherwise they are packed again.
+- **One directory, one setting:** a start with `--disk-keep run`, which is the default, removes what `--disk-keep restarts` had kept in the
+  same `--disk-dir`, and the other way round.
+
+### To go back to 0.3.1
+
+- **Run `scripts/install.sh --version 0.3.1`, or use its program together with its own kernel cache.** Its results of `moe tune` and its saved
+  conversations count again. It cannot use those of 0.3.2. Packed weights are used by both.
+- **If `scripts/serve.sh --unit` wrote your service, write it again after that,** with the same call. With `--disk` the service of 0.3.2
+  names `--disk-keep-free`, and 0.3.1 ends with exit code 2 at that option. With `--accuracy close` it names a file with `even_rows`, which
+  0.3.1 refuses there.
+- **Take every other option and profile key that is new here out of your own calls and profiles.** 0.3.1 does not start with them, whatever
+  their value.
+
+### Known problems
+
+- **A read error while the server starts can remove conversations kept with `--disk-keep restarts`,** even if it would have passed. They are then
+  read again from the text your client sends. The same in 0.3.1.
+- **With `--background auto`, `cached_tokens` can be too high** for a background request that was interrupted and then went on, if another one
+  left the queue meanwhile. It then counts tokens the request had read itself. No text of others is in it, and the answer is right. New in 0.3.2.
+
+### What changed
 
 - `scripts/serve.sh --disk` keeps long conversations on disk instead of reading them again: up to 262,144 tokens each, at most
   100 GB and at most half of what is free, at most 200 GB written per day. It is off unless you name it, because the text of
@@ -53,9 +87,10 @@
 - `moe serve --grow-context --open-at 24576` serves conversations up to that length before the longer ones are proven, which took
   about a minute of the start in old measurements. Off by default, not measured in this version.
 - `moe rehearse --memory` counts what a start asks the device for and compares it with the memory plan, without a device.
-- Use the kernel cache for this build. The list of kernels has changed.
 
-Fixed. All of it is also in 0.3.1, and since 0.2.1-rc.1 where a line does not name another version. That is read from the code of each
+### Fixed
+
+All of it is also in 0.3.1, and since 0.2.1-rc.1 where a line does not name another version. That is read from the code of each
 version, not tried with it.
 
 - With `--disk-keep restarts`, conversations saved with other weights went on with the new ones if the files had the same names
@@ -67,7 +102,8 @@ version, not tried with it.
 - With `--disk-dir` and `--draft off` or `--draft-sources lookup` the server ended with exit code 3 when it put the first long
   conversation on disk, again after every start.
 - With `--disk-dir`: the count of bytes written per day was lost when the disk was full, a conversation too large for the limits
-  pushed out all others, a read error that passes deleted good files, and what was refused once was never tried again. With
+  pushed out all others, a read error that passes deleted good files while the server ran (at the start it still can, see the known
+  problems), and what was refused once was never tried again. With
   `--disk-keep restarts` an interrupted start could leave an empty key file, and a power cut pages without their end.
 - `moe generate` and programs without a guard took a healthy device for a lost one if several submissions together took longer
   than `--fence-timeout`, and did not notice a single submission above the limit. In all versions before.

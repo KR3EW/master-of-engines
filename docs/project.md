@@ -64,7 +64,7 @@ the leaderboard is where it has to be shown, under the same rules for everyone.
   starts we measured.
 - **Text only.** With the device profile it reads no images.
 - **No newer version is measured.** Nothing new in 0.2.2 or later has run on a device. The programs attached to 0.2.0 and later
-  have not run on the device either. For the current version: [what was checked, and what is open](verification-0.3.1.md).
+  have not run on the device either. For the current version: [what was checked, and what is open](verification-0.3.2.md).
 - **Linux 7.3 to 7.3.10 and the release candidates of 7.4 can hang the GPU of this chip**
   ([ROCm/amdgpu#251](https://github.com/ROCm/amdgpu/issues/251)). We know of no such report with MoE, but cannot rule it out.
 

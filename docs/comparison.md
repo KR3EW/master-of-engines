@@ -12,8 +12,8 @@ own column, but it did not run in this comparison: its values (†) are calculat
 The section on 0.2.0 below shows how.
 
 **MoE 0.2.2 and later are not in this comparison.** Nothing new in them has run on a device, so their
-speed is not known. That includes the current version, 0.3.1. All values of MoE here are of 0.1.2 and 0.2.0. What we
-expect of MoE 0.3.1 is calculated and has [a page of its own](expected-speed.md).
+speed is not known. That includes the current version, 0.3.2. All values of MoE here are of 0.1.2 and 0.2.0. What we
+expect of MoE 0.3.2 is calculated and has [a page of its own](expected-speed.md).
 
 ## Speed
 
@@ -74,9 +74,9 @@ them writes the code itself. The next one will have tasks for that.
 ## Newer versions: calculated, not measured
 
 **None of this ran on our machine.** The other engines have moved on since December 23, most of them a lot. For a rough idea of
-today we multiply our own measurement by the gain that was reported since. State of December 31, 2026, tokens per second:
+today we multiply our own measurement by the gain that was reported since. State of January 1, 2027, tokens per second:
 
-| | MoE 0.3.1 | Crucible 0.63.0 | faf 3.0.0 | Loom 0.3.0 | Gufo 0.46.0 | libosmos 0.39.3 |
+| | MoE 0.3.2 | Crucible 0.63.0 | faf 3.0.0 | Loom 0.3.0 | Gufo 0.46.0 | libosmos 0.40.0 |
 |---|---:|---:|---:|---:|---:|---:|
 | Reasoning before prose, after 18k tokens | 73 | 81 to 84 | 80 to 83 | 67.1 | 84 | 63 |
 | Reasoning before code, after 18k tokens | 79 | 90 to 94 | 86 to 90 | 77.4 | 95 | 67 |
@@ -93,7 +93,7 @@ today we multiply our own measurement by the gain that was reported since. State
 showed later: in 25 the device gave between two thirds and one and a half times the calculated gain, and the median was 77 %. So rather expect
 less.
 
-**MoE is still not the fastest engine.** Against the version we measured, 0.3.1 should write about 8 % faster, edit files 16 to 51 %, and
+**MoE is still not the fastest engine.** Against the version we measured, 0.3.2 should write about 8 % faster, edit files 16 to 51 %, and
 serve four people 20 to 23 % and eight people 38 to 46 % faster. The others gained too, so with one user most of them
 write faster.
 Closest to the front is editing a file: Loom lies within our range. Loom is the only engine with the same version as then, so its values
@@ -101,7 +101,7 @@ are measured.
 
 Where each gain comes from:
 
-- **MoE 0.3.1:** the gain of 0.2.0 on a long answer that we measured (7.6 %), used for both rows of reasoning, and the gain of 0.2.0
+- **MoE 0.3.2:** the values of 0.3.1, because nothing new in 0.3.2 is counted. They are the gain of 0.2.0 on a long answer that we measured (7.6 %), used for both rows of reasoning, and the gain of 0.2.0
   for reading 18k tokens. The other rows are the [expected speed](expected-speed.md) with the best switches: the lower value with the same
   tokens, the upper one with switches that can change single tokens. `scripts/serve.sh` turns nearly all of them on. For reading, the lower
   value is the case that no switch helps. Nothing new since 0.2.2 has run on a device.
@@ -121,7 +121,7 @@ Where each gain comes from:
   90 % more, but all of them send the same prompt, so we do not carry that over.
 - **libosmos:** its release notes of [0.37.2](https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.2) (one user 19.5 %, four users
   5.8 %) and [0.38.3](https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.38.3) (about 10 % for one user; 14 % for four and
-  15 % for eight, but with other weights, hence the ranges). No gain for reading is named.
+  15 % for eight, but with other weights, hence the ranges). No gain for reading is named. 0.39.4 and 0.40.0 name none for this model.
 - **Super Roc** is left out: it skips part of the model's work.
 
 **Corrected on January 1, 2027.** This table said 101 to 107 for Crucible and reasoning before code, and up to 199 and 232 for four and eight users. Those

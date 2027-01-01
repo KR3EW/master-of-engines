@@ -1,0 +1,127 @@
+{
+  "groups": [
+    {
+      "parts": 3,
+      "starts": 1618,
+      "switching": 70,
+      "users": 1
+    },
+    {
+      "parts": 3,
+      "starts": 1618,
+      "switching": 18,
+      "users": 2
+    },
+    {
+      "parts": 3,
+      "starts": 1618,
+      "switching": 18,
+      "users": 4
+    },
+    {
+      "parts": 3,
+      "starts": 1618,
+      "switching": 18,
+      "users": 8
+    }
+  ],
+  "memory": [
+    {
+      "context": 24576,
+      "plan": 83938532400,
+      "settings": "",
+      "taken": 83740627088,
+      "users": 1,
+      "waited_for": 83938532400
+    },
+    {
+      "context": 24576,
+      "plan": 82118891952,
+      "settings": "pdense_live+moe_beside+experts_beside+gdp_beside+small_experts+expert_lean+expert_blocks+dense_blocks+even_rows+half_gdp+half_streams+half_experts+direct_kv+eight_rows=quad4+gdp_waves+head_scan+head_rank+index_sieve+attn_uniform+attn_fetch+mtp_context+draft_order+draft_group=together+draft_filter+moe_up+wave_load+expert_start=all+host_read+ahead=tables+mul_add+weight_loads+join+final_stretch_us+copy_blocks+accuracy=near",
+      "taken": 81920813824,
+      "users": 1,
+      "waited_for": 82118891952
+    },
+    {
+      "context": 24576,
+      "plan": 83938532400,
+      "settings": "prompt_weights=original",
+      "taken": 83740627088,
+      "users": 1,
+      "waited_for": 83938532400
+    },
+    {
+      "context": 65536,
+      "plan": 84661742640,
+      "settings": "",
+      "taken": 84476740688,
+      "users": 1,
+      "waited_for": 84661742640
+    },
+    {
+      "context": 131072,
+      "plan": 71107595328,
+      "settings": "pdense_live+moe_beside+experts_beside+gdp_beside+small_experts+expert_lean+expert_blocks+dense_blocks+even_rows+half_gdp+half_streams+half_experts+direct_kv+eight_rows=quad4+gdp_waves+head_scan+head_rank+index_sieve+attn_uniform+attn_fetch+mtp_context+draft_order+draft_group=together+draft_filter+moe_up+wave_load+expert_start=all+host_read+ahead=tables+mul_add+weight_loads+join+final_stretch_us+grow=f32",
+      "taken": 70651042352,
+      "users": 1,
+      "waited_for": 71107595328
+    },
+    {
+      "context": 1048576,
+      "plan": 74569196084,
+      "settings": "grow=fp8",
+      "taken": 74135446016,
+      "users": 1,
+      "waited_for": 74569196084
+    },
+    {
+      "context": 24576,
+      "plan": 83938532400,
+      "settings": "",
+      "taken": 83740627088,
+      "users": 8,
+      "waited_for": 83938532400
+    },
+    {
+      "context": 24576,
+      "plan": 82118891952,
+      "settings": "pdense_live+moe_beside+experts_beside+gdp_beside+small_experts+expert_lean+expert_blocks+dense_blocks+even_rows+half_gdp+half_streams+half_experts+direct_kv+eight_rows=quad4+gdp_waves+head_scan+head_rank+index_sieve+attn_uniform+attn_fetch+mtp_context+draft_order+draft_group=together+draft_filter+moe_up+wave_load+expert_start=all+host_read+ahead=tables+mul_add+weight_loads+join+final_stretch_us+copy_blocks+accuracy=near",
+      "taken": 81929788480,
+      "users": 8,
+      "waited_for": 82118891952
+    },
+    {
+      "context": 24576,
+      "plan": 83938532400,
+      "settings": "prompt_weights=original",
+      "taken": 83740627088,
+      "users": 8,
+      "waited_for": 83938532400
+    },
+    {
+      "context": 65536,
+      "plan": 84661742640,
+      "settings": "",
+      "taken": 84476744080,
+      "users": 8,
+      "waited_for": 84661742640
+    },
+    {
+      "context": 131072,
+      "plan": 75456040000,
+      "settings": "pdense_live+moe_beside+experts_beside+gdp_beside+small_experts+expert_lean+expert_blocks+dense_blocks+even_rows+half_gdp+half_streams+half_experts+direct_kv+eight_rows=quad4+gdp_waves+head_scan+head_rank+index_sieve+attn_uniform+attn_fetch+mtp_context+draft_order+draft_group=together+draft_filter+moe_up+wave_load+expert_start=all+host_read+ahead=tables+mul_add+weight_loads+join+final_stretch_us+grow=f32",
+      "taken": 75008733136,
+      "users": 8,
+      "waited_for": 75456040000
+    },
+    {
+      "context": 1048576,
+      "plan": 75639726644,
+      "settings": "grow=fp8",
+      "taken": 75206113184,
+      "users": 8,
+      "waited_for": 75639726644
+    }
+  ],
+  "url": "https://github.com/KR3EW/master-of-engines/actions/runs/53062254991/job/164331872090"
+}

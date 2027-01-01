@@ -3,9 +3,9 @@
 How to work with MoE once it is [installed](install.md). Every option and field in detail is in the
 [server reference](server.md).
 
-This guide is for MoE 0.3.1. **That version has not run on a real device,** so nothing here about its speed is measured:
+This guide is for MoE 0.3.2. **That version has not run on a real device,** so nothing here about its speed is measured:
 [what we expect](expected-speed.md), [what we measured with older versions](comparison.md),
-[what was checked without a device](verification-0.3.1.md).
+[what was checked without a device](verification-0.3.2.md).
 
 The examples call `moe` directly. `MODEL` is the directory of the model, `CACHE` the kernel cache, here as `scripts/install.sh`
 puts it:

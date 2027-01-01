@@ -701,6 +701,11 @@ What they give, against our exact mode and against the published weights, is in 
 - **Another model in the same directory is noticed.** A small file beside the packed weights holds the times of the weight files and a
   checksum of what was packed; if the times differ, as after a copy, the start reads about 7 GB once more and says so, and packs again only
   if the content differs or cannot be compared.
+- **Packed weights of 0.3.1 and older have no such file.** They are used if they were made after the last change of the weight files. The
+  server starts with them and then reads what they were packed from once, about 7 GB, in the background: on a few cores with low
+  priority, and not while it computes. `moe prepare` does that before it ends. The log has `"event":"accuracy"` with the `state`
+  `recording` when it begins, with the `bytes` to read, `recorded` when the file is written, and `not_recorded` with the reason if that
+  failed. The weights are used all the same then, and the next start tries again.
 - **`fast` changed after 0.2.1-rc.1.** There its projections around the experts had 5 bits. A file made by that version is
   noticed, not used, and a new one is made beside it. The log says so.
 - **All switches of the write path work with `fast`.** `eight_rows`, `mul_add` and `moe_up` have kernels for its two
