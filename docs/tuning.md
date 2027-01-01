@@ -248,7 +248,7 @@ measured. If something does not fit, the server starts without it, and the log s
 ```
 
 What you name on the command line wins over the file. Delete the file whenever you like. One exception: if `moe tune` found
-wrong numbers from the kernels of `--accuracy close`, that stays locked after a change of the driver until `moe tune` has
+wrong numbers from the kernels of `--accuracy close`, that stays locked after a change of the driver or of MoE until `moe tune` has
 checked them again.
 
 ## Stopping
