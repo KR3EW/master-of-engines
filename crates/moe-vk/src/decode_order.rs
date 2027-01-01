@@ -152,7 +152,8 @@ fn kind(s: &Stage) -> Kind {
         "idx-score" | "idx-score pending" => return Kind::Score,
         // Each of these keeps a barrier of its own, those of the sieve too.
         "idx-sieve" | "idx-hist" | "idx-count" | "idx-compact" => return Kind::Select,
-        "attn-address" => return Kind::Address,
+        // The selection and the addresses in one kernel stand where the addresses do.
+        "attn-address" | "idx-select" => return Kind::Address,
         "attn-chunk" => return Kind::Chunk,
         "attn-sum" => return Kind::Sum,
         _ => {}
@@ -458,6 +459,14 @@ fn early_phases(
 }
 
 fn attn_phases(stages: &[Stage], b: &[(Kind, Range<usize>)]) -> Option<Vec<Phase>> {
+    let mut b = b.to_vec();
+    if let Some(i) = b.iter().position(|r| r.0 == Kind::Address)
+        && b[i - 1].0 == Kind::Score
+    {
+        // No selection of its own.
+        let at = b[i].1.start;
+        b.insert(i, (Kind::Select, at..at));
+    }
     let up_first = b.iter().map(|r| r.0).eq(ATTN_BLOCK_UP_FIRST);
     if !up_first
         && !b
@@ -904,6 +913,44 @@ mod tests {
         ];
         s.extend(tail("layers.8"));
         s
+    }
+    /// With the selection and the addresses in one kernel.
+    fn select_one(list: &[Stage]) -> Vec<Stage> {
+        let is = |s: &Stage, l: &str| work_of(s).is_some_and(|w| w.label.starts_with(l));
+        list.iter()
+            .filter(|s| {
+                !["idx-hist", "idx-count", "idx-compact"]
+                    .iter()
+                    .any(|l| is(s, l))
+            })
+            .map(|s| {
+                if is(s, "attn-address") {
+                    work("idx-select", true)
+                } else {
+                    s.clone()
+                }
+            })
+            .collect()
+    }
+    #[test]
+    fn a_selection_in_one_kernel_keeps_both_orders() {
+        let on = DecodeOrder::from_name("wide");
+        let (old, new) = (attention(), select_one(&attention()));
+        let run = |list: &[Stage]| {
+            let mut s = list.to_vec();
+            assert_eq!(apply(on, &mut s, &mut vec![]), (0, 1, 0));
+            assert_eq!(labels(&s), labels(list));
+            barriers(&s)
+        };
+        assert_eq!(run(&old) - run(&new), 4);
+        let (old, new) = (draft_step(true), select_one(&draft_step(true)));
+        let run = |list: &[Stage]| {
+            let mut s = list.to_vec();
+            assert!(draft(&mut s));
+            assert_eq!(labels(&s), labels(list));
+            barriers(&s)
+        };
+        assert_eq!(run(&old) - run(&new), 4);
     }
     fn attention() -> Vec<Stage> {
         let mut s: Vec<Stage> = [

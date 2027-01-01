@@ -10,6 +10,9 @@
   switches of `serve.sh`, runs four short tasks with `moe-bench`, and writes one file without private data. It sends nothing. It stops
   after 45 minutes or when the GPU gets too hot. Tested with a stand-in for the server, not on a device. See
   [Help us test](docs/help-us-test.md#what-measuresh-does).
+- `write.fast.index_select` = `one` selects the positions of the attention in one kernel per layer instead of five behind a
+  barrier each: 32 steps less per pass in conversations of more than 2,048 tokens. The same bits. For contexts of up to 32,768
+  tokens without `--grow-context`. Off by default, not measured on a device.
 
 ## 0.3.2
 

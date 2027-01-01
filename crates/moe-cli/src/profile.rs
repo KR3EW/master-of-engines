@@ -82,6 +82,7 @@ pub const WRITE_CHOICES: &[(&str, &[&str])] = &[
     ("head_scan", &["copy"]),
     ("head_rank", &["free"]),
     ("index_sieve", &["coarse"]),
+    ("index_select", &["one"]),
     ("attn_uniform", &["cast"]),
     ("attn_fetch", &["together"]),
     ("mtp_context", &["rows"]),
@@ -439,6 +440,11 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     add("wave-load".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
     v["write"]["fast"]["moe_up"] = "first".into();
     add("wave-load-up".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    // The selection of the indexer in one kernel, which has the context in its text. Longer contexts
+    // keep the separate ones.
+    let mut v = preset.clone();
+    v["write"]["fast"]["index_select"] = "one".into();
+    add("index-select".into(), &v, &CONTEXTS, &CHUNKS[..1])?;
     // The sieve of the indexer, which only long contexts in F32 have.
     let mut v = preset.clone();
     v["long_conversation_format"] = "f32".into();

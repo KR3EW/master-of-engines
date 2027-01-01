@@ -27,6 +27,8 @@ use crate::kernelgen::header;
 
 #[path = "indexer_block.rs"]
 pub mod block;
+#[path = "indexer_one.rs"]
+pub mod one;
 #[path = "indexer_stream.rs"]
 pub mod stream;
 

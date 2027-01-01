@@ -181,7 +181,7 @@ pub(super) fn tables_from(
     }
     let mut counts = vec![0u32; src.sources];
     counts[src.src_rows] = live;
-    counts[src.src_chunks] = chunks.div_ceil(src.block_pages);
+    counts[src.src_chunks] = src.block_pages.map_or(0, |b| chunks.div_ceil(b));
     counts[src.src_pending] = if selecting > 0 { live } else { 0 };
     for (source, units) in &src.dense {
         counts[*source] = *units;
