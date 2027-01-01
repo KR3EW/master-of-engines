@@ -190,8 +190,8 @@ default: `--ready-switches`, `--probe-drafts`, a switch for the device profile, 
 
 ## Quick start
 
-The installer and container in the `v0.3.3` source archive still load 0.3.2, because they need the checksums of the finished release. For 0.3.3, use the
-[release files](https://github.com/KR3EW/master-of-engines/releases) or the installer on `main` once `scripts/install.sh --dry-run` names 0.3.3.
+Use the installer from `main` for [0.3.3](https://github.com/KR3EW/master-of-engines/releases/tag/v0.3.3).
+The installer in the tagged source archive predates the release checksums and still installs 0.3.2.
 
 You need Linux on x86-64, **Mesa 26.3.2** (exactly this version) and 63 GB of disk space for the model.
 [All requirements](#requirements)
@@ -200,7 +200,7 @@ You need Linux on x86-64, **Mesa 26.3.2** (exactly this version) and 63 GB of di
 git clone https://github.com/KR3EW/master-of-engines && cd master-of-engines
 
 scripts/install.sh --dry-run                       # looks at your system, changes nothing
-scripts/install.sh                                 # loads 0.3.2 and checks it in this source archive
+scripts/install.sh                                 # loads 0.3.3 and checks it; no root needed
 scripts/get-model.sh ~/models/mistral5-nano        # 63 GB; asks first
 scripts/serve.sh --prepare ~/models/mistral5-nano  # once, before the first start
 scripts/serve.sh ~/models/mistral5-nano            # loading takes minutes

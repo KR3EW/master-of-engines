@@ -28,12 +28,12 @@ usage: scripts/serve.sh [--switches-off] [--disk] [--print | --unit] [MODEL_DIR]
   --unit      write a systemd user service for the command to the output, start nothing
   --help      this text; those of the server: moe serve --help
 
-The switches are in scripts/radeon-8060s-all-0.3.2.json (0.3.1, 0.3.0 and 0.2.6 have files of the same kind
+The switches are in scripts/radeon-8060s-all-0.3.3.json (0.3.2, 0.3.1, 0.3.0 and 0.2.6 have files of the same kind
 with their number, 0.2.5 has radeon-8060s-all.json), --pass-rule cost, --join-prompts and --copy-blocks.
 Some of them round differently, so single words of an answer can differ from those without.
-  - With --tuned or another version than 0.2.5, 0.2.6, 0.3.0, 0.3.1 and 0.3.2 they stay off.
+  - With --tuned or another version than 0.2.5, 0.2.6 and 0.3.0 to 0.3.3 they stay off.
   - With --accuracy close only --pass-rule cost and --join-prompts are on, and from 0.3.2 on
-    prefill.even_rows, from scripts/radeon-8060s-close-0.3.2.json. They change no token.
+    prefill.even_rows, from scripts/radeon-8060s-close-0.3.3.json. They change no token.
   - With --grow-context all but --copy-blocks are on. It rounds differently; for one user you can
     add it yourself.
   - With --copy-numbered, --copy-blocks stays on where moe takes both, which it says in
@@ -44,7 +44,8 @@ Some of them round differently, so single words of an answer can differ from tho
     --pass-rule cost. compact_experts and direct_kv are settings of a device profile and in none of
     the files here: docs/device-profile.md.
   - What is new in 0.3.2 is off too, except prefill.even_rows with --accuracy close, see above.
-  - --probe-drafts, newer than 0.3.2, is on if you name it; it needs --pass-rule cost.
+  - What is new in 0.3.3 is off as well. --probe-drafts is on if you name it; it needs
+    --pass-rule cost. index_select is a setting of a device profile and in none of the files here.
   - An option you name yourself wins.
 
 The server writes one answer at a time, and further requests wait. For more people add --users 2, 4
@@ -374,6 +375,7 @@ done
 # 0.2.5 never changes: a service that serve.sh --unit wrote for 0.2.5 names it.
 switches=""
 case "$version" in
+"moe 0.3.3") switches=radeon-8060s-all-0.3.3.json ;;
 "moe 0.3.2") switches=radeon-8060s-all-0.3.2.json ;;
 "moe 0.3.1") switches=radeon-8060s-all-0.3.1.json ;;
 "moe 0.3.0") switches=radeon-8060s-all-0.3.0.json ;;
@@ -382,7 +384,7 @@ case "$version" in
 *)
   if [ "$SWITCHES" = 1 ]; then
     echo "note     ${version:-an unknown version} is installed. The switches of this script are for moe 0.2.5," \
-      "0.2.6, 0.3.0, 0.3.1 and 0.3.2, so they stay off, and it can be slower. scripts/install.sh installs a version that has them" >&2
+      "0.2.6 and 0.3.0 to 0.3.3, so they stay off, and it can be slower. scripts/install.sh installs a version that has them" >&2
   fi
   SWITCHES=0
   ;;
@@ -574,7 +576,7 @@ start)
   *" --accuracy "* | *" --pack-cache "* | *" --tier "* | *" --plan-only "*) ;;
   *)
     if { [ "$version" = "moe 0.2.6" ] || [ "$version" = "moe 0.3.0" ] || [ "$version" = "moe 0.3.1" ] ||
-      [ "$version" = "moe 0.3.2" ]; } &&
+      [ "$version" = "moe 0.3.2" ] || [ "$version" = "moe 0.3.3" ]; } &&
       ! compgen -G "${XDG_CACHE_HOME:-$HOME/.cache}/moe/fast-v1-*.moepack" >/dev/null; then
       echo "The closer weights are not made yet: this start uses others, and the next one gives other answers." \
         "To avoid that, stop here and run scripts/serve.sh --prepare first." >&2

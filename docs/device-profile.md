@@ -427,7 +427,7 @@ Both are new in 0.3.1, off everywhere, also in `scripts/serve.sh`, and have neve
 ```sh
 python3 - <<'EOF'
 import json
-profile = json.load(open("scripts/radeon-8060s-all-0.3.2.json"))
+profile = json.load(open("scripts/radeon-8060s-all-0.3.3.json"))
 profile["prefill"]["compact_experts"] = True      # or direct_kv; one at a time
 json.dump(profile, open("trial.json", "w"), indent=2)
 EOF
@@ -761,7 +761,7 @@ What they give, against our exact mode and against the published weights, is in 
   for both. The file of `--head-screen` serves every choice here.
 - **Other commands** (`moe generate`, `moe batch`) make a missing file first if `--accuracy` is named. Without it they use
   the file if it is there, else `plain`, and say so. `moe tune` makes it first, so that it measures what a server has later, and ends with the reason if it cannot.
-- **`near` goes with every switch of the profile,** also with all of `scripts/radeon-8060s-all-0.3.2.json`, and with
+- **`near` goes with every switch of the profile,** also with all of `scripts/radeon-8060s-all-0.3.3.json`, and with
   `--prompt-weights original`.
 - **`close` goes with the kernels of the preset.** With a profile file that changes `prefill` or
   `write` it is refused, except for `prefill.even_rows` (from 0.3.2 on).

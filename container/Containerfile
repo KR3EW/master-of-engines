@@ -2,8 +2,8 @@
 #
 # Build it yourself, from the top of the repository. Nothing here needs the GPU:
 #
-#   docker build -t moe:0.3.2 -f container/Containerfile scripts
-#   podman build -t moe:0.3.2 -f container/Containerfile scripts
+#   docker build -t moe:0.3.3 -f container/Containerfile scripts
+#   podman build -t moe:0.3.3 -f container/Containerfile scripts
 #
 # How to run it: container/compose.yaml. What is in it and under which licenses: container/README.md.
 
@@ -37,7 +37,7 @@ RUN set -eu; \
     test "$(rpm -q --qf '%{VERSION}-%{RELEASE}' mesa-vulkan-drivers)" = "$release"
 
 # The programs and the kernel cache of the release, with the same checks as outside a container.
-COPY install.sh radeon-8060s-all-0.3.2.json radeon-8060s-close-0.3.2.json /usr/local/share/moe/
+COPY install.sh radeon-8060s-all-0.3.3.json radeon-8060s-close-0.3.3.json /usr/local/share/moe/
 RUN bash /usr/local/share/moe/install.sh --dir /opt/moe --no-link \
     && ln -s /opt/moe/current/moe /usr/local/bin/moe \
     && ln -s /opt/moe/current/moe-bench /usr/local/bin/moe-bench \

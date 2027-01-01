@@ -7,8 +7,8 @@ your machine is changed.
 There is no image to download. You build it yourself, and nothing for that needs the GPU:
 
 ```sh
-docker build -t moe:0.3.2 -f container/Containerfile scripts
-docker run --rm moe:0.3.2                 # moe doctor: opens no device
+docker build -t moe:0.3.3 -f container/Containerfile scripts
+docker run --rm moe:0.3.3                 # moe doctor: opens no device
 ```
 
 To run the server, see the first lines of [compose.yaml](compose.yaml). Among them is `moe prepare`, once before the first
@@ -23,19 +23,19 @@ refuses to start. For those, put one of these lists in the place of the four lin
 
 ```yaml
 # like scripts/serve.sh --accuracy close
-      - --device-profile=/usr/local/share/moe/radeon-8060s-close-0.3.2.json
+      - --device-profile=/usr/local/share/moe/radeon-8060s-close-0.3.3.json
       - --pass-rule=cost
       - --join-prompts=8
       - --accuracy=close
 # like scripts/serve.sh --users 2 --grow-context --max-context 262144
-      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.2.json
+      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.3.json
       - --pass-rule=cost
       - --join-prompts=8
       - --users=2
       - --grow-context
       - --max-context=262144
 # like scripts/serve.sh --users 4 --pass-users 3
-      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.2.json
+      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.3.json
       - --join-prompts=8
       - --copy-blocks
       - --users=4
@@ -46,11 +46,13 @@ refuses to start. For those, put one of these lists in the place of the four lin
       - --tuned
 # like scripts/serve.sh --switches-off
       - --device-profile=radeon-8060s
+      - --ready-switches=off
 ```
 
 - **Numbered files (requires MoE 0.3.0 or later):** up to 0.3.2 replace `--copy-blocks` with `--copy-numbered`; those versions
   refuse both together, also where a profile or `--tuned` switches the blocks on. Newer ones take both: add it. Leave drafts on.
-- **`--probe-widths` (requires MoE 0.3.1 or later) is off.** It can be added while `--pass-rule=cost` is there.
+- **`--probe-widths` (requires MoE 0.3.1 or later) and `--probe-drafts` (0.3.3 or later) are off.** They can be added while
+  `--pass-rule=cost` is there.
 - **Another value for an option that is there,** such as `--join-prompts=1`: change its line. A second one is refused.
 - **`--accuracy=close` has weights of its own.** Make them once, before the start: `docker compose -f container/compose.yaml run
   --rm moe prepare --model /model --accuracy close`.

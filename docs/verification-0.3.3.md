@@ -141,9 +141,11 @@ new ones use no matrices. The built-in profile reads prompts with 30 of them. `p
 ```sh
 python3 docs/verification/0.3.3/check.py
 python3 docs/verification/0.3.3/check.py --cache /path/to/moe-kernel-cache-radeon-8060s/kernel-cache
+python3 docs/verification/0.3.3/check.py --assets /path/to/downloads
 ```
 
-This compares the published counts with one another and with the kernel list, the second call also every module of the cache. It is not
+This compares the published counts with one another and with the kernel list, the second call also every module of the cache, the third the seven
+[release files](verification/0.3.3/assets.json) before you unpack them. Use the checkout of `main`, not that of the tag. It is not
 evidence that a test ran. For the tests themselves, with the small random checkpoint:
 
 ```sh

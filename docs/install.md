@@ -39,20 +39,20 @@ scripts/install.sh --dry-run
 scripts/install.sh
 ```
 
-It loads release 0.3.2 (20 MB) from GitHub, compares it with a checksum written in the script and puts it into
+It loads release 0.3.3 (20 MB) from GitHub, compares it with a checksum written in the script and puts it into
 `~/.local/share/moe`, with a link `~/.local/bin/moe`. It needs no root and changes nothing else.
 
 | Option | |
 |---|---|
 | `--version 0.2.0` | the last version with measured speed instead |
-| `--version 0.3.1` | the version before this one |
+| `--version 0.3.2` | the version before this one |
 | `--dir DIR` | another directory |
 | `--no-link` | no link in `~/.local/bin` |
 
 ## 2b. By hand
 
 The seven files of a release belong together. Use the cache from the same release: the list of kernels is
-new in 0.3.2, so the cache of 0.3.1 or older does not work with it, even with all new switches off.
+new in 0.3.3, so the cache of 0.3.2 or older does not work with it, even with all new switches off.
 
 In Bash, use a fresh directory. Check the list itself before using it to check the files:
 
@@ -61,12 +61,12 @@ In Bash, use a fresh directory. Check the list itself before using it to check t
   set -e
   mkdir ~/moe
   cd ~/moe
-  B=https://github.com/KR3EW/master-of-engines/releases/download/v0.3.2
-  curl -fL --fail-early --remote-name-all "$B"/{SHA256SUMS,LICENSE,NOTICE,THIRD-PARTY-LICENSES.txt,moe,moe-bench,moe-kernel-cache-radeon-8060s-3d2e94bfc803.tar.xz}
-  printf '%s  SHA256SUMS\n' 8cc673c2c342a19df7e6cfe437948777dcd827bb39cd4b0398986ef8093fd1df | sha256sum --check -
+  B=https://github.com/KR3EW/master-of-engines/releases/download/v0.3.3
+  curl -fL --fail-early --remote-name-all "$B"/{SHA256SUMS,LICENSE,NOTICE,THIRD-PARTY-LICENSES.txt,moe,moe-bench,moe-kernel-cache-radeon-8060s-ee41e9c141ab.tar.xz}
+  printf '%s  SHA256SUMS\n' 2c79cac5d77faeb1d3f5f5b0c0e9b7789e45ed0ce35ecf100294114c10d9948a | sha256sum --check -
   sha256sum --check SHA256SUMS
   chmod +x moe moe-bench
-  tar -xf moe-kernel-cache-radeon-8060s-3d2e94bfc803.tar.xz
+  tar -xf moe-kernel-cache-radeon-8060s-ee41e9c141ab.tar.xz
   ./moe --version
   ./moe doctor
 )
@@ -87,7 +87,7 @@ use are still those of your machine. There is no ready image; you build it from 
 first.
 
 ```sh
-docker build -t moe:0.3.2 -f container/Containerfile scripts
+docker build -t moe:0.3.3 -f container/Containerfile scripts
 export MODEL_DIR=~/models/mistral5-nano RENDER_GID="$(stat -c %g /dev/dri/renderD128)"
 docker compose -f container/compose.yaml run --rm moe prepare --model /model    # once, see step 4
 docker compose -f container/compose.yaml up
@@ -171,7 +171,7 @@ By default MoE takes up to 85 GB, because it keeps finished conversations. `--ho
 
 | Take | If you want |
 |---|---|
-| [0.3.2](https://github.com/KR3EW/master-of-engines/releases/tag/v0.3.2) | the repairs and all options of this documentation. Nothing new in it has run on a device |
+| [0.3.3](https://github.com/KR3EW/master-of-engines/releases/tag/v0.3.3) | the repairs and all options of this documentation. Nothing new in it has run on a device |
 | [0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0) | the last version with measured speed. It was measured with the build before its last changes |
 | [0.1.2](https://github.com/KR3EW/master-of-engines/releases/tag/v0.1.2) | the last version whose attached program was itself measured |
 
@@ -181,21 +181,21 @@ For an older version follow the README of that version; many options here are ne
 
 1. Read the upgrade notes in the [changelog](../CHANGELOG.md) for each version, including the one you are installing.
 2. Stop the server with Ctrl-C and wait until it has ended.
-3. `git pull`, then `scripts/install.sh` again. The new version goes beside the old one; `scripts/install.sh --version 0.3.1` goes
+3. `git pull`, then `scripts/install.sh` again. The new version goes beside the old one; `scripts/install.sh --version 0.3.2` goes
    back. By hand: put the files of the new release into a new directory. Keep each program with its own kernel cache.
 4. **From 0.2.5 or older:** run `scripts/serve.sh --prepare` once, as in [step 4](#4-prepare-once). Since 0.2.6 the default is
    `--accuracy fast`, and answers change. `--accuracy plain` keeps those of before and needs no file. From 0.2.6 or later this
-   is not needed: 0.3.2 uses the files that are there if they were made after the last change of the model files. Otherwise it packs again.
+   is not needed: 0.3.3 uses the files that are there if they were made after the last change of the model files. Otherwise it packs again.
 5. **If `scripts/serve.sh --unit` wrote your service,** write it again. It names the file with the switches of the version it was
    written for.
 6. If you use `--tuned`, run `moe tune` again. Its results hold for one version. Until then the server starts without them and
    says so.
 
-`scripts/serve.sh` starts 0.3.2 with the same switches as 0.3.1. What is new is off, with one exception: with `--accuracy close` prompts are
-read with `prefill.even_rows`. By a calculation that takes up to about 12 % longer; `--switches-off` leaves it out.
+`scripts/serve.sh` starts 0.3.3 with the same switches as 0.3.2. What is new is off.
 
-**To go back to 0.3.1:** run `scripts/install.sh --version 0.3.1`, and if `scripts/serve.sh --unit` wrote your service, write it again after
-that. The service of 0.3.2 can name options that 0.3.1 does not start with. [All steps](../CHANGELOG.md#to-go-back-to-031)
+**To go back to 0.3.2:** run `scripts/install.sh --version 0.3.2`. If `scripts/serve.sh --unit` wrote your service with `--switches-off`,
+`--copy-numbered`, `--probe-drafts` or `--ready-switches`, write it again after that, without the last two: 0.3.2 does not know them and does not
+start with such a service. An ordinary service goes on as it is. [All steps](../CHANGELOG.md#to-go-back-to-032)
 
 **A start without `--disk-keep restarts` removes the conversations that setting kept** in the same directory, and the other way round.
 

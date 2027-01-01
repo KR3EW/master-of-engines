@@ -27,7 +27,7 @@ passed() {
   echo "PASSED $n: $*"
 }
 # An installation of this version that is none.
-for version in 0.2.0 0.2.3 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2 0.3.10; do
+for version in 0.2.0 0.2.3 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2 0.3.3 0.3.10; do
   at="$W/$version/v"
   mkdir -p "$at/moe-kernel-cache-radeon-8060s/kernel-cache"
   ln -s v "$W/$version/current"
@@ -37,7 +37,7 @@ if [ "\$1" = --version ]; then echo "moe $version"; else echo "CALLED \$*"; fi
 [ -z "\$SEEN" ] || echo "\${MOE_QUEUE_TIMEOUT_S-none}" >"\$SEEN"
 case "\$* $version" in "serve --help "0.[12].* | "serve --help 0.3."[01]) ;; "serve --help "*) echo "      --disk-keep-free <BYTES>" ;; esac
 case "\$* $version" in "serve --help "0.[12].* | "serve --help 0.3."[012]) ;; "serve --help "*) printf '      %s\n' "--ready-switches <READY_SWITCHES>" --probe-drafts ;; esac
-case "\$* \${BOTH-}" in "serve --help 1") printf '          %s\n' "are the same. Goes together with" "\\\`--copy-blocks\\\`: then more" ;; esac
+case "\$* $version" in "serve --help "0.[12].* | "serve --help 0.3."[012]) ;; "serve --help "*) printf '          %s\n' "are the same. Goes together with" "\\\`--copy-blocks\\\`: then more" ;; esac
 EOF
   chmod +x "$at/moe"
 done
@@ -58,7 +58,7 @@ options() { [ "$out" = "MOE_HOST=127.0.0.1 ${2:-}$MOE_INSTALL_DIR/current/moe se
 
 # What was there before must stay as it is, for every version: services name these files and options.
 file_of() { if [ "$1" = 0.2.5 ]; then echo radeon-8060s-all.json; else echo "radeon-8060s-all-$1.json"; fi; }
-for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2 0.3.3; do
   use "$version"
   all="$S/$(file_of "$version") $kernels"
   call 0 --print "$M"
@@ -82,6 +82,8 @@ for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2; do
     # shellcheck disable=SC2086 # several words on purpose
     call 0 ${off%|*} "$M" ${off#*|}
     more="${off#*|}"
+    # Off is off there, also what the program could take into its profile by itself.
+    case "$version $off" in "0.3.3 --switches-off"*) more="--ready-switches off${more:+ $more}" ;; esac
     options "radeon-8060s $kernels${more:+ $more}"
   done
 done
@@ -98,48 +100,49 @@ sum() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; 
 [ "$(sum <"$S/radeon-8060s-all.json")" = 41c4161e82879341b1be0005ebed6099e0887351019ffef66794e31e56564768 ] &&
   [ "$(sum <"$S/radeon-8060s-all-0.2.6.json")" = a6fdf306bb00d53465ced376d81668a6d2ae4d3c7d090df82247311b62f022aa ] ||
   fail "the switches of a released version were changed; put new ones into a file for a newer version"
-for version in 0.3.0 0.3.1 0.3.2; do
+for version in 0.3.0 0.3.1 0.3.2 0.3.3; do
   cmp -s "$S/radeon-8060s-all-0.2.6.json" "$S/$(file_of "$version")" || fail "$version has other settings than 0.2.6"
 done
-passed "0.2.5, 0.2.6, 0.3.0, 0.3.1 and 0.3.2 get their switches and their service, 0.2.0 and 0.3.10 none"
+passed "0.2.5, 0.2.6 and 0.3.0 to 0.3.3 get their switches and their service, 0.2.0 and 0.3.10 none"
 
 # A version without a file of its own starts without switches and says so. One that has a file says
 # nothing of the kind, and what is new in 0.3.0 or later is on only for who names it.
 off="so they stay off"
 use 0.2.0
 call 0 "$M"
-grep -qF -- "0.2.5, 0.2.6, 0.3.0, 0.3.1 and 0.3.2, $off" <<<"$err" || fail "no word that the switches stay off: $err"
+grep -qF -- "0.2.5, 0.2.6 and 0.3.0 to 0.3.3, $off" <<<"$err" || fail "no word that the switches stay off: $err"
 # These scripts can know a version before install.sh installs it, but never the other way round.
 default="$(sed -n 's/^DEFAULT_VERSION="\(.*\)"$/\1/p' "$S/install.sh")"
 case "$default" in
-0.3.0 | 0.3.1 | 0.3.2) ;;
+0.3.0 | 0.3.1 | 0.3.2 | 0.3.3) ;;
 *) fail "install.sh installs ${default:-nothing known}, and this test does not know its switches" ;;
 esac
 grep -qF -- "scripts/install.sh installs a version that has them" <<<"$err" || fail "no word about how to get the switches: $err"
 if grep -qF "Nearly all switches" <<<"$err"; then fail "it says that nearly all switches are on: $err"; fi
-for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2 0.3.3; do
   use "$version"
   for mode in --print --unit start; do
     if [ "$mode" = start ]; then call 0 "$M"; else call 0 "$mode" "$M"; fi
     if grep -qF -- "$off" <<<"$err"; then fail "the switches are said to be off, $version $mode: $err"; fi
-    if grep -q -e --copy-numbered -e --first-token-first -e --probe-widths <<<"$out"; then fail "an option nobody named, $version $mode: $out"; fi
+    if grep -q -e --copy-numbered -e --first-token-first -e --probe-widths -e --probe-drafts -e --ready-switches <<<"$out"; then fail "an option nobody named, $version $mode: $out"; fi
   done
   call 0 "$M"
   [ "$out" = "CALLED serve --model $M --device-profile $S/$(file_of "$version") $kernels --pass-rule cost --join-prompts 8 --copy-blocks" ] ||
     fail "another start of $version: $out"
   grep -qF "Nearly all switches" <<<"$err" || fail "no word that the switches are on, $version: $err"
 done
-for version in 0.3.0 0.3.1 0.3.2; do
+for version in 0.3.0 0.3.1 0.3.2 0.3.3; do
   use "$version"
   call 0 --print "$M" --first-token-first on
   options "$S/$(file_of "$version") $kernels --pass-rule cost --join-prompts 8 --copy-blocks --first-token-first on"
 done
-if grep -l -e compact_experts -e direct_kv "$S"/*.json; then fail "a setting that is new in 0.3.1 is in a file above"; fi
+if grep -l -e compact_experts -e direct_kv -e index_select "$S"/*.json; then fail "a setting that is new in 0.3.1 or 0.3.3 is in a file above"; fi
+cmp -s "$S/radeon-8060s-close-0.3.2.json" "$S/radeon-8060s-close-0.3.3.json" || fail "--accuracy close has other settings in 0.3.3 than in 0.3.2"
 passed "a start has the switches of its version, and nothing new by itself"
 
 # Versions that have "moe prepare" say so as long as its weights are not there. 0.2.5 does not have it.
 closer="run scripts/serve.sh --prepare first"
-for version in 0.2.6 0.3.0 0.3.1 0.3.2; do
+for version in 0.2.6 0.3.0 0.3.1 0.3.2 0.3.3; do
   use "$version"
   for more in "" "--users 4" "--tuned"; do
     # shellcheck disable=SC2086 # several words on purpose
@@ -160,18 +163,18 @@ done
 packs="$W/cache/moe"
 mkdir -p "$packs"
 : >"$packs/fast-v1-0.moepack"
-for version in 0.2.6 0.3.0 0.3.1 0.3.2; do
+for version in 0.2.6 0.3.0 0.3.1 0.3.2 0.3.3; do
   use "$version"
   export XDG_CACHE_HOME="$W/cache"
   call 0 "$M"
   unset XDG_CACHE_HOME
   if grep -qF -- "$closer" <<<"$err"; then fail "the weights are there, $version: $err"; fi
 done
-passed "0.2.6, 0.3.0, 0.3.1 and 0.3.2 say when --prepare was not run yet"
+passed "0.2.6 and 0.3.0 to 0.3.3 say when --prepare was not run yet"
 
 # One user stays the default, and a start says so. A command or a service that is only written does not.
 hint="further requests wait"
-for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2 0.3.3; do
   use "$version"
   for more in "" "--port 9000" "--tuned" "--accuracy=close" "--grow-context"; do
     # shellcheck disable=SC2086 # several words on purpose
@@ -288,41 +291,37 @@ options "radeon-8060s $kernels --accuracy close"
 passed "--accuracy close keeps --pass-rule cost and --join-prompts, unless they are named or nothing is wanted"
 
 # From 0.3.2 on --accuracy close goes with one setting for kernels, prefill.even_rows, and serve.sh has a
-# file with it. Until serve.sh knows that version, a copy of it is told.
-before="$S"
-if ! grep -q '^"moe 0.3.2")' "$S/serve.sh"; then
-  S="$W/next"
-  cp -R "$before" "$S"
-  cp "$S/radeon-8060s-all-0.3.1.json" "$S/radeon-8060s-all-0.3.2.json"
-  awk '{ print } /^"moe 0.3.1"\)/ { gsub(/0[.]3[.]1/, "0.3.2"); print }' "$before/serve.sh" >"$S/serve.sh"
-fi
-use 0.3.2
-all="$S/$(file_of 0.3.2) $kernels"
-even="$S/radeon-8060s-close-0.3.2.json $kernels"
-call 0 --print "$M" --accuracy near
-options "$all --pass-rule cost --join-prompts 8 --copy-blocks --accuracy near"
-for close in "--accuracy close" "--users 4 --accuracy=close" "--accuracy=close --grow-context --users=2"; do
-  # shellcheck disable=SC2086 # several words on purpose
-  call 0 --print "$M" $close
-  options "$even --pass-rule cost --join-prompts 8 $close"
+# file with it.
+for version in 0.3.2 0.3.3; do
+  ready=""
+  [ "$version" = 0.3.2 ] || ready=" --ready-switches off"
+  use "$version"
+  all="$S/$(file_of "$version") $kernels"
+  even="$S/radeon-8060s-close-$version.json $kernels"
+  call 0 --print "$M" --accuracy near
+  options "$all --pass-rule cost --join-prompts 8 --copy-blocks --accuracy near"
+  for close in "--accuracy close" "--users 4 --accuracy=close" "--accuracy=close --grow-context --users=2"; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 --print "$M" $close
+    options "$even --pass-rule cost --join-prompts 8 $close"
+  done
+  call 0 --unit "$M" --accuracy close
+  grep -qF -- "\"--device-profile\" \"${even%% *}\"" <<<"$out" || fail "another profile in the service: $out"
+  call 0 --switches-off --print "$M" --accuracy close
+  options "radeon-8060s $kernels$ready --accuracy close"
+  call 0 --print "$M" --accuracy close --tuned
+  options "radeon-8060s $kernels --accuracy close --tuned"
+  for own in "" "--pass-rule=count --join-prompts=1" "--copy-blocks"; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 "$M" --accuracy close $own
+    [ "$(grep -cF "prefill.even_rows" <<<"$err")" = 1 ] || fail "no word about even_rows with $own: $err"
+    if grep -qF "no switch of this script" <<<"$err"; then fail "it says that nothing is on with $own: $err"; fi
+  done
+  mv "${even%% *}" "$W/away"
+  call 1 --print "$M" --accuracy close
+  grep -qF "is missing" <<<"$err" || fail "not that the file is missing: $err"
+  mv "$W/away" "${even%% *}"
 done
-call 0 --unit "$M" --accuracy close
-grep -qF -- "\"--device-profile\" \"${even%% *}\"" <<<"$out" || fail "another profile in the service: $out"
-call 0 --switches-off --print "$M" --accuracy close
-options "radeon-8060s $kernels --accuracy close"
-call 0 --print "$M" --accuracy close --tuned
-options "radeon-8060s $kernels --accuracy close --tuned"
-for own in "" "--pass-rule=count --join-prompts=1" "--copy-blocks"; do
-  # shellcheck disable=SC2086 # several words on purpose
-  call 0 "$M" --accuracy close $own
-  [ "$(grep -cF "prefill.even_rows" <<<"$err")" = 1 ] || fail "no word about even_rows with $own: $err"
-  if grep -qF "no switch of this script" <<<"$err"; then fail "it says that nothing is on with $own: $err"; fi
-done
-mv "${even%% *}" "$W/away"
-call 1 --print "$M" --accuracy close
-grep -qF "is missing" <<<"$err" || fail "not that the file is missing: $err"
-mv "$W/away" "${even%% *}"
-S="$before"
 use 0.3.1
 call 0 "$M" --accuracy close
 if grep -qF even_rows <<<"$out$err"; then fail "0.3.1 refuses this setting: $out $err"; fi
@@ -338,7 +337,7 @@ refused() {
     grep -qF -- "$why" <<<"$err" || fail "not the reason, $why: $err"
   done
 }
-for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2 0.3.3; do
   use "$version"
   for limit in "--pass-users 3" "--draft-users=2"; do
     for rule in "--pass-rule cost" --pass-rule=cost --pass-rule=count; do
@@ -395,9 +394,8 @@ done
 passed "--copy-numbered goes without --copy-blocks, and both by name are refused"
 
 # A program that takes both says so in its help, whatever its version. Then the script adds what it always adds.
-export BOTH=1
-use 0.3.2
-all="$S/$(file_of 0.3.2) $kernels"
+use 0.3.3
+all="$S/$(file_of 0.3.3) $kernels"
 for more in "--copy-numbered" "--users 4 --copy-numbered"; do
   # shellcheck disable=SC2086 # several words on purpose
   call 0 --print "$M" $more
@@ -411,12 +409,11 @@ options "$all --pass-rule cost --join-prompts 8 --copy-numbered --copy-rows=4"
 call 0 --print "$M" --grow-context --copy-numbered
 options "$all --pass-rule cost --join-prompts 8 --grow-context --copy-numbered"
 call 0 --print "$M" --accuracy close --copy-numbered
-options "$S/radeon-8060s-close-0.3.2.json $kernels --pass-rule cost --join-prompts 8 --accuracy close --copy-numbered"
+options "$S/radeon-8060s-close-0.3.3.json $kernels --pass-rule cost --join-prompts 8 --accuracy close --copy-numbered"
 call 0 --print "$M" --copy-numbered --copy-blocks
 options "$all --pass-rule cost --join-prompts 8 --copy-numbered --copy-blocks"
 call 0 --switches-off --print "$M" --copy-numbered --copy-blocks
 refused "--copy-blocks does not go with --grow-context" "$M" --copy-numbered --copy-blocks --users 4 --grow-context
-unset BOTH
 passed "a program that takes --copy-numbered and --copy-blocks together gets both"
 
 # The versions released so far do not know --copy-numbered. The script says so and changes nothing else.
@@ -486,6 +483,10 @@ for version in 0.3.1 0.3.2; do
   call 0 --print "$M" --users 4
   if grep -qF -- "$lacks" <<<"$err"; then fail "a word about an option nobody named: $err"; fi
 done
+use 0.3.3
+call 0 --print "$M" --users 4 --probe-drafts
+options "$S/$(file_of 0.3.3) $kernels --pass-rule cost --join-prompts 8 --copy-blocks --users 4 --probe-drafts"
+[ -z "$err" ] || fail "0.3.3 knows --probe-drafts: $err"
 use 0.3.10
 call 0 --print "$M" --users 4 --pass-rule cost --probe-drafts
 options "radeon-8060s $kernels --users 4 --pass-rule cost --probe-drafts"
@@ -611,7 +612,7 @@ if grep -qF "only in memory" <<<"$err"; then fail "the key is said to be only in
 # Up to 0.3.1 a saved conversation goes on although the files of the model were exchanged. So --disk never
 # keeps them over a restart by itself, and who asks for it is told.
 swapped="exchange the files of the model"
-for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2 0.3.10; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2 0.3.3 0.3.10; do
   use "$version"
   for mode in --print --unit start; do
     if [ "$mode" = start ]; then call 0 --disk "$M"; else call 0 --disk "$mode" "$M"; fi
@@ -619,7 +620,7 @@ for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2 0.3.10; do
     if grep -qF "$swapped" <<<"$err"; then fail "a warning nobody needs, $version $mode: $err"; fi
     if [ "$mode" = start ]; then call 0 --disk "$M" --disk-keep restarts; else call 0 --disk "$mode" "$M" --disk-keep=restarts; fi
     want=1
-    case "$version" in 0.3.2 | 0.3.10) want=0 ;; esac
+    case "$version" in 0.3.2 | 0.3.3 | 0.3.10) want=0 ;; esac
     [ "$(grep -cF "$swapped" <<<"$err")" = "$want" ] || fail "not $want warnings about other weights, $version $mode: $err"
   done
 done

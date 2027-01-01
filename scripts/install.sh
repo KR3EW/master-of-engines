@@ -11,7 +11,7 @@ export LC_ALL=C
 umask 022
 
 REPO_URL="https://github.com/KR3EW/master-of-engines"
-DEFAULT_VERSION="0.3.2"
+DEFAULT_VERSION="0.3.3"
 # What the device profile was measured with. It takes no other version, not even a later one.
 MESA="26.3.2"
 CACHE_NAME="moe-kernel-cache-radeon-8060s"
@@ -26,8 +26,8 @@ usage: scripts/install.sh [--dry-run] [--version V] [--dir DIR] [--no-link]
        scripts/install.sh --uninstall [--version V] [--dir DIR] [--dry-run]
 
   --dry-run      look at the system and say what would be done; load and write nothing
-  --version V    the version to install or to remove: 0.3.2 (default), 0.3.1, 0.3.0,
-                 0.2.6, 0.2.5, or 0.2.0, the last version whose speed was measured on a device
+  --version V    the version to install or to remove: 0.3.3 (default), 0.3.2, 0.3.1,
+                 0.3.0, 0.2.6, 0.2.5, or 0.2.0, the last version whose speed was measured on a device
   --dir DIR      where to install (default: \$XDG_DATA_HOME/moe or ~/.local/share/moe)
   --no-link      do not make the link ~/.local/bin/moe
   --uninstall    remove what this script installed, all versions or the one of --version;
@@ -44,6 +44,10 @@ EOF
 # The SHA-256 of the file SHA256SUMS of a release, and the name of its kernel cache.
 release() {
   case "$1" in
+  0.3.3)
+    SUMS_SHA256="2c79cac5d77faeb1d3f5f5b0c0e9b7789e45ed0ce35ecf100294114c10d9948a"
+    CACHE_FILE="$CACHE_NAME-ee41e9c141ab.tar.xz"
+    ;;
   0.3.2)
     SUMS_SHA256="8cc673c2c342a19df7e6cfe437948777dcd827bb39cd4b0398986ef8093fd1df"
     CACHE_FILE="$CACHE_NAME-3d2e94bfc803.tar.xz"
@@ -498,7 +502,7 @@ if [ "$UNINSTALL" = 1 ]; then
   uninstall
   exit 0
 fi
-release "$VERSION" || wrong_call "this script knows the versions 0.3.2, 0.3.1, 0.3.0, 0.2.6, 0.2.5 and 0.2.0, not $VERSION"
+release "$VERSION" || wrong_call "this script knows the versions 0.3.3, 0.3.2, 0.3.1, 0.3.0, 0.2.6, 0.2.5 and 0.2.0, not $VERSION"
 
 check_platform
 check_tools

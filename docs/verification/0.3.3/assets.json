@@ -1,0 +1,30 @@
+{
+  "LICENSE": {
+    "bytes": 11358,
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+  },
+  "NOTICE": {
+    "bytes": 1980,
+    "sha256": "6ad3a29a64a65a5f3129e4341ae49360cae9980bbd212babe34716c420d7d93b"
+  },
+  "SHA256SUMS": {
+    "bytes": 500,
+    "sha256": "2c79cac5d77faeb1d3f5f5b0c0e9b7789e45ed0ce35ecf100294114c10d9948a"
+  },
+  "THIRD-PARTY-LICENSES.txt": {
+    "bytes": 2456509,
+    "sha256": "c848b277bdb2e296a0372141d195e03a2a794a66a31a2ea61973001368e8a6c6"
+  },
+  "moe": {
+    "bytes": 13759288,
+    "sha256": "14a8cea78ec1ae538bea9a6611f2f1547482628359f1dadcbf50eb37c97fa186"
+  },
+  "moe-bench": {
+    "bytes": 2084304,
+    "sha256": "ff28a0d3c162bf6feeed225050161d49b37a40eb7cd68aa865581c8ff4d96208"
+  },
+  "moe-kernel-cache-radeon-8060s-ee41e9c141ab.tar.xz": {
+    "bytes": 1666256,
+    "sha256": "97c27dc2790effb8a3c7981b80dbda7613965412176aa7931d8458839458c660"
+  }
+}

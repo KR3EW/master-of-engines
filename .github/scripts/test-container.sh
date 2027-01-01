@@ -18,7 +18,7 @@ passed() {
 }
 
 docker run --rm "$IMAGE"
-[ "$(docker run --rm "$IMAGE" --version)" = "moe 0.3.2" ] || fail "another version"
+[ "$(docker run --rm "$IMAGE" --version)" = "moe 0.3.3" ] || fail "another version"
 passed "moe doctor and moe --version"
 
 inside="$(docker run --rm --entrypoint bash "$IMAGE" -c '
@@ -32,8 +32,8 @@ passed "Mesa 26.3.2, and not root"
 switches="$(sed -n 's/^ *- --device-profile=//p' "$HERE/container/compose.yaml")"
 docker run --rm --entrypoint cat "$IMAGE" "$switches" | cmp - "$HERE/scripts/${switches##*/}" ||
   fail "the image does not have the switches compose.yaml names: $switches"
-docker run --rm --entrypoint cat "$IMAGE" /usr/local/share/moe/radeon-8060s-close-0.3.2.json |
-  cmp - "$HERE/scripts/radeon-8060s-close-0.3.2.json" || fail "the image does not have the file for --accuracy=close"
+docker run --rm --entrypoint cat "$IMAGE" /usr/local/share/moe/radeon-8060s-close-0.3.3.json |
+  cmp - "$HERE/scripts/radeon-8060s-close-0.3.3.json" || fail "the image does not have the file for --accuracy=close"
 passed "the switches are in the image: ${switches##*/}"
 
 # Every library the driver needs is there.
