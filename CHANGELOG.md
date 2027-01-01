@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+Both known problems of 0.3.2 are repaired:
+
+- **A read error while the server starts no longer removes conversations kept with `--disk-keep restarts`.** They stay, the log says
+  how many and why (`conversations_not_read`), and the next start tries again. Until then they are read again from the text your client
+  sends. Only what is gone, was damaged or belongs to another key is removed. Their space counts towards `--disk-bytes`, and when it is
+  needed they go before those in use. A file that cannot be removed counts as well.
+- **With `--background auto`, `cached_tokens` is right again** for a background request that was interrupted, also if another one leaves
+  the queue while its conversation is looked for on disk. What it had read is also no longer given up for that reason.
+
+Also:
+
+- When a safety check stops the server, the process ends at once after the message. Before, the graphics driver cleaned up first,
+  while it could still be translating kernels: that could crash or hang instead of ending with exit code 3. Not seen on a device.
+
+### Tests
+
+- The random scenes of `tests/interplay` have a wider set (`MOE_INTERPLAY_WIDER=1`): answers that keep to a form, copied text,
+  conversations in host memory, a disk that has to keep something free. The scenes from before are unchanged.
+- `--fetch-ahead` has tests for who keeps a place while the disk works, and for a conversation that had to go before its turn.
+
 ## 0.3.2
 
 **This build has not run on a Radeon.** The [verification report](docs/verification-0.3.2.md) says what was checked without one and what
