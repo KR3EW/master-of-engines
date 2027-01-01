@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Before you update from 0.3.2
+
+- **Use the kernel cache of this release.** Five kernels are new, and the two caches cannot be exchanged.
+- **If you use `--tuned`, run `moe tune` again.** The results of 0.3.2 are not used; the start says so and goes on without them.
+- **Conversations on disk are read again once.** The old files stay until their space is needed.
+- **Packed weights stay** if they were made after the last change of the model files.
+
+### To go back to 0.3.2
+
+- **Write the service again** with the `serve.sh` of 0.3.2 if you had written it with `--switches-off` or `--copy-numbered`. It names options
+  that 0.3.2 refuses, and would not start.
+- Its kernel cache, its results of `moe tune` and its saved conversations count again. Packed weights are used by both.
+
+### New
+
 - `moe-bench` measures how fast the visible answer is written, apart from the reasoning: `write-prose` and `write-code`, and both
   behind a prompt of 18,000 tokens (`--scenarios writing`). The older tasks mostly stop before the answer begins. A run whose
   answer is cut off, too short or cannot be counted does not count and says why. Suite version 0.3; all other tasks are
@@ -19,8 +34,9 @@
   the first answer begins later and, as calculated, the last one sooner. Off by default, not measured on a device. `--tuned` and
   options you name win. `scripts/serve.sh --switches-off` names them as off.
 - `moe serve --pass-rule cost --probe-drafts` finds out while two to four people write whether drafts pay. Until now a starting
-  estimate that was too high for eight rows could keep drafts out until the restart, and one user could fall behind while the
-  others drafted. In replays of recorded drafts with assumed times it drafts where that is faster and stops where it is not. Off
+  estimate that was too high for eight rows could keep drafts out until the restart. In replays of recorded drafts with assumed times
+  it drafts where that is faster for all together and stops where it is not. One user whose drafts are seldom right can still write slower than
+  without drafts. Off
   by default, not measured on a device. `/v1/moe/stats` counts the tries under `draft_probes`. See
   [several users](docs/several-users.md#finding-out-whether-drafts-pay).
 
@@ -34,7 +50,7 @@
 
 ### Fixed
 
-- `--copy-numbered` no longer takes a space from every line of an excerpt whose lines are all indented. Such an excerpt was hardly
+- `--copy-numbered` no longer takes a space from every line of an excerpt whose lines are all indented by an even number of spaces. Such an excerpt was hardly
   copied before; the answers were right.
 
 Both known problems of 0.3.2 are repaired:
@@ -48,6 +64,8 @@ Both known problems of 0.3.2 are repaired:
 
 Also:
 
+- **`--accuracy close` stays locked after an update** if `moe tune` found wrong numbers from its kernels, until `moe tune` has checked them
+  again. Since 0.2.3 another version of MoE forgot the lock; a change of the driver did not.
 - When a safety check stops the server, the process ends at once after the message. Before, the graphics driver cleaned up first,
   while it could still be translating kernels: that could crash or hang instead of ending with exit code 3. Not seen on a device.
 - JPEG files whose Adobe marker names an unknown colour transform (not 0, 1 or 2) are read instead of refused, as libjpeg-turbo does.

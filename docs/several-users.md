@@ -218,8 +218,8 @@ too high, it never computes such a pass and never learns better. `--probe-drafts
 scripts/serve.sh "$MODEL" --users 4 --probe-drafts      # the script adds --pass-rule cost
 ```
 
-- **It tries.** At most one pass in 16 computes the drafts at hand only to learn what so many rows take, and never while a prompt
-  waits or is read. Two measured times of a row count are enough. It does not try what could not pay even with cheap rows.
+- **It tries.** The first time after four passes, then at most once in 16, a pass computes the drafts at hand only to learn what so many
+  rows take. It does not while a prompt of one of the `--users` waits or is read. Two measured times of a row count are enough. It does not try what could not pay even with cheap rows.
 - **It decides for all together.** The last 32 drafts of everybody are played against the measured times. A plan in which one user
   falls behind so that the others gain has to bring clearly more.
 - **It goes back.** Where drafts do not pay, it writes without them, and looks again now and then: after 256 passes at first, later
@@ -229,7 +229,8 @@ It works with two to four people writing at the same time; with more, each draft
 decided by itself as with `--pass-rule cost` alone, and only the measured times replace the estimate. Most of the gain
 needs drafts that are computed in one step for everybody (`write.fast.draft_group` = `together` in the
 [device profile](device-profile.md)). With two people, the sum while both write can be a little lower than with `--pass-rule cost`
-alone, because nobody is left behind for it. Without a cost profile nothing is tried. With `--copy-blocks`, a different schedule can change
+alone, because it weighs the slower one more. **One whose drafts are seldom right can still write slower than without drafts:** in replays
+with assumed times down to 0.84 of that speed with two people and 0.75 with four. Without a cost profile nothing is tried. With `--copy-blocks`, a different schedule can change
 individual tokens. None of this has been measured on a device.
 
 `/v1/moe/stats` reports the tries as `draft_probes`.

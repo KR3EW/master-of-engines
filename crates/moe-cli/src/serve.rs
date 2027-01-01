@@ -350,8 +350,9 @@ pub struct Args {
     /// With `--pass-rule cost`, while two to four users write: compute drafts now and then even
     /// where the times known so far speak against them, and decide for all users together who
     /// drafts. Otherwise a starting estimate that is too high can keep drafts out until the
-    /// restart. At most one pass in 16, none while a prompt waits or is read. Off by default.
-    /// With `--copy-blocks`, changes in scheduling can change individual tokens.
+    /// restart. First after four passes, then at most one in 16, none while a prompt of one of the
+    /// `--users` waits or is read. One whose drafts are seldom right can write slower than without
+    /// drafts. Off by default. With `--copy-blocks`, changes in scheduling can change individual tokens.
     #[arg(long)]
     probe_drafts: bool,
     /// Rule `limits`: most writing users with whom drafts are computed (default 1); with
