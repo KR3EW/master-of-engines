@@ -150,6 +150,27 @@ mod tests {
         assert_eq!(args.sharing(), crate::serve::Sharing::default());
     }
 
+    /// The probes of `--pass-rule cost` go with them: neither takes the other away.
+    #[test]
+    fn draft_probes_go_with_them() {
+        let probes = "--users 4 --pass-rule cost --probe-drafts";
+        let (said, args) = start(&format!("{ON} {probes}"));
+        assert_eq!(said["switches"], json!(LIST), "{said}");
+        let mut config = moe_engine::EngineConfig::default();
+        crate::serve::share_passes(&mut config, &args.sharing(), 4).unwrap();
+        assert!(config.probe_drafts && !config.probe_widths);
+        assert_eq!(config.join_prompts, 4);
+        let (_, off) = start(&format!("--device-profile radeon-8060s {probes}"));
+        let mut plain = moe_engine::EngineConfig::default();
+        crate::serve::share_passes(&mut plain, &off.sharing(), 4).unwrap();
+        assert!(plain.probe_drafts);
+        assert_eq!(plain.join_prompts, 1);
+        // Without the rule the start is refused as before.
+        let (_, args) = start(&format!("{ON} --users 4 --probe-drafts"));
+        let error = crate::serve::share_passes(&mut config, &args.sharing(), 4).unwrap_err();
+        assert!(error.contains("--probe-drafts belongs to"), "{error}");
+    }
+
     /// Blocks make the tokens depend on the schedule.
     #[test]
     fn beside_blocks_nothing_changes() {

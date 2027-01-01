@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use moe_core::prefill::{PrefillRequest, PrefillTask};
 use moe_core::{
     Backend, ConversationState, DraftPicker, ModelDesc, MtpDraft, PassOptions, PassOutput,
     PickSpec, PickedDraft, PickedPass, RowRequest,
@@ -115,6 +116,17 @@ impl Backend for Paced {
     fn import_state(&mut self, c: u64, state: ConversationState) -> Result<(), ToyError> {
         self.toy.import_state(c, state)
     }
+    /// Short prompts that [`EngineConfig::join_prompts`] brings together.
+    fn prefill_begin_joint(
+        &mut self,
+        requests: &[PrefillRequest],
+    ) -> Result<Option<Vec<PrefillTask>>, ToyError> {
+        let mut tasks = Vec::new();
+        for r in requests {
+            tasks.push(self.prefill_begin(r.clone())?);
+        }
+        Ok(Some(tasks))
+    }
     fn mtp_draft(&mut self, c: u64, first: u32, steps: usize) -> Result<MtpDraft, ToyError> {
         self.toy.mtp_draft(c, first, steps)
     }
@@ -203,6 +215,8 @@ struct Played {
     passes: Vec<Written>,
     /// Indices of the passes that tried a width.
     tried: Vec<usize>,
+    /// Indices of the passes that computed drafts to learn their time.
+    drafts_tried: Vec<usize>,
     time: Duration,
 }
 
@@ -253,7 +267,7 @@ fn play_with(mtp_error: f32, config: EngineConfig, table: [f64; 8], guests: &[Gu
     let mut rounds = rounds;
     let mut running: Vec<_> = guests.iter().map(|_| None).collect();
     let mut answers = vec![Vec::new(); guests.len()];
-    let mut tried = Vec::new();
+    let (mut tried, mut drafts_tried) = (Vec::new(), Vec::new());
     let (mut to_come, mut round, mut before) = (guests.len(), 0, 0);
     while to_come > 0 || running.iter().any(Option::is_some) {
         // Without anybody the worker would sleep: then the next one comes at once.
@@ -290,6 +304,11 @@ fn play_with(mtp_error: f32, config: EngineConfig, table: [f64; 8], guests: &[Gu
             tried.push(log.lock().unwrap().len() - 1);
         }
         before = now;
+        let now = engine.stats().draft_probes.unwrap_or_default();
+        if now > drafts_tried.len() as u64 {
+            drafts_tried.push(log.lock().unwrap().len() - 1);
+        }
+        assert_eq!(now, drafts_tried.len() as u64, "one pass in a round");
     }
     let stats = engine.stats();
     drop(rounds);
@@ -300,6 +319,7 @@ fn play_with(mtp_error: f32, config: EngineConfig, table: [f64; 8], guests: &[Gu
         stats,
         passes,
         tried,
+        drafts_tried,
         time: stage.time(),
     }
 }
@@ -572,4 +592,41 @@ fn draft_probes_change_no_answer_under_a_changing_load() {
         probes += on.stats.draft_probes.expect("switched on");
     }
     assert!(probes > 8, "{probes}");
+}
+
+/// Requests come in groups whose prompts are read together ([`EngineConfig::join_prompts`]), as
+/// with the switches a server can have without a measurement: no draft is computed only for its
+/// time while one of them is still to be read, and the answers stay the same.
+#[test]
+fn draft_probes_wait_for_prompts_that_are_read_together() {
+    let (mut probes, mut joint, mut beside_reading) = (0, 0, 0);
+    for seed in 0..8u32 {
+        let mut rng = moe_draft::toy::TestRng(u64::from(seed) + 501);
+        let mut guests = Vec::new();
+        for group in 0..20u32 {
+            let comes = rng.below(2500) as usize;
+            for i in 0..2 + rng.below(2) as u32 {
+                let tokens = 20 + rng.below(300) as u32;
+                guests.push(guest(1000 * seed + 10 * group + i, tokens, comes));
+            }
+        }
+        let config = EngineConfig {
+            draft: Policy::OneOrTwo,
+            probe_drafts: true,
+            join_prompts: 8,
+            max_active: 4,
+            ..config(seed % 2 == 1)
+        };
+        let on = play_with(0.2, config, [CHEAP, DEAR][(seed / 4) as usize], &guests);
+        assert_eq!(on.answers, alone(&guests), "{seed}");
+        for &i in &on.drafts_tried {
+            assert!(!on.passes[i].unread, "{seed}: a prompt waits behind {i}");
+        }
+        probes += on.drafts_tried.len();
+        joint += on.stats.joint_prompts;
+        beside_reading += on.passes.iter().filter(|p| p.unread).count();
+    }
+    let seen = format!("{probes} tries, {joint} joined, {beside_reading} beside reading");
+    println!("{seen}");
+    assert!(probes > 8 && joint > 40 && beside_reading > 100, "{seen}");
 }
