@@ -49,8 +49,10 @@ const FOUND: [u64; 12] = [
 /// The same of the wider scenes.
 const WIDER_RUNS: u64 = 120;
 const WIDER_FOUND: [u64; 1] = [603915];
+/// Widths are tried seldom: wider scenes in which it happens.
+const WIDER_RARE: [u64; 2] = [129, 405];
 /// So many counters at the end of [`used`] are of the wider scenes alone.
-const WIDER_USED: usize = 7;
+const WIDER_USED: usize = 9;
 /// How long a request may wait without an event, on the clock of the stage. All others together
 /// are done sooner.
 const PATIENCE: Duration = Duration::from_secs(600);
@@ -183,6 +185,10 @@ struct Scene {
     /// Some requests bring texts to copy from beside the prompt: their answer with a few other
     /// tokens, and texts that have nothing to do with it.
     texts: bool,
+    /// Probes of drafts and of widths, and what the passes are said to take at the start.
+    probe_drafts: bool,
+    probe_widths: bool,
+    table: Option<[f64; 8]>,
 }
 
 impl Scene {
@@ -249,6 +255,9 @@ impl Scene {
             keep_free: false,
             rule: PassRule::Limits,
             texts: false,
+            probe_drafts: false,
+            probe_widths: false,
+            table: None,
         };
         if wider {
             scene.widen(seed);
@@ -291,6 +300,26 @@ impl Scene {
         }
         // Drawn last: everything above is what it was before there were texts.
         self.texts = q.one_in(2);
+        // A stream of its own again. What was found before there were probes stays what it was.
+        let mut g = Rng(mix(seed, 0x6E6E_0033));
+        if !WIDER_FOUND.contains(&seed) && !g.one_in(8) {
+            self.rule = PassRule::Cost;
+            self.probe_drafts = !g.one_in(8);
+            self.probe_widths = g.one_in(2);
+            self.users = g.of(&[2, 3, 4, self.users]);
+            self.clients = self.clients.max(self.users);
+            if self.policy == Policy::Off {
+                self.policy = Policy::FixedDepth(3);
+            }
+            // As it is, far too dear for wide passes, and far too cheap.
+            self.table = g.of(&[
+                Some([8., 9., 10., 11., 12., 13., 14., 15.]),
+                Some([8., 9., 10., 11., 40., 44., 48., 52.]),
+                Some([8., 20., 30., 40., 50., 60., 70., 80.]),
+                Some([20., 20., 20., 20., 20., 20., 20., 20.]),
+                None,
+            ]);
+        }
     }
 
     /// Tokens there is room for whatever other programs take.
@@ -380,6 +409,17 @@ impl Scene {
             },
             max_parked_bytes: self.park,
             pass_rule: self.rule,
+            probe_drafts: self.probe_drafts,
+            probe_widths: self.probe_widths,
+            cost: self.table.map_or(moe_engine::CostChoice::Builtin, |t| {
+                moe_engine::CostChoice::Given(moe_engine::DeviceCost {
+                    name: "test".into(),
+                    profile: moe_draft::CostProfile::new(t.map(|ms| ms * 1e-3).to_vec()).unwrap(),
+                    draft_step_s: 0.002,
+                    draft_step_list_s: None,
+                    max_rows: None,
+                })
+            }),
             ..EngineConfig::default()
         };
         let model = Model::new(size, machine.clone(), stage.clone());
@@ -1115,6 +1155,11 @@ fn used(t: &moe_engine::EngineStats, machine: &Machine) -> Used {
             "copied from a text wrong",
             t.copied.text_rows - t.copied.text_accepted,
         ),
+        ("draft probes", t.draft_probes.unwrap_or(0)),
+        (
+            "width probes",
+            t.width_probes.iter().flatten().map(|p| p.passes).sum(),
+        ),
     ]
 }
 
@@ -1238,7 +1283,9 @@ fn everything_at_once_keeps_every_answer() {
     let seeds: Vec<(u64, bool)> = match runs {
         0 => {
             let old = (from..from + RUNS).chain(FOUND).map(|n| (n, false));
-            let more = (from..from + WIDER_RUNS).chain(WIDER_FOUND);
+            let more = (from..from + WIDER_RUNS)
+                .chain(WIDER_FOUND)
+                .chain(WIDER_RARE);
             old.chain(more.map(|n| (n, true))).collect()
         }
         n => (from..from + n).map(|n| (n, wider)).collect(),
