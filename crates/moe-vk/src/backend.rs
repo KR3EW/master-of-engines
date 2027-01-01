@@ -234,7 +234,8 @@ pub struct VkOptions {
     /// path (expert kernels, the rest of the MoE sublayers, GDP mixers, dense
     /// feed-forward, attention, head, MTP block, the rest) and add up the
     /// time per part in [`PassCounters::gpu_seconds`]. Off: the programs have
-    /// no timestamp commands.
+    /// no timestamp commands. On: a draft never shares a submission with its pass, whatever
+    /// [`VkBackend::set_join`] says, because their times could not be told apart.
     pub gpu_timestamps: bool,
     /// With [`VkOptions::gpu_timestamps`]: a timestamp wherever the kind of
     /// kernel changes inside a part, the time keyed `part:kind` (the GDP

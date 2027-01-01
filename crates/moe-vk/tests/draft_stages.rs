@@ -131,3 +131,68 @@ fn every_phase_of_a_chain_has_its_interval() {
         assert!(draft(&mut b, 1).0.is_empty());
     }
 }
+
+/// Rounds of a drafted token and the pass of two rows that takes it: the intervals of the last
+/// draft, the passes that ran in one submission with their draft, and the draft steps.
+fn rounds(b: &mut VkBackend, n: usize) -> (Vec<String>, u64, u64) {
+    let params = SamplerParams::greedy();
+    let before = (b.joined_passes(), b.chain_steps());
+    let mut names = Vec::new();
+    for _ in 0..n {
+        let at = b.committed_len(1).unwrap();
+        b.expect_pair(true);
+        let draft = b.mtp_draft_with(1, 7, 1, &mut Greedy).unwrap();
+        let keys = b.last.gpu_seconds.keys();
+        names = (keys.filter(|k| k.starts_with("draft_step/")).cloned()).collect();
+        let rows: Vec<_> = [7, draft.tokens[0]]
+            .iter()
+            .enumerate()
+            .map(|(i, &token)| RowRequest {
+                row: Row {
+                    conversation: 1,
+                    position: at + i as u64,
+                    parent: (i > 0).then_some(0),
+                },
+                token,
+                logits: false,
+            })
+            .collect();
+        let specs = [1, 2].map(|i| {
+            Some(PickSpec {
+                params: &params,
+                seed: 17,
+                position: at + i,
+            })
+        });
+        let options = PassOptions { mtp_context: true };
+        b.forward_picked(&rows, &specs, &options).unwrap();
+        b.commit(&[0]).unwrap();
+    }
+    let joined = b.joined_passes();
+    let joined = joined.0 + joined.1 - before.0.0 - before.0.1;
+    (names, joined, b.chain_steps() - before.1)
+}
+
+/// With `join` a draft and its pass are one submission, whose times nobody could tell apart. So
+/// timestamps keep them apart, and the chain has every interval it has without `join`.
+#[test]
+fn timestamps_keep_a_draft_and_its_pass_apart() {
+    let Some(mut b) = open("std", false) else {
+        return;
+    };
+    b.set_join(true);
+    let (none, joined, _) = rounds(&mut b, 12);
+    assert!(none.is_empty() && joined > 0, "{joined}");
+
+    let mut seen = Vec::new();
+    for join in [false, true] {
+        let mut b = open("std", true).unwrap();
+        b.set_gpu_timestamps_fine(true).unwrap();
+        b.set_join(join);
+        let (names, joined, steps) = rounds(&mut b, 12);
+        assert_eq!((joined, steps), (0, 12), "{join}");
+        seen.push(names);
+    }
+    assert!(seen[0].len() > 10, "{:#?}", seen[0]);
+    assert_eq!(seen[0], seen[1]);
+}
