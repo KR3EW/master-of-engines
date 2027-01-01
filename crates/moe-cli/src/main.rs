@@ -16,6 +16,7 @@ mod model;
 mod oom;
 mod prepare;
 mod profile;
+mod ready;
 mod rehearse;
 mod serve;
 mod tune;

@@ -32,6 +32,28 @@ got 85 instead of 79 tokens per second for prose, 125 to 130 instead of 114 whil
 prompts were read at 1,670 to 1,680 instead of 1,390 to 1,470 tokens per second. All answers had the same
 tokens. With several users the switches are not measured, and neither is anything that came after that build.
 
+**Two switches need no measurement to be safe.** `moe serve --ready-switches on` (default `off`) adds them to the built-in
+profile before `moe tune` has run:
+
+| Switch | What it does | What it can cost |
+|---|---|---|
+| `--join-prompts 8` | reads up to eight short prompts that wait together at once | the first of several answers begins later: calculated up to 1.1 s with eight prompts at the same moment, 0.4 s with four. A request to an idle server waits 4 ms |
+| `write.fast.draft_group` = `kept` | keeps packed rows of the draft head while conversations take turns | 7 MB of memory of the process |
+
+- **The tokens are the same,** and no kernel runs that the profile does not use anyway. Tests compare the kernels and the
+  plans of the passes with and without.
+- **They are the only ones.** Other switches keep every bit too, but may be slower: they bring other kernels, move work on
+  the GPU or change drafts. Those wait for a measurement.
+- **They are not measured on a device.** Most of what they gain comes from `--join-prompts`, and only where several short prompts
+  arrive together. If requests come one by one, expect next to nothing from it.
+- **What was measured wins:** if `--tuned` finds results for this number of users, they decide alone. Options you name win too:
+  `--join-prompts 1` switches that one off again. A profile file stays as it is.
+- With `--copy-blocks` none of them is on, because another schedule can then change tokens. With `--accuracy close` only
+  `--join-prompts` is.
+- With `--disk-keep restarts`, conversations saved without them are read once more, and the other way round.
+
+The log says what is on (`"event":"ready_switches"`).
+
 The switches further down that are off by default have never run on a device. [`moe tune`](tuning.md) measures them on
 yours, and `--tuned` switches on the ones that helped. Two it does not measure:
 [`compact_experts` and `direct_kv`](#trying-compact_experts-and-direct_kv).

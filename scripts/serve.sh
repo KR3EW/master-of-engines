@@ -93,6 +93,7 @@ wrong_call() {
 
 MODE=start
 SWITCHES=1
+OFF=0
 CLOSE=0
 PREPARE=0
 DISK=0
@@ -101,7 +102,7 @@ while :; do
   case "${1:-}" in
   --print | --unit) MODE="${1#--}" ;;
   --prepare) PREPARE=1 ;;
-  --switches-off) SWITCHES=0 ;;
+  --switches-off) SWITCHES=0 OFF=1 ;;
   --disk) DISK=1 ;;
   --clear-disk) CLEAR=1 ;;
   -h | --help)
@@ -410,6 +411,11 @@ if [ "$SWITCHES" = 1 ]; then
   # with --grow-context (with several users moe refuses it there) and --accuracy close.
   # Nor beside --copy-numbered, which it does not go with.
   [ "$CLOSE" = 1 ] || has --grow-context || has --copy-blocks || has --copy-rows || has --copy-numbered || more+=(--copy-blocks)
+fi
+
+# Off is off: also what a newer version puts into its profile by itself.
+if [ "$OFF" = 1 ] && ! has --ready-switches && "$moe" serve --help 2>/dev/null | grep -e --ready-switches >/dev/null; then
+  more+=(--ready-switches off)
 fi
 
 # Without a name of its own the model would be called like its directory.

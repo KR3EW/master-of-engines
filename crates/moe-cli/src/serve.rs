@@ -311,6 +311,13 @@ pub struct Args {
     /// used, and the log says so.
     #[arg(long)]
     tuned: bool,
+    /// `on`: switches that no device has measured yet, but that keep every token and need no kernel
+    /// the built-in profile does not use anyway: `--join-prompts 8` and `draft_group` = `kept`
+    /// (docs/device-profile.md). How much faster they are is calculated only, and the first of
+    /// several answers that are asked for at once begins later. Results of `--tuned` and options you name win. `off` (default): the
+    /// profile as it is.
+    #[arg(long, value_parser = ["on", "off"])]
+    pub(crate) ready_switches: Option<String>,
     /// Print the memory plan of the Vulkan backend for these settings (weights and the
     /// estimated runtime buffers, from the headers alone) as JSON and exit without loading.
     #[arg(long)]
@@ -479,7 +486,7 @@ impl Args {
         self.sharing() != Sharing::default()
     }
 
-    fn sharing(&self) -> Sharing {
+    pub(crate) fn sharing(&self) -> Sharing {
         Sharing {
             pass_rule: self.pass_rule.clone(),
             probe_widths: self.probe_widths,
@@ -773,14 +780,14 @@ fn count_places(args: &Args, backend: &mut model::BackendArgs) -> Result<(), Str
 }
 
 pub fn run(args: &Args) -> Result<String, String> {
-    let mut chosen;
-    let args = if args.tuned {
-        chosen = args.clone();
+    let mut chosen = args.clone();
+    if args.tuned {
         log(&crate::tuned::use_in(&mut chosen)?);
-        &chosen
-    } else {
-        args
-    };
+    }
+    if let Some(line) = crate::ready::use_in(&mut chosen)? {
+        log(&line);
+    }
+    let args = &chosen;
     let mut backend = args.backend.clone();
     // Tests serve with a driver that computes nothing; a released program does not look.
     #[cfg(debug_assertions)]

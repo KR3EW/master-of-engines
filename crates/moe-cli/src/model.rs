@@ -46,7 +46,8 @@ pub struct BackendArgs {
     pub device_profile: Option<String>,
     #[arg(skip)]
     pub profile: Option<crate::profile::Profile>,
-    /// The profile with the switches of `moe serve --tuned`, in place of the built-in one.
+    /// The profile with the switches of `moe serve --tuned` or `--ready-switches`, in place of the
+    /// built-in one.
     #[arg(skip)]
     pub tuned: Option<String>,
     /// Conversations written at the same time: 1, 2, 4 or 8. Each may be `--max-context`

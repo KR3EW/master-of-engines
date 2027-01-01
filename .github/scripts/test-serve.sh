@@ -36,6 +36,7 @@ for version in 0.2.0 0.2.3 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2 0.3.10; do
 if [ "\$1" = --version ]; then echo "moe $version"; else echo "CALLED \$*"; fi
 [ -z "\$SEEN" ] || echo "\${MOE_QUEUE_TIMEOUT_S-none}" >"\$SEEN"
 case "\$* $version" in "serve --help "0.[12].* | "serve --help 0.3."[01]) ;; "serve --help "*) echo "      --disk-keep-free <BYTES>" ;; esac
+case "\$* $version" in "serve --help "0.[12].* | "serve --help 0.3."[012]) ;; "serve --help "*) echo "      --ready-switches <READY_SWITCHES>" ;; esac
 EOF
   chmod +x "$at/moe"
 done
@@ -88,6 +89,10 @@ for version in 0.2.0 0.3.10; do
   call 0 --print "$M" --users 4
   options "radeon-8060s $kernels --users 4"
 done
+call 0 --switches-off --print "$M" --users 4
+options "radeon-8060s $kernels --ready-switches off --users 4"
+call 0 --switches-off --print "$M" --ready-switches on
+options "radeon-8060s $kernels --ready-switches on"
 sum() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -d ' ' -f 1; }
 [ "$(sum <"$S/radeon-8060s-all.json")" = 41c4161e82879341b1be0005ebed6099e0887351019ffef66794e31e56564768 ] &&
   [ "$(sum <"$S/radeon-8060s-all-0.2.6.json")" = a6fdf306bb00d53465ced376d81668a6d2ae4d3c7d090df82247311b62f022aa ] ||
