@@ -33,6 +33,9 @@
 - `write.fast.draft_filter` = `free` proposes drafts for requests with `top_p` below 1 without that filter, from the
   short list on the GPU. Every token is still verified with the settings of the request. Off by default, not measured
   on a device. `moe tune --sampling` measures it.
+- `write.fast.index_select` = `one` selects the positions of the attention in one kernel per layer instead of five behind a
+  barrier each: 32 steps less per pass in conversations of more than 2,048 tokens. The same bits. For contexts of up to 32,768
+  tokens without `--grow-context`. Off by default, not measured on a device.
 - `prefill.even_rows` now also goes with `--accuracy close`, with every pair of expert kernels and with every
   combination of `pdense_wide`, `attn_merged` and `gdp_fold` the profile accepts. Before, `close` refused it and the others had no
   kernels for it in the cache. Without a profile there is `--prefill-even-rows`. Off by default, the same bits, speed not measured.

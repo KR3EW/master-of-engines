@@ -113,7 +113,7 @@ fn before(
     let live = pass.rows.len() as u32;
     let mut counts = vec![0u32; src.sources];
     counts[src.src_rows] = live;
-    counts[src.src_chunks] = chunks.div_ceil(src.block_pages);
+    counts[src.src_chunks] = src.block_pages.map_or(0, |b| chunks.div_ceil(b));
     counts[src.src_pending] = if selecting > 0 { live } else { 0 };
     let most = tiles.iter().map(BTreeMap::len).max().unwrap_or(0);
     let most = most.max(coarse.iter().map(BTreeMap::len).max().unwrap_or(0));
@@ -180,7 +180,7 @@ fn sources(l: &AttnLayout, store: &KvStore, tile_cap: u32) -> AttnSources {
         src_rows: 0,
         src_pending: 1,
         src_chunks: 2,
-        block_pages: 4,
+        block_pages: Some(4),
         tile_cap,
         chunk_cap: l.max_pages,
         src_tiles: (3..3 + n).collect(),

@@ -327,6 +327,13 @@ bits.
 
 All three are off by default: they are counted in machine code, not measured.
 
+`write.fast.index_select` = `one` chooses the 2,048 best positions of a row and looks up where their
+records lie in one kernel, with one workgroup per row. Without it five kernels run one after the other, each
+behind a barrier, in all eight attention layers. It compares and counts whole numbers only, so the
+positions, and with them every bit, stay the same. It applies to contexts of up to 32,768 tokens without
+`--grow-context` and changes something once a conversation is longer than 2,048 tokens. Off by default,
+not measured; `moe tune` does not measure it, because its texts are shorter.
+
 `prefill.even_rows` puts 16 spare bytes instead of 8 between the rows of the operands that the
 products of the prompt path stage in workgroup memory. Vulkan asks for a multiple of 16 bytes there
 (VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986). No output bit depends on it. It is off by
