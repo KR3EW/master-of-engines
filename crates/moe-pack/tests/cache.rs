@@ -856,11 +856,43 @@ fn a_copy_keeps_its_cache_and_another_model_does_not() {
     assert_eq!(read, 1);
 }
 
+/// Last change of a file, its content or itself.
+fn last_change(path: &Path) -> std::time::SystemTime {
+    let meta = std::fs::metadata(path).unwrap();
+    let modified = meta.modified().unwrap();
+    #[cfg(unix)]
+    let modified = {
+        use std::os::unix::fs::MetadataExt as _;
+        let since = std::time::Duration::new(
+            meta.ctime().try_into().unwrap(),
+            meta.ctime_nsec().try_into().unwrap(),
+        );
+        modified.max(std::time::UNIX_EPOCH + since)
+    };
+    modified
+}
+
+/// Waits until a file made in `dir` is younger than `path`. Linux can give two files the same time
+/// if only milliseconds lie between them.
+fn let_time_pass(path: &Path, dir: &Path) {
+    let probe = dir.join("time");
+    loop {
+        std::fs::write(&probe, "").unwrap();
+        let made = std::fs::metadata(&probe).unwrap().created();
+        std::fs::remove_file(&probe).unwrap();
+        if made.map_or(true, |made| made > last_change(path)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Without a usable record only the time tells, and that of the last use does not count.
 #[test]
 fn without_a_record_only_a_younger_cache_is_used() {
     let (dir, checkpoint) = checkpoint(11);
     let out = TempDir::new("moe-pack-no-record").unwrap();
+    let_time_pass(&dir.join(WEIGHTS), out.path());
     let recipe = Recipe::fast_v0();
     let made = pack_checkpoint(&checkpoint, &recipe, out.path(), &options()).unwrap();
     let cache = PackCache::open(out.path(), &recipe, &made.key).unwrap();
@@ -909,6 +941,11 @@ fn without_a_record_only_a_younger_cache_is_used() {
     assert_eq!(read, 1);
     assert_eq!(std::fs::read_to_string(&record).unwrap(), good);
     assert_eq!(check(&cache, copy.path()).0.unwrap(), Sources::Recorded);
+    // The same time is not younger: nobody can tell which one was first. Last, because macOS moves
+    // the time a file was made with it.
+    std::fs::remove_file(&record).unwrap();
+    file.set_modified(last_change(&dir.join(WEIGHTS))).unwrap();
+    assert!(is_foreign(check(&cache, dir.path()).0));
 }
 
 /// Weights that change while they are packed: nobody knows what the cache holds.
