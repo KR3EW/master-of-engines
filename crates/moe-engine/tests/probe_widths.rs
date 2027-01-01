@@ -233,10 +233,15 @@ impl Played {
 }
 
 fn play(config: EngineConfig, table: [f64; 8], guests: &[Guest]) -> Played {
+    play_with(0.5, config, table, guests)
+}
+
+/// With a draft head that is off by so much.
+fn play_with(mtp_error: f32, config: EngineConfig, table: [f64; 8], guests: &[Guest]) -> Played {
     let stage = Arc::new(Stage::default());
     let log = Arc::new(Mutex::new(Vec::new()));
     let backend = Paced {
-        toy: ToyBackend::new(VOCAB, 3).with_mtp_error(0.5),
+        toy: ToyBackend::new(VOCAB, 3).with_mtp_error(mtp_error),
         table,
         stage: stage.clone(),
         read: HashMap::new(),
@@ -493,4 +498,78 @@ fn other_rules_and_long_answers_stay_as_they_are() {
     // The other way round it does.
     let asked = play(with(PassRule::Count, 0), CHEAP, &asks(Some(PassRule::Cost)));
     assert!(asked.probes()[&6].0 >= 1 && asked.passes_of(6) > 300);
+}
+
+/// Four writers with a draft each ([`EngineConfig::probe_drafts`]): the table holds eight rows for
+/// so dear that no pass has them, and the worker finds out that they are not.
+#[test]
+fn four_writers_find_out_that_drafts_pay() {
+    const EIGHT: [f64; 8] = [20.0, 22.0, 25.0, 28.8, 36.0, 36.0, 36.0, 36.0];
+    let guests = together(4, 1500);
+    let with = |probe_drafts| EngineConfig {
+        draft: Policy::OneOrTwo,
+        probe_drafts,
+        ..config(false)
+    };
+    let off = play_with(0.2, with(false), EIGHT, &guests);
+    let on = play_with(0.2, with(true), EIGHT, &guests);
+    let wide = |p: &Played| p.passes.iter().filter(|w| w.rows.len() > 4).count();
+    assert_eq!(off.stats.draft_probes, None);
+    assert!(off.stats.to_json().get("draft_probes").is_none());
+    let tried = on.stats.draft_probes.expect("switched on");
+    let shape = format!(
+        "{tried} tries, {} and {} wide, {:?} {:?}",
+        wide(&on),
+        wide(&off),
+        on.time,
+        off.time
+    );
+    assert!((1..=24).contains(&tried), "{shape}");
+    assert_eq!(on.stats.to_json()["draft_probes"], tried);
+    assert!(wide(&on) > on.passes.len() / 2, "{shape}");
+    assert!(on.time < off.time.mul_f64(0.97), "{shape}");
+    let plain = alone(&guests);
+    assert_eq!((&on.answers, &off.answers), (&plain, &plain));
+    // The other rules do not probe.
+    let count = EngineConfig {
+        pass_rule: PassRule::Count,
+        ..with(true)
+    };
+    let count = play_with(0.2, count, EIGHT, &guests);
+    assert_eq!(count.stats.draft_probes, Some(0));
+    assert_eq!(count.answers, plain);
+}
+
+/// Requests come and go: the answers stay the same, with either kind of probes or both.
+#[test]
+fn draft_probes_change_no_answer_under_a_changing_load() {
+    let mut probes = 0;
+    for seed in 0..8u32 {
+        let mut rng = moe_draft::toy::TestRng(u64::from(seed) + 77);
+        let guests: Vec<Guest> = (0..24)
+            .map(|i| {
+                let tokens = 20 + rng.below(400) as u32;
+                let mut g = guest(1000 * seed + i, tokens, rng.below(2500) as usize);
+                if rng.below(5) == 0 {
+                    g.leaves = 1 + rng.below(u64::from(tokens)) as usize;
+                }
+                g.request.draft = [None, None, Some(true), Some(false)][rng.below(4) as usize];
+                g
+            })
+            .collect();
+        let config = EngineConfig {
+            draft: Policy::OneOrTwo,
+            copy: moe_draft::CopyConfig::up_to([0, 8][(seed / 2 % 2) as usize]),
+            probe_drafts: true,
+            ..config(seed % 2 == 1)
+        };
+        let on = play_with(0.2, config, [CHEAP, DEAR][(seed / 4) as usize], &guests);
+        for ((got, all), g) in on.answers.iter().zip(alone(&guests)).zip(&guests) {
+            let whole = g.leaves == usize::MAX;
+            assert!(all.starts_with(got) && (!whole || got.len() == all.len()));
+        }
+        assert!(on.passes.iter().all(|p| p.rows.len() <= 8));
+        probes += on.stats.draft_probes.expect("switched on");
+    }
+    assert!(probes > 8, "{probes}");
 }

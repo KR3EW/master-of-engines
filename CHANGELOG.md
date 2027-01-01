@@ -39,6 +39,11 @@
 - `write.fast.weight_loads` = `stream` loads the weights of the write path past the last cache of the GPU, so that they do not push
   out what is needed again. The same bits. Off by default, speed not measured; with eight rows it may be slower. The kernels
   of `mul_add`, which `scripts/serve.sh` turns on, have no such form yet. `moe tune` measures it.
+- `moe serve --pass-rule cost --probe-drafts` finds out while two to four people write whether drafts pay. Until now a starting
+  estimate that was too high for eight rows could keep drafts out until the restart, and one user could fall behind while the
+  others drafted. In replays of recorded drafts with assumed times it drafts where that is faster and stops where it is not. Off
+  by default, not measured on a device. `/v1/moe/stats` counts the tries under `draft_probes`. See
+  [several users](docs/several-users.md#finding-out-whether-drafts-pay).
 - `moe serve --separate-keys` reuses what was read before only for requests with the same `prompt_cache_key` (or `user`). Without
   it whoever may use the server can find out by guessing how another conversation begins: `cached_tokens` and the time tell how
   far a guess was right. No text of others is given out either way. Off by default.

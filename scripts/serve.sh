@@ -327,7 +327,7 @@ if is --accuracy=close; then CLOSE=1; fi
 
 # moe refuses these as well, but the second only after minutes of loading, and a service all of them
 # only when it is started.
-for name in --users --accuracy --tuned --grow-context --pass-rule --pass-users --draft-users --join-prompts --copy-rows --copy-blocks --probe-widths --disk-dir --disk-bytes --disk-bytes-per-day --disk-keep; do
+for name in --users --accuracy --tuned --grow-context --pass-rule --pass-users --draft-users --join-prompts --copy-rows --copy-blocks --probe-widths --probe-drafts --disk-dir --disk-bytes --disk-bytes-per-day --disk-keep; do
   case "$given" in *" $name "*" $name "* | *" $name $name "*) wrong_call "$name is there twice" ;; esac
 done
 if { has --pass-users || has --draft-users; } && { is --pass-rule=cost || is --pass-rule=count; }; then
@@ -341,11 +341,13 @@ if has --copy-numbered && has --copy-blocks; then
 fi
 # Without a rule in the call it is cost from below. With --switches-off it is not, and with --tuned
 # only moe knows.
-if has --probe-widths && ! is --pass-rule=cost; then
-  if has --pass-rule || has --pass-users || has --draft-users || { [ "$SWITCHES" = 0 ] && ! has --tuned; }; then
-    wrong_call "--probe-widths belongs to --pass-rule cost"
+for name in --probe-widths --probe-drafts; do
+  if has "$name" && ! is --pass-rule=cost; then
+    if has --pass-rule || has --pass-users || has --draft-users || { [ "$SWITCHES" = 0 ] && ! has --tuned; }; then
+      wrong_call "$name belongs to --pass-rule cost"
+    fi
   fi
-fi
+done
 # A version does not start with a switch it does not know, so each has a file of its own. The one of
 # 0.2.5 never changes: a service that serve.sh --unit wrote for 0.2.5 names it.
 switches=""
@@ -373,6 +375,12 @@ case "$version" in
 "moe 0.1."* | "moe 0.2."* | "moe 0.3.0")
   ! has --probe-widths ||
     echo "note     --probe-widths is there from moe 0.3.1 on, and $version does not start with it" >&2
+  ;;
+esac
+case "$version" in
+"moe 0.1."* | "moe 0.2."* | "moe 0.3.0" | "moe 0.3.1")
+  ! has --probe-drafts ||
+    echo "note     --probe-drafts is newer than moe 0.3.1, and $version may not start with it" >&2
   ;;
 esac
 if [ "$SWITCHES" = 1 ]; then

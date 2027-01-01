@@ -42,6 +42,7 @@ struct Timed {
     seen: (usize, usize, usize),
     /// Rows and drafted rows of each pass.
     passes: Vec<(usize, usize)>,
+    spell: Spell,
 }
 
 impl RowModel for Timed {
@@ -58,7 +59,9 @@ impl RowModel for Timed {
         _: &dyn TokenPicker,
         picked: &mut Vec<Token>,
     ) -> Result<(), String> {
-        self.clock.pass(self.pass[rows.len() - 1]);
+        let slow = rows.len() > 4 && self.spell.0.contains(&self.passes.len());
+        let times = if slow { self.spell.1 } else { 1.0 };
+        self.clock.pass(self.pass[rows.len() - 1] * times);
         self.seen.0 += rows.len();
         let drafted = rows.iter().filter(|r| r.parent.is_some()).count();
         self.seen.1 += drafted;
@@ -136,6 +139,7 @@ fn write(
         rows: Vec::new(),
         seen: (0, 0, 0),
         passes: Vec::new(),
+        spell: NEVER,
     };
     let cfg = DriverConfig {
         policy: if by_cost {
@@ -262,6 +266,7 @@ fn a_pass_that_tries_a_width_has_no_drafts_and_does_not_blame_them() {
         rows: Vec::new(),
         seen: (0, 0, 0),
         passes: Vec::new(),
+        spell: NEVER,
     };
     let cfg = DriverConfig {
         policy: Policy::OneOrTwo,
@@ -305,4 +310,194 @@ fn a_pass_that_tries_a_width_has_no_drafts_and_does_not_blame_them() {
         let text = driver.generated(c as u64).unwrap();
         assert!(text.len() == 400 && text.iter().zip(&s.0[1..]).all(|(a, b)| *a == b.0));
     }
+}
+
+/// Milliseconds of a pass by rows as a starting table has them: five and more rows cost far more
+/// than four.
+const TABLE: [f64; 8] = [18.8, 20.7, 23.5, 27.1, 41.4, 43.2, 45.1, 50.6];
+/// A device on which eight rows take less, and one on which they take more.
+const CHEAP: [f64; 8] = [18.5, 20.1, 23.3, 27.8, 31.4, 34.9, 38.5, 42.0];
+const DEAR: [f64; 8] = [18.5, 20.1, 23.3, 27.8, 53.0, 53.0, 53.0, 53.0];
+
+/// Passes that take so many times as long if they have more than four rows.
+type Spell = (std::ops::Range<usize>, f64);
+
+struct Beside {
+    driver: Driver<Timed, NoisePicker>,
+    /// Tokens per second until the first one ended.
+    rate: f64,
+    /// The same of the slowest one.
+    least: f64,
+    texts: Vec<Vec<Token>>,
+}
+
+/// Writes with drafts by cost from [`TABLE`] on a device whose passes take `pass` milliseconds.
+fn beside(scripts: &[Script], pass: [f64; 8], probes: bool, each: u64, spell: Spell) -> Beside {
+    let users = scripts.len();
+    let clock = Arc::new(Hand::default());
+    let model = Timed {
+        scripts: scripts.to_vec(),
+        pass: pass.to_vec(),
+        steps: at_once,
+        clock: Arc::clone(&clock),
+        rows: Vec::new(),
+        seen: (0, 0, 0),
+        passes: Vec::new(),
+        spell,
+    };
+    let cfg = DriverConfig {
+        policy: Policy::OneOrTwo,
+        max_rows_per_pass: 8,
+        measure_pass_time: true,
+        by_cost: true,
+        ..DriverConfig::default()
+    };
+    let picker = NoisePicker {
+        seed: 1,
+        temperature: 0.0,
+    };
+    let mut driver = Driver::new(model, picker, cfg);
+    driver.set_clock(clock.clone());
+    let gate = driver.gate_mut();
+    gate.set_cost_profile(CostProfile::new(TABLE.map(|ms| ms * 1e-3).to_vec()));
+    gate.set_draft_probes(probes);
+    gate.set_step_cost(0, at_once(users) * 1e-3 / users as f64);
+    for (c, s) in scripts.iter().enumerate() {
+        let stop = StopRules::max_new_tokens(each);
+        driver.start(c as u64, &[s.0[0].0], stop).unwrap();
+    }
+    let mut tokens = 0;
+    while driver.active() == users {
+        tokens += driver.step().unwrap().tokens.len();
+    }
+    let seconds = clock.seconds();
+    let written = (0..users).map(|c| driver.generated(c as u64).unwrap().len());
+    let least = written.min().unwrap() as f64 / seconds;
+    driver.run().unwrap();
+    let text = |c| driver.generated(c as u64).unwrap().to_vec();
+    let texts = (0..users).map(text).collect();
+    Beside {
+        driver,
+        rate: tokens as f64 / seconds,
+        least,
+        texts,
+    }
+}
+
+const NEVER: Spell = (0..0, 1.0);
+
+fn drafted(passes: &[(usize, usize)]) -> usize {
+    passes.iter().filter(|p| p.1 > 0).count()
+}
+
+/// The table holds eight rows for so dear that no pass has them, so their time is never
+/// corrected. With probes it is, and the drafts come.
+#[test]
+fn a_table_that_is_too_dear_does_not_keep_drafts_out() {
+    for users in [3, 4] {
+        let scripts: Vec<_> = (0..users).map(|c| script(c + 1, 0.9)).collect();
+        let off = beside(&scripts, CHEAP, false, 2000, NEVER);
+        let on = beside(&scripts, CHEAP, true, 2000, NEVER);
+        let wide = |b: &Beside| b.driver.model().passes.iter().filter(|p| p.0 > 4).count();
+        assert!(wide(&off) * 10 < wide(&on), "{} {}", wide(&off), wide(&on));
+        assert_eq!(off.driver.stats().draft_probes, 0);
+        let tried = on.driver.stats().draft_probes;
+        assert!((1..=8).contains(&tried), "{users}: {tried}");
+        assert!(
+            on.rate > 1.03 * off.rate,
+            "{users}: {} {}",
+            on.rate,
+            off.rate
+        );
+        assert_eq!(on.texts, off.texts);
+    }
+}
+
+/// Where the table is right, or drafts are wrong most of the time, a few tries are all there is,
+/// and they cost next to nothing.
+#[test]
+fn draft_probes_give_up_where_drafts_do_not_pay() {
+    for (pass, sure) in [(DEAR, 0.9), (CHEAP, 0.3)] {
+        for users in [3, 4] {
+            let scripts: Vec<_> = (0..users).map(|c| script(c + 1, sure)).collect();
+            let on = beside(&scripts, pass, true, 3000, NEVER);
+            let plain = users as f64 / pass[users as usize - 1] * 1e3;
+            let tried = on.driver.stats().draft_probes;
+            let passes = on.driver.stats().passes;
+            let shape = format!(
+                "{users} users, {sure}: {tried} of {passes}, {}",
+                on.rate / plain
+            );
+            assert!(tried <= 8 + passes / 256, "{shape}");
+            assert!(on.rate > 0.99 * plain, "{shape}");
+            assert!(on.least > 0.98 * plain / users as f64, "{shape}");
+        }
+    }
+}
+
+/// A slow spell of the machine makes wide passes look dear. A later try finds out that it is over.
+#[test]
+fn drafts_come_back_after_a_slow_spell() {
+    let scripts: Vec<_> = (0..4).map(|c| script(c + 1, 0.9)).collect();
+    let on = beside(&scripts, CHEAP, true, 4000, (0..200, 1.8));
+    let passes = &on.driver.model().passes;
+    assert!(drafted(&passes[..200]) < 60, "{}", drafted(&passes[..200]));
+    let late = &passes[700..1500];
+    assert!(drafted(late) > 600, "{} of 800", drafted(late));
+}
+
+/// A pass that takes many times what the table says counts as a hiccup, not as its time. If all
+/// passes of a row count do, the tries of it end all the same.
+#[test]
+fn a_row_count_that_never_gets_a_time_is_given_up() {
+    let mut pass = CHEAP;
+    pass[4..].fill(260.0);
+    let scripts: Vec<_> = (0..4).map(|c| script(c + 1, 0.8)).collect();
+    let on = beside(&scripts, pass, true, 2000, NEVER);
+    let (tried, passes) = (on.driver.stats().draft_probes, on.driver.stats().passes);
+    // Four for each of four row counts, and later a few more, ever further apart.
+    assert!((1..=16 + 4 * 3).contains(&tried), "{tried} of {passes}");
+    let late = &on.driver.model().passes[1000..];
+    assert!(drafted(late) < 12, "{} of {}", drafted(late), late.len());
+}
+
+/// Two whose drafts are nearly always right write beside one whose drafts are not: alone they
+/// would take all the gain, and each of their rows makes the pass of the third longer.
+#[test]
+fn nobody_is_left_behind_for_the_drafts_of_others() {
+    let sure = [0.95, 0.95, 0.2];
+    let scripts: Vec<_> = (1..).zip(sure).map(|(c, p)| script(c, p)).collect();
+    let on = beside(&scripts, DEAR, true, 2000, NEVER);
+    let off = beside(&scripts, DEAR, false, 2000, NEVER);
+    let plain = 1e3 / DEAR[2];
+    let shape = format!("{} {} {plain}", on.least, off.least);
+    assert!(
+        off.least < 0.95 * plain,
+        "the rule without probes does: {shape}"
+    );
+    assert!(on.least > 0.97 * plain, "{shape}");
+    assert_eq!(on.texts, off.texts);
+}
+
+/// A caller that has no time for a try now ([`Driver::hold_draft_probes`]) gets none.
+#[test]
+fn held_probes_try_nothing() {
+    let scripts: Vec<_> = (0..4).map(|c| script(c + 1, 0.8)).collect();
+    let mut on = beside(&scripts, CHEAP, true, 1, NEVER);
+    on.driver.hold_draft_probes(true);
+    for (c, s) in (10..).zip(&scripts) {
+        let id = c as u64 - 10;
+        on.driver.remove(id);
+        let stop = StopRules::max_new_tokens(600);
+        on.driver.start(id, &[s.0[0].0], stop).unwrap();
+    }
+    for _ in 0..200 {
+        on.driver.step().unwrap();
+    }
+    assert_eq!(on.driver.stats().draft_probes, 0);
+    on.driver.hold_draft_probes(false);
+    for _ in 0..20 {
+        on.driver.step().unwrap();
+    }
+    assert!(on.driver.stats().draft_probes > 0);
 }

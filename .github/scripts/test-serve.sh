@@ -401,6 +401,17 @@ call 0 --help
 grep -qF -- "--probe-widths" <<<"$out" || fail "the help does not name --probe-widths"
 passed "--probe-widths is off, goes with --pass-rule cost only, and older versions are named"
 
+# --probe-drafts the same, but 0.3.1 does not have it either.
+since="--probe-drafts is newer than moe 0.3.1"
+call 0 --print "$M" --users 4 --probe-drafts
+options "$all --pass-rule cost --join-prompts 8 --copy-blocks --users 4 --probe-drafts"
+grep -qF -- "$since" <<<"$err" || fail "nobody says that 0.3.1 does not know --probe-drafts: $err"
+call 2 --switches-off --print "$M" --probe-drafts
+grep -qF -- "--probe-drafts belongs to --pass-rule cost" <<<"$err" || fail "not the reason: $err"
+refused "--probe-drafts belongs to --pass-rule cost" "$M" --users 4 --probe-drafts --pass-rule count
+refused "--probe-drafts is there twice" "$M" --probe-drafts --users 4 --probe-drafts
+passed "--probe-drafts goes with --pass-rule cost only, and older versions are named"
+
 # --disk keeps conversations on disk with limits that fit the disk. How much is free there says a
 # stand-in, and so does the kind of the file system, where one is asked for.
 mkdir "$W/bin"
