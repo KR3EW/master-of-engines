@@ -1,6 +1,6 @@
 //! The selection in one kernel (`write.fast.index_select`): the positions, the addresses and every
 //! bit of the output are those of the separate kernels, at every row stage, with ties at the
-//! threshold, and for rows that select nothing.
+//! threshold, and for rows that select nothing. Nothing is written behind the last place of a row.
 
 mod common;
 
@@ -28,7 +28,8 @@ fn fast(one: bool) -> FastChoice {
     FastChoice::from_names(&names).unwrap()
 }
 
-/// Keys of the indexer with many equal scores: all alike, or every third one the same.
+/// Keys of the indexer with many equal scores: all zero, two of three the same, or all the same and
+/// so large that their score is above or below that of the rows being written.
 fn keys(n: usize, kind: u32) -> Vec<f32> {
     let mut k = random_vec(n * 128, 0.05, 3);
     let same: Vec<f32> = k[..128].to_vec();
@@ -36,6 +37,10 @@ fn keys(n: usize, kind: u32) -> Vec<f32> {
         match kind {
             0 => row.fill(0.0),
             1 if i % 3 != 0 => row.copy_from_slice(&same),
+            3 | 4 => {
+                let by = if kind == 3 { 40.0 } else { -40.0 };
+                row.iter_mut().zip(&same).for_each(|(k, s)| *k = by * s);
+            }
             _ => {}
         }
     }
@@ -67,7 +72,7 @@ fn one_kernel_selects_as_four_do() {
         .unwrap();
     let x = gpu.create_buffer(8 * 3072 * 4).unwrap();
     let y = gpu.create_buffer(8 * 3072 * 4).unwrap();
-    let (mut compared, mut tied) = (0, 0);
+    let (mut compared, mut tied, mut full) = (0, 0, 0);
     // Rows that select nothing, a pass in which the second row is the first to select, and longer
     // ones up to a context whose end is no whole number of loads.
     for (n, stage, live, kind) in [
@@ -75,6 +80,8 @@ fn one_kernel_selects_as_four_do() {
         (2047, 4, 4, 0),
         (2047, 2, 2, 2),
         (2600, 1, 1, 1),
+        (2600, 4, 4, 3),
+        (2600, 4, 4, 4),
         (4099, 3, 3, 1),
         (5003, 2, 2, 2),
         (6001, 8, 6, 1),
@@ -155,6 +162,36 @@ fn one_kernel_selects_as_four_do() {
             assert!(out.iter().any(|b| *b != 0));
             let starts = op.dispatches();
             seen.push((chosen, out, starts));
+            // Once more without the last row: a position too many behind those of the row in front
+            // would be in its place, where it stands until the next pass and nobody else writes.
+            let rest = live - 1;
+            let context = n as u32 + live;
+            if rest > 0 && context > s.topk + 1 {
+                let before = op.read_selection(&gpu, rest, context).unwrap();
+                let store = &mut store;
+                let mode = RunMode::Measured;
+                op.run(
+                    &mut gpu,
+                    &mut kernels,
+                    &arena,
+                    store,
+                    &rows[..rest as usize],
+                    mode,
+                )
+                .unwrap();
+                let after = op.read_selection(&gpu, rest, context).unwrap();
+                assert_eq!(before, after, "{n} {one}: behind the last row");
+                let scores = op.read_scores(&gpu, rest - 1, context - 1).unwrap();
+                let got = op.read_selection(&gpu, rest - 1, context - 1).unwrap();
+                let least = got.iter().map(|p| scores[*p as usize]);
+                let least = least.fold(f32::INFINITY, f32::min);
+                // The first equal one that had no place, and nothing higher behind it that would
+                // be written over it.
+                let out = (0..context - 1)
+                    .find(|p| scores[*p as usize] == least && got.binary_search(p).is_err());
+                let hides = |p: u32| scores[p as usize..].iter().any(|x| *x > least);
+                full += usize::from(out.is_some_and(|p| !hides(p)));
+            }
             op.free(&mut gpu);
             store.free(&mut gpu);
         }
@@ -164,5 +201,12 @@ fn one_kernel_selects_as_four_do() {
         assert_eq!(seen[0].2 - seen[1].2, 4, "{n}: dispatches");
     }
     assert!(compared > 20 && tied > 10, "{compared} {tied}");
-    println!("index_select: {compared} selections, {tied} with ties at the threshold");
+    // Either sign of the keys gives one kernel and the separate ones such a pass.
+    assert!(
+        full >= 2,
+        "{full} passes whose last place goes to one of several equal scores"
+    );
+    println!(
+        "index_select: {compared} selections, {tied} with ties at the threshold, {full} at the last place"
+    );
 }
