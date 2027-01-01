@@ -67,8 +67,8 @@ this row: over the whole round, from sending to the end, it was 8 % ahead of MoE
 Loom was measured with up to four users.
 
 The two rows "after 18k tokens" ask for prose or for code at the end of a long prompt, and the answers were cut at 600 tokens. **What was
-measured there is reasoning, not prose or code:** with every engine that reports it, 599 of the 600 tokens. Until January 1, 2027 these rows
-were called "writing prose" and "writing code". All engines had the same task, so the comparison holds, but it does not say how fast any of
+measured there is reasoning, not prose or code:** 599 of the 600 tokens with MoE, Crucible, Gufo and libosmos, and 534 with faf, which ends the
+reasoning itself (‡). Loom and Super Roc do not report it. Until January 1, 2027 these rows were called "writing prose" and "writing code". All engines had the same task, so the comparison holds, but it does not say how fast any of
 them writes the code itself. The next one will have tasks for that.
 
 ## Newer versions: calculated, not measured
