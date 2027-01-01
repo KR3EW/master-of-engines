@@ -856,6 +856,7 @@ name = "moe-vk"
 version = "0.3.2"
 dependencies = [
  "ash",
+ "libc",
  "moe-core",
  "moe-format",
  "moe-image",

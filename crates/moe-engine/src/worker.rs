@@ -715,6 +715,13 @@ fn audit_failure(e: impl std::fmt::Display) {
     if auditing() && !no_room(&e.to_string()) {
         use std::io::Write;
         let _ = writeln!(std::io::stderr(), "safety stop: backend: {e}");
+        // Not in an orderly way: the driver would clean up what its threads may still use.
+        #[cfg(unix)]
+        // SAFETY: takes a number and does not return.
+        unsafe {
+            libc::_exit(3)
+        }
+        #[cfg(not(unix))]
         std::process::exit(3);
     }
 }
@@ -5932,4 +5939,39 @@ pub(crate) fn run<B: Backend>(
     worker.abort_all("the engine was shut down");
     worker.save_the_rest(&rx);
     worker.publish();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_safety_stop_runs_nothing_of_the_libraries() {
+        // The driver cleans up at the exit of a process, while its threads may still translate
+        // kernels. Here that ends the process with another code.
+        extern "C" fn library() {
+            // SAFETY: ends the process at once.
+            unsafe { libc::_exit(99) }
+        }
+        if std::env::var_os("MOE_TEST_BACKEND_STOP").is_some() {
+            // SAFETY: a function without arguments that lives as long as the process.
+            assert_eq!(unsafe { libc::atexit(library) }, 0);
+            enable_audit();
+            audit_failure("because");
+            unreachable!("it goes on");
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worker::tests::a_safety_stop_runs_nothing_of_the_libraries",
+                "--nocapture",
+            ])
+            .env("MOE_TEST_BACKEND_STOP", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("safety stop: backend: because"), "{said}");
+        assert_eq!(output.status.code(), Some(3), "{said}");
+    }
 }

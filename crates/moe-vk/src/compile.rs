@@ -254,7 +254,7 @@ impl Compiler {
         let name = format!("{hash:016x}{suffix}");
         if !entries.contains_key(&name) && crate::audit::active() {
             eprintln!("kernel compile: unplanned replay module: {name}; offline compiler disabled");
-            std::process::exit(2);
+            crate::audit::leave(2);
         }
         Some(
             entries
