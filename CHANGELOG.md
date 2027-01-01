@@ -36,8 +36,9 @@
 - `prefill.even_rows` now also goes with `--accuracy close`, with every pair of expert kernels and with every
   combination of `pdense_wide`, `attn_merged` and `gdp_fold` the profile accepts. Before, `close` refused it and the others had no
   kernels for it in the cache. Without a profile there is `--prefill-even-rows`. Off by default, the same bits, speed not measured.
-- `write.fast.weight_loads` = `stream` loads the weights of the write path past the last cache of the GPU, so that they do not push
-  out what is needed again. The same bits. Off by default, speed not measured; with eight rows it may be slower. The kernels
+- `write.fast.weight_loads` = `stream` marks the loads of the weights of the write path as not needed again soon. Mesa 26.3.2 and
+  26.3.3 then keep them from staying in the inner caches of the GPU, but not in its memory-side cache of 32 MB; that takes a later
+  Mesa. The same bits. Off by default, speed not measured; with eight rows it may be slower. The kernels
   of `mul_add`, which `scripts/serve.sh` turns on, have no such form yet. `moe tune` measures it.
 - `moe serve --separate-keys` reuses what was read before only for requests with the same `prompt_cache_key` (or `user`). Without
   it whoever may use the server can find out by guessing how another conversation begins: `cached_tokens` and the time tell how

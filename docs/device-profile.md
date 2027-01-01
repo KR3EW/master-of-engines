@@ -138,9 +138,13 @@ Three more switches with the same output either way; the preset has the second:
   of waiting for each row, in the products with 5 and 6 bits of the shared experts, the dense layers and the
   attention in passes of three rows. The other kernels already load early enough, those of `mul_add` too. The bits
   are the same.
-- `write.fast.weight_loads` = `stream` tells the GPU not to keep the weights in its caches when a pass has read them,
-  so that activations and tables stay there longer. The driver (Mesa 26.3.2) sets a bit for it in the load instructions of
-  the products, the experts, the output matrix and the draft head. Nothing else changes and the bits are the same.
+- `write.fast.weight_loads` = `stream` tells the driver that the weights a pass loads are not needed again soon. What
+  becomes of it depends on the driver. Mesa 26.3.2, which the profile asks for, and 26.3.3 pass it on to the two inner
+  caches of the GPU only (GL1 and L2); in the 32 MB memory-side cache the weights can still take the place of other data.
+  Mesa's development branch includes that cache since December 2026; no release did when this was written. So a
+  measurement with 26.3.2 says something about the inner caches and nothing about the large one. The hint stands in the
+  load instructions of the products, the experts, the output matrix and the draft head. Nothing else changes and the
+  bits are the same.
   It can also be slower, where a pass reads the same weights in more than one step. The kernels in this form are those of
   the preset with `--accuracy fast` and the screened head. With other weights, or with switches that change a product, such
   as `mul_add`, the kernels that have no such form run as they are; `kernels.weight_loads_not_streamed` in the memory plan
