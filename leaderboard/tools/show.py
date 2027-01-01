@@ -172,7 +172,7 @@ def newer_section(comparison):
         '<h2 id="newer">Where every engine stands today</h2>',
         '<div class="opening"><p><strong>Calculated, not measured.</strong> A full dot is what we measured on December 23. The ring is what the '
         "newest version may reach. MoE should edit files 16 to 51 % faster than the version we measured and serve eight people 38 to 46 % "
-        "faster.</p><p>MoE is not the fastest engine: for prose and code most of the others are ahead. We have no machine to check it at the "
+        "faster. Of 54 such calculations, the device later gave 77 % of the gain in the median.</p><p>MoE is not the fastest engine: for prose and code most of the others are ahead. We have no machine to check it at the "
         'moment. <a href="#newer-versions">Where each gain comes from</a></p></div>',
         '<div class="moves">',
     ]

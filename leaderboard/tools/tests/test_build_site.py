@@ -1114,8 +1114,8 @@ class Show(Charts):
 
     def test_newer_versions_start_from_a_measured_value(self):
         self.refused("docs/comparison.md", "| 67.8 | **71.4** | 63.5 ‡ | 67.1 | 61.4 |", "| 67.8 | **71.4** | 63.5 ‡ | 67.1 | – |", "no measured one")
-        self.refused("docs/comparison.md", "| 73 | 76 to 81 |", "| 73 | 81 to 76 |", "runs backwards")
-        self.refused("docs/comparison.md", "| 73 | 76 to 81 |", "| 73 | much |", "is no value")
+        self.refused("docs/comparison.md", "| 73 | 81 to 84 |", "| 73 | 84 to 81 |", "runs backwards")
+        self.refused("docs/comparison.md", "| 73 | 81 to 84 |", "| 73 | much |", "is no value")
 
     def test_the_feel_has_the_rates_of_the_forecast(self):
         feel = self.data()["feel"]

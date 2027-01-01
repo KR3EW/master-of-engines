@@ -90,9 +90,11 @@ If you need many models, other graphics cards or Windows today, another engine w
 
 ## How fast is it?
 
-**Calculated, not measured:** this is where the newest version of every engine should stand today. Against the MoE we measured on
-December 23, 0.3.1 should write about 8 % faster, edit files 16 to 51 %, and serve eight people 38 to 46 % faster. It is still not the
-fastest engine: the others gained too, and for prose and code most of them are ahead.
+**Calculated, not measured:** this is where the newest version of every engine should stand today. Against the MoE we
+measured on December 23, 0.3.1 should write about 8 % faster, edit files 16 to 51 %, and serve eight people 38 to 46 %
+faster. Earlier calculations of ours were often too friendly: the device gave 77 % of the calculated gain (median of 54), so
+rather expect less. MoE is still not the fastest engine: the others gained too, and for prose and code most of them are
+ahead.
 [Watch the engines race in real time](https://kr3ew.github.io/master-of-engines/#race) on the project page.
 
 <picture>
@@ -107,13 +109,13 @@ fastest engine: the others gained too, and for prose and code most of them are a
 
 | | MoE 0.3.1 | Crucible 0.63.0 | faf 3.0.0 | Loom 0.3.0 | Gufo 0.46.0 | libosmos 0.39.3 |
 |---|---:|---:|---:|---:|---:|---:|
-| Writing prose after 18k tokens | 73 | 76 to 81 | 83 | 67.1 | 84 | 63 |
-| Writing code after 18k tokens | 79 | 101 to 107 | 90 | 77.4 | 95 | 67 |
+| Writing prose after 18k tokens | 73 | 81 to 84 | 80 to 83 | 67.1 | 84 | 63 |
+| Writing code after 18k tokens | 79 | 90 to 94 | 86 to 90 | 77.4 | 95 | 67 |
 | Editing a file | 147 to 191 | 107.0 § | 128.7 § | 159.8 | 141.9 § | 76.5 § |
 | Reading 8k tokens | 1,710 to 1,860 | 2,260 to 2,290 | 1,630 § | 2,388 | 2,140 | 1,763 § |
-| Reading 18k tokens | 1,660 | 2,450 to 2,490 | 2,230 | 2,396 | 2,200 | 1,780 § |
-| 4 users, together | 143 to 146 | up to 199 | 180 | 163.6 | 108.4 § | 112 to 128 |
-| 8 users, together | 169 to 178 | up to 232 | 182 | – | 135.6 § | 125 to 144 |
+| Reading 18k tokens | 1,660 | 2,450 to 2,490 | 2,230 | 2,396 | 2,120 to 2,180 | 1,780 § |
+| 4 users, together | 143 to 146 | 187 to 188 | 180 | 163.6 | 108.4 § | 112 to 128 |
+| 8 users, together | 169 to 178 | 225 to 226 | 195 | – | 135.6 § | 125 to 144 |
 
 Tokens per second, higher is better. With a range for MoE, the upper value needs switches that can change single tokens. § An older version, as
 measured on December 23: nobody reported a gain we can use for this task, so the newest one is probably faster. “–” means never measured.
