@@ -32,7 +32,9 @@ WHAT IS MEASURED (per request, monotonic clock, one time stamp per stream chunk)
   ttft_ms            request sent -> first generated token (reasoning or content)
   ttft_reasoning_ms  ... -> first reasoning token;  ttft_content_ms: ... -> first content token
   decode_tok_s       (completion tokens - 1) / (first token -> last token); reasoning counts
-  reasoning_tok_s, answer_tok_s   the same for each of the two phases on its own
+  reasoning_tok_s, answer_tok_s   the same for each of the two phases on its own. In the
+                     write-* scenarios answer_tok_s is the value that counts: only the visible
+                     answer, from its first to its last token, over three tasks
   origin_*_tokens    tokens accepted from the draft head (mtp), copied from the context
                      (lookup), and generated without a draft (normal); from the engine's
                      counters. An endpoint without them is `not-reported`, never zero
@@ -68,12 +70,22 @@ RULES
   marked `short-window`. Tasks that copy stay out of the mean of the writing tasks.
   The first failed run stops the session.
 
+VISIBLE ANSWERS (write-prose, write-code, and both behind the 18k-token system text)
+  The other tasks stop while most models still reason. These leave room for the answer, and a
+  run counts only if all three answers are complete and have at least 400 tokens. Otherwise it
+  is kept with the reason and the session goes on: answer-cut-off, answer-too-short, no-answer,
+  reasoning-near-limit (the engine may have ended it), reasoning-in-answer, answer-in-pieces,
+  answer-not-countable, no-usage. If the endpoint does not say how many tokens were reasoning,
+  the tool sends it the visible text once more, outside the timed window, and reads the prompt
+  tokens: `answer-recounted`.
+
 SCENARIO SETS (--scenarios takes sets and ids, comma-separated; see `moe-bench list`)
   quick        short check of all kinds
   leaderboard  everything the result format 0.4 knows
   everyday     agent-style: tasks behind an 18k-token system text, copying, follow-ups, abort
   acceptance   the three tasks prose, code, extract (for comparing two engines)
   parallel     2, 4, 8 and 16 simultaneous conversations
+  writing      visible prose and code, after a short prompt and behind the system text
   all          everything
 
 FILES (written to --out-dir; only file names are printed, never directories)
@@ -818,7 +830,10 @@ fn detail_lines(result: &ScenarioResult, suite: &Suite) -> Vec<String> {
             .get(name)
             .map_or("no rate".to_owned(), |s| format!("{:.2} tok/s", s.median))
     };
-    if matches!(result.def.kind, Kind::Decode | Kind::Agent | Kind::Parallel) {
+    if matches!(
+        result.def.kind,
+        Kind::Decode | Kind::Agent | Kind::Parallel | Kind::Write
+    ) {
         lines.push(result.origin().map_or(
             "tokens: origin not reported by the endpoint".to_owned(),
             |o| {
@@ -829,7 +844,7 @@ fn detail_lines(result: &ScenarioResult, suite: &Suite) -> Vec<String> {
             },
         ));
     }
-    if matches!(result.def.kind, Kind::Decode | Kind::Agent) {
+    if matches!(result.def.kind, Kind::Decode | Kind::Agent | Kind::Write) {
         lines.push(
             match (
                 result.token_sum("reasoning_tokens"),
@@ -866,6 +881,13 @@ fn detail_lines(result: &ScenarioResult, suite: &Suite) -> Vec<String> {
                 _ => "prompt: reused tokens not reported by the endpoint".to_owned(),
             },
         );
+    }
+    for run in &result.failed {
+        lines.push(format!(
+            "not counted: {} ({})",
+            run.outcome,
+            run.flags.join(", ")
+        ));
     }
     if result.def.kind == Kind::Parallel
         && let Some(window) = summaries.get("all_writing_s")
@@ -918,6 +940,8 @@ fn run(args: &RunArgs) -> Result<(), Error> {
                 foreign_tokens: 0,
             }),
             lookup: Some(true),
+            // More than any scenario asks for that wants the answer to go on to its limit.
+            answer_tokens: Some(2100),
             ..ToyConfig::default()
         };
         Some(ToyServer::start(config, 0).map_err(io_error("toy server"))?)
@@ -1190,8 +1214,14 @@ fn comparison(
             }));
         }
         for metric in metrics {
-            let cell = |summary: Option<&moe_bench::stats::Summary>| {
-                summary.map_or("no counted run".to_owned(), |s| {
+            let cell = |summary: Option<&moe_bench::stats::Summary>, result: &ScenarioResult| {
+                let none = || {
+                    result.failed.first().map_or_else(
+                        || "no counted run".to_owned(),
+                        |run| format!("none: {}", run.outcome),
+                    )
+                };
+                summary.map_or_else(none, |s| {
                     format!(
                         "{:.2} ({:.2} .. {:.2}){}",
                         s.median,
@@ -1231,8 +1261,8 @@ fn comparison(
                 "{:<18} {:<26} {:>32} {:>32} {:>7}  {}",
                 series_label(result_a),
                 format!("{metric} [{}]", unit_of(metric)),
-                cell(one),
-                cell(two),
+                cell(one, result_a),
+                cell(two, result_b),
                 ratio.map_or("-".to_owned(), |r| format!("{r:.3}")),
                 if not_visible {
                     "- (token-not-visible)"
@@ -1593,6 +1623,46 @@ mod tests {
         }
         assert!(table.contains("left is better in 1 of 1 scenarios"));
         assert!(!table.contains("token-not-visible"), "{table}");
+    }
+
+    #[test]
+    fn an_answer_that_does_not_count_gives_no_winner_and_says_why() {
+        let suite = Suite::builtin().expect("suite");
+        let result = |ok: bool| {
+            let run = moe_bench::runner::RunRecord {
+                ok,
+                outcome: if ok { "complete" } else { "answer-too-short" }.into(),
+                metrics: [("answer_tok_s".to_owned(), 80.0)].into(),
+                flags: vec![],
+                written: vec![],
+            };
+            let (runs, failed) = if ok {
+                (vec![run], vec![])
+            } else {
+                (vec![], vec![run])
+            };
+            ScenarioResult {
+                def: suite.select("write-code").expect("scenario").remove(0),
+                lang: Lang::En,
+                warmup: vec![],
+                runs,
+                failed,
+            }
+        };
+        let (table, rows) = comparison(&[result(true)], &[result(false)], &suite, "left", "right");
+        assert!(table.contains("none: answer-too-short"), "{table}");
+        assert_eq!(row(&rows, "answer_tok_s")["better"], "-");
+        assert!(
+            table.contains("left is better in 0 of 0 scenarios"),
+            "{table}"
+        );
+        let line = summary_line(&result(false), &suite, 1);
+        assert!(line.contains("no counted run (answer-too-short)"), "{line}");
+        assert!(
+            detail_lines(&result(false), &suite)
+                .iter()
+                .any(|line| line.starts_with("not counted: answer-too-short"))
+        );
     }
 
     #[test]

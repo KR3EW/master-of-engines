@@ -297,6 +297,17 @@ class Consistency(unittest.TestCase):
         document["tool"]["suite_version"] = "9.9"
         self.assertEqual(check(document)[0], {"plausibility"})
 
+    def test_suite_with_the_writing_scenarios_is_known_and_the_one_before_stays_valid(self):
+        for version in ("0.2", "0.3"):
+            document = examples.base_document()
+            document["tool"]["suite_version"] = version
+            self.assertEqual(check(document)[0], set(), version)
+
+    def test_writing_scenarios_have_no_place_in_the_format(self):
+        document = examples.base_document()
+        document["scenarios"][0]["id"] = "write-code"
+        self.assertIn("schema", check(document)[0])
+
     def test_confirmed_needs_calm_scenarios(self):
         document = examples.base_document()
         document["submission"]["state"] = "confirmed"

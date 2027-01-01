@@ -61,6 +61,21 @@ pub struct ToyConfig {
     pub lookup: Option<bool>,
     /// Put the activity counter of the health answer into an object `requests`.
     pub nested_health: bool,
+    /// Stop after this many tokens of the answer (`None`: go on to the limit of the request).
+    pub answer_tokens: Option<u64>,
+    /// Rate of the tokens of the answer, if it differs from the one of the reasoning.
+    pub answer_tok_per_s: Option<f64>,
+    /// End the reasoning at this share of the limit of the request, in percent, to leave room
+    /// for the answer.
+    pub reasoning_cap_pct: Option<u64>,
+    /// Add this many tokens at once at the end of the reasoning (a closing sentence).
+    pub inserted_tokens: u64,
+    /// Send the reasoning in the text, between `<think>` and `</think>`.
+    pub reasoning_in_text: bool,
+    /// Say in `usage` how many tokens were reasoning.
+    pub with_reasoning_count: bool,
+    /// Tokens per event.
+    pub tokens_per_event: u64,
 }
 
 /// How the toy server claims to have produced its tokens.
@@ -107,7 +122,71 @@ impl Default for ToyConfig {
             engine_counters: None,
             lookup: None,
             nested_health: false,
+            answer_tokens: None,
+            answer_tok_per_s: None,
+            reasoning_cap_pct: None,
+            inserted_tokens: 0,
+            reasoning_in_text: false,
+            with_reasoning_count: true,
+            tokens_per_event: 1,
         }
+    }
+}
+
+/// What the toy server writes for one request.
+struct Plan {
+    /// Reasoning tokens in the rhythm of the schedule.
+    written: u64,
+    /// All reasoning tokens, with the ones put in at the end.
+    reasoning: u64,
+    /// All tokens.
+    all: u64,
+    finish: &'static str,
+}
+
+impl Plan {
+    fn new(config: &ToyConfig, limit: u64) -> Self {
+        let cap = config
+            .reasoning_cap_pct
+            .map_or(limit, |pct| limit * pct / 100);
+        let written = config.reasoning_tokens.min(cap);
+        let reasoning = (written + config.inserted_tokens).min(limit);
+        let all = config
+            .answer_tokens
+            .map_or(limit, |answer| (reasoning + answer).min(limit));
+        let finish = if all < limit { "stop" } else { "length" };
+        Self {
+            written,
+            reasoning,
+            all,
+            finish,
+        }
+    }
+
+    /// Seconds from the first token to this one.
+    #[allow(clippy::cast_precision_loss)]
+    fn due_s(&self, config: &ToyConfig, index: u64) -> f64 {
+        let rate = config.tok_per_s.max(0.001);
+        let answer = index.saturating_sub(self.reasoning);
+        let before = index.min(self.written) as f64 / rate;
+        // Text that was put in at once takes the time of one token.
+        let pause = config.inserted_tokens > 0 && index >= self.reasoning;
+        let answer_rate = config.answer_tok_per_s.unwrap_or(rate).max(0.001);
+        before + f64::from(u8::from(pause)) / rate + answer as f64 / answer_rate
+    }
+
+    /// The text of a token. Every token is one word.
+    fn text(&self, config: &ToyConfig, index: u64) -> String {
+        let tag = if !config.reasoning_in_text || self.reasoning == 0 {
+            ""
+        } else if index == 0 {
+            "<think>"
+        } else if index == self.reasoning {
+            "</think>\n\n"
+        } else {
+            ""
+        };
+        format!("{tag}w{index} ")
     }
 }
 
@@ -156,6 +235,8 @@ pub struct ToyStats {
     pub peak_in_flight: AtomicU64,
     /// Values of the `X-Client-Request-Id` header, in order of arrival.
     pub request_ids: Mutex<Vec<String>>,
+    /// The chat requests themselves, in order of arrival.
+    pub bodies: Mutex<Vec<Value>>,
     /// What really happened, per finished stream, in the order they ended. The yardstick for
     /// the measurement tests: on a busy machine the server falls behind its own schedule.
     pub timelines: Mutex<Vec<ToyTimeline>>,
@@ -354,6 +435,9 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
     let Ok(body) = serde_json::from_slice::<Value>(&raw) else {
         return respond(&mut stream, "400 Bad Request", r#"{"error":"bad json"}"#);
     };
+    if let Ok(mut bodies) = stats.bodies.lock() {
+        bodies.push(body.clone());
+    }
     if let Some(status) = config.fail_status {
         return respond(
             &mut stream,
@@ -380,7 +464,7 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
         cached_tokens = last.iter().zip(&words).take_while(|(a, b)| a == b).count() as u64;
         last.clone_from(&words);
     }
-    let completion_tokens = body
+    let limit = body
         .get("max_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(16)
@@ -396,7 +480,7 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
         received,
         prompt_tokens,
         cached_tokens,
-        completion_tokens,
+        &Plan::new(config, limit),
         config.with_token_ids && wants_ids,
     );
     stats.in_flight.fetch_sub(1, Ordering::Relaxed);
@@ -412,10 +496,11 @@ fn stream_tokens(
     received: Instant,
     prompt_tokens: u64,
     cached_tokens: u64,
-    completion_tokens: u64,
+    plan: &Plan,
     send_ids: bool,
 ) -> std::io::Result<()> {
     let config = &shared.config;
+    let completion_tokens = plan.all;
     let mut sent_s = Vec::new();
     write!(
         stream,
@@ -427,30 +512,40 @@ fn stream_tokens(
         (prompt_tokens - cached_tokens.min(prompt_tokens)) as f64 / rate
     });
     let first = received + config.first_token_delay + Duration::from_secs_f64(prefill);
-    let interval = 1.0 / config.tok_per_s.max(0.001);
+    let in_field = |index: u64| index < plan.reasoning && !config.reasoning_in_text;
+    let (mut text, mut ids) = (String::new(), Vec::new());
     for index in 0..completion_tokens {
         if config.drop_after_tokens.is_some_and(|limit| index >= limit) {
             // Simulates a crashed engine: the stream just ends.
             return stream.shutdown(std::net::Shutdown::Both);
         }
-        #[allow(clippy::cast_precision_loss)]
-        sleep_until(first + Duration::from_secs_f64(interval * index as f64));
-        let field = if index < config.reasoning_tokens {
+        text.push_str(&plan.text(config, index));
+        ids.push(1000 + index);
+        let next = index + 1;
+        if (ids.len() as u64) < config.tokens_per_event
+            && next < completion_tokens
+            && in_field(next) == in_field(index)
+        {
+            continue;
+        }
+        sleep_until(first + Duration::from_secs_f64(plan.due_s(config, index)));
+        let field = if in_field(index) {
             "reasoning_content"
         } else {
             "content"
         };
-        let delta = json!({ field: format!("w{index} ") });
+        let delta = json!({ field: std::mem::take(&mut text) });
         let mut choice = json!({"index": 0, "delta": delta, "finish_reason": null});
         if send_ids {
-            choice["token_ids"] = json!([1000 + index]);
+            choice["token_ids"] = json!(ids);
         }
         let event = json!({
             "id": "toy", "object": "chat.completion.chunk", "model": "toy",
             "choices": [choice],
         });
         let payload = event.to_string();
-        sent_s.push(received.elapsed().as_secs_f64());
+        sent_s.resize(sent_s.len() + ids.len(), received.elapsed().as_secs_f64());
+        ids.clear();
         if index == 0 && config.hidden_first_token {
             continue;
         }
@@ -471,7 +566,7 @@ fn stream_tokens(
     }
     let done = json!({
         "id": "toy", "object": "chat.completion.chunk", "model": "toy",
-        "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+        "choices": [{"index": 0, "delta": {}, "finish_reason": plan.finish}],
     });
     send_event(stream, &done.to_string())?;
     if config.with_usage {
@@ -481,11 +576,12 @@ fn stream_tokens(
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
-                "completion_tokens_details": {
-                    "reasoning_tokens": config.reasoning_tokens.min(completion_tokens)
-                },
             },
         });
+        if config.with_reasoning_count {
+            usage["usage"]["completion_tokens_details"] =
+                json!({"reasoning_tokens": plan.reasoning});
+        }
         if config.with_cached_count {
             usage["usage"]["prompt_tokens_details"] = json!({"cached_tokens": cached_tokens});
         }

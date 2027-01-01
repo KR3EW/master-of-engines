@@ -1,6 +1,6 @@
 {
-  "_comment": "Scenario definitions of moe-bench. Data, not code: sizes, sampling, the languages of the task texts with source and license of every text, and the mapping to leaderboard scenario ids. prompt_tokens is nominal; the real count comes from the endpoint. Agent scenarios always send the complete system text. Every scenario runs once per language; only the English series is ranked.",
-  "suite_version": "0.2",
+  "_comment": "Scenario definitions of moe-bench. Data, not code: sizes, sampling, the languages of the task texts with source and license of every text, and the mapping to leaderboard scenario ids. prompt_tokens is nominal; the real count comes from the endpoint. Agent scenarios always send the complete system text. Write scenarios have three tasks each and count only the visible answer. Every scenario runs once per language; only the English series is ranked.",
+  "suite_version": "0.3",
   "seed": 20261220,
   "chars_per_token": 4.0,
   "noisy_cv_pct": 5.0,
@@ -207,6 +207,60 @@
       "sampling": "greedy",
       "sets": [
         "everyday",
+        "all"
+      ]
+    },
+    {
+      "id": "write-prose",
+      "kind": "write",
+      "prompt_tokens": 150,
+      "task": "write_prose",
+      "max_tokens": 6144,
+      "min_answer_tokens": 400,
+      "sampling": "vendor",
+      "sets": [
+        "writing",
+        "all"
+      ]
+    },
+    {
+      "id": "write-code",
+      "kind": "write",
+      "prompt_tokens": 150,
+      "task": "write_code",
+      "max_tokens": 6144,
+      "min_answer_tokens": 400,
+      "sampling": "vendor",
+      "sets": [
+        "writing",
+        "all"
+      ]
+    },
+    {
+      "id": "write-prose-18k",
+      "kind": "write",
+      "prompt_tokens": 18000,
+      "behind_system_text": true,
+      "task": "write_prose",
+      "max_tokens": 6144,
+      "min_answer_tokens": 400,
+      "sampling": "vendor",
+      "sets": [
+        "writing",
+        "all"
+      ]
+    },
+    {
+      "id": "write-code-18k",
+      "kind": "write",
+      "prompt_tokens": 18000,
+      "behind_system_text": true,
+      "task": "write_code",
+      "max_tokens": 6144,
+      "min_answer_tokens": 400,
+      "sampling": "vendor",
+      "sets": [
+        "writing",
         "all"
       ]
     },

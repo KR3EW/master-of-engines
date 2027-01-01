@@ -154,6 +154,11 @@ pub struct StreamTiming {
     pub reasoning_text: String,
     /// Number of reasoning characters received.
     pub reasoning_chars: usize,
+    /// Every event that carried content: when it came, and the length of [`Self::text`] in
+    /// bytes after it.
+    pub content_events: Vec<(f64, usize)>,
+    /// The same for [`Self::reasoning_text`].
+    pub reasoning_events: Vec<(f64, usize)>,
     /// Token ids, if the endpoint streams them.
     pub token_ids: Vec<u64>,
 }
@@ -195,6 +200,8 @@ impl StreamTiming {
             text: String::new(),
             reasoning_text: String::new(),
             reasoning_chars: 0,
+            content_events: Vec::new(),
+            reasoning_events: Vec::new(),
             token_ids: Vec::new(),
         }
     }
@@ -562,10 +569,14 @@ fn absorb_event(event: &Value, now: f64, timing: &mut StreamTiming) {
         timing.last_reasoning_s = Some(now);
         timing.reasoning_chars += text.chars().count();
         timing.reasoning_text.push_str(text);
+        timing
+            .reasoning_events
+            .push((now, timing.reasoning_text.len()));
     }
     if let Some(text) = content {
         timing.first_content_s.get_or_insert(now);
         timing.text.push_str(text);
+        timing.content_events.push((now, timing.text.len()));
     }
     if tool_call {
         timing.first_content_s.get_or_insert(now);

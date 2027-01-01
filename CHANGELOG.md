@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `moe-bench` measures how fast the visible answer is written, apart from the reasoning: `write-prose` and `write-code`, and both
+  behind a prompt of 18,000 tokens (`--scenarios writing`). The older tasks mostly stop before the answer begins. A run whose
+  answer is cut off, too short or cannot be counted does not count and says why. Suite version 0.3; all other tasks are
+  unchanged, and so is the result format. See [visible answers](docs/methodology.md#visible-answers).
+
 ## 0.3.2
 
 **This build has not run on a Radeon.** The [verification report](docs/verification-0.3.2.md) says what was checked without one and what

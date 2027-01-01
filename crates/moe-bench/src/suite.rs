@@ -107,6 +107,8 @@ pub enum Kind {
     Parallel,
     /// Abort a long generation, then measure how fast the endpoint answers again.
     Abort,
+    /// Three tasks with a long answer; only the visible answer counts, not the reasoning.
+    Write,
 }
 
 impl Kind {
@@ -121,6 +123,7 @@ impl Kind {
             Self::Followup => "followup",
             Self::Parallel => "parallel",
             Self::Abort => "abort",
+            Self::Write => "write",
         }
     }
 
@@ -134,6 +137,7 @@ impl Kind {
             Self::Followup => "followup_ttft_ms",
             Self::Parallel => "total_tok_s",
             Self::Abort => "recover_ttft_ms",
+            Self::Write => "answer_tok_s",
         }
     }
 }
@@ -153,7 +157,7 @@ pub struct ScenarioDef {
     pub max_tokens: u64,
     /// Name of the sampling preset.
     pub sampling: String,
-    /// Task name for `agent` scenarios.
+    /// Task name for `agent` and `write` scenarios.
     #[serde(default)]
     pub task: Option<String>,
     /// Number of turns for `followup` scenarios.
@@ -169,6 +173,12 @@ pub struct ScenarioDef {
     /// but stays out of the mean of the writing tasks and of the verdict of a comparison.
     #[serde(default)]
     pub copies: bool,
+    /// For `write` scenarios: the tasks stand behind the complete system text.
+    #[serde(default)]
+    pub behind_system_text: bool,
+    /// For `write` scenarios: an answer of fewer tokens does not count.
+    #[serde(default)]
+    pub min_answer_tokens: u64,
     /// Named groups this scenario belongs to.
     pub sets: Vec<String>,
     /// Leaderboard scenario id to metric name, for scenarios the result format knows.
@@ -371,8 +381,14 @@ impl Corpus {
     /// The user turns of the follow-up conversation.
     #[must_use]
     pub fn followups(&self) -> Vec<&str> {
+        self.texts("followups")
+    }
+
+    /// The texts of a task that has several; empty if the name is unknown.
+    #[must_use]
+    pub fn texts(&self, name: &str) -> Vec<&str> {
         self.tasks
-            .get("followups")
+            .get(name)
             .and_then(Value::as_array)
             .map(|items| items.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default()
@@ -416,7 +432,7 @@ mod tests {
     #[test]
     fn builtin_suite_and_texts_load() {
         let suite = Suite::builtin().expect("suite");
-        assert_eq!(suite.suite_version, "0.2");
+        assert_eq!(suite.suite_version, "0.3");
         for name in ["leaderboard", "everyday", "acceptance", "quick", "all"] {
             assert!(!suite.select(name).expect(name).is_empty(), "{name}");
         }
@@ -431,6 +447,43 @@ mod tests {
             }
             assert!(corpus.followups().len() >= 4);
             assert!(corpus.system_text().chars().count() > 60_000);
+        }
+    }
+
+    #[test]
+    fn writing_tasks_have_three_texts_with_nothing_to_copy() {
+        let suite = Suite::builtin().expect("suite");
+        let writing = suite.select("writing").expect("set");
+        let ids: Vec<&str> = writing.iter().map(|def| def.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "write-prose",
+                "write-code",
+                "write-prose-18k",
+                "write-code-18k"
+            ]
+        );
+        for def in &writing {
+            assert_eq!(def.kind, Kind::Write);
+            assert_eq!(def.behind_system_text, def.id.ends_with("-18k"));
+            assert_eq!((def.min_answer_tokens, def.max_tokens), (400, 6144));
+            assert_eq!(def.sampling, "vendor");
+            // The result format has no place for them.
+            assert!(def.schema.is_empty());
+            for lang in [Lang::En, Lang::De] {
+                let corpus = Corpus::builtin(lang).expect("corpus");
+                let mut texts = corpus.texts(def.task.as_deref().expect("task"));
+                for text in &texts {
+                    assert!(
+                        text.chars().count() < 700 && !text.contains("```"),
+                        "{text}"
+                    );
+                }
+                texts.sort_unstable();
+                texts.dedup();
+                assert_eq!(texts.len(), 3);
+            }
         }
     }
 
