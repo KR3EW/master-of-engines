@@ -20,8 +20,8 @@
   <a href="#quick-start"><b>Quick start</b></a> &nbsp;·&nbsp;
   <a href="https://kr3ew.github.io/master-of-engines/#race"><b>Turn the dial, watch the race</b></a> &nbsp;·&nbsp;
   <a href="#how-fast-is-it">Speed</a> &nbsp;·&nbsp;
-  <a href="#checked-for-032-without-a-gpu">Checks</a> &nbsp;·&nbsp;
-  <a href="#what-032-repairs">Repairs</a> &nbsp;·&nbsp;
+  <a href="#checked-for-033-without-a-gpu">Checks</a> &nbsp;·&nbsp;
+  <a href="#what-033-repairs">Repairs</a> &nbsp;·&nbsp;
   <a href="docs/user-guide.md">User guide</a> &nbsp;·&nbsp;
   <a href="https://github.com/KR3EW/master-of-engines/discussions">Discussions</a>
 </p>
@@ -33,15 +33,15 @@ the files the model vendor published, packs them on your machine and serves them
 One program, written from scratch in Rust and Vulkan.
 
 > [!IMPORTANT]
-> **Status: 0.3.2, early and not measured.** One model (Mistral 5 Nano) on one kind of machine (AMD Strix Halo with Radeon 8060S,
+> **Status: 0.3.3, early and not measured.** One model (Mistral 5 Nano) on one kind of machine (AMD Strix Halo with Radeon 8060S,
 > 128 GB). **Nothing new in 0.2.2 or later has ever run on a real device**: our only test machine is broken. The last version with
-> measured speed is [0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0). Every speed of 0.3.2 on this page is
-> calculated. [**You can help us measure.**](docs/help-us-test.md)
+> measured speed is [0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0). Every speed of 0.3.3 on this page is
+> calculated, and the same as for 0.3.2. [**You can help us measure.**](docs/help-us-test.md)
 
 ## How fast is it?
 
 **Calculated, not measured:** this is where the newest version of every engine should stand today. The full orange dot is MoE 0.1.2 as
-we measured it on December 23. The ring is 0.3.2 with `scripts/serve.sh` if all of the calculated gain arrives, the pale band goes down to
+we measured it on December 23. The ring is 0.3.3 with `scripts/serve.sh` if all of the calculated gain arrives, the pale band goes down to
 the program out of the box, and the small line marks 77 % of the gain.
 
 <picture>
@@ -56,7 +56,7 @@ only about a quarter. So rather expect less than the ring: 74 and not 76 tokens 
 On the project page you can [turn the dial yourself and let the engines race](https://kr3ew.github.io/master-of-engines/#race).
 
 [Every number and its source](docs/comparison.md#newer-versions-calculated-not-measured) ·
-[all expected speeds of 0.3.2](docs/expected-speed.md)
+[all expected speeds of 0.3.3](docs/expected-speed.md)
 
 ### When several people write
 
@@ -69,7 +69,7 @@ Counted from sending the requests to the last word of the last person, as measur
   <img src="docs/images/round-light.svg" alt="Whole rounds with two, four and eight people, measured with the versions of December 23. The numbers are in docs/comparison.md." width="100%">
 </picture>
 
-For 0.3.2 we calculate 112 to 127 tokens per second with four people and 120 to 154 with eight. The others have become faster since as well.
+For 0.3.3 we calculate 112 to 127 tokens per second with four people and 120 to 154 with eight. The others have become faster since as well.
 
 **With `serve.sh` the first person waits longer,** because all prompts are read together: by our calculation 1,100 instead of 890 ms for the first word
 with four people, 1,810 instead of 900 with eight. The last one waits much less.
@@ -101,13 +101,13 @@ MoE is not the fastest engine. With several users most of the gap has one cause:
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/pass-dark-narrow.svg">
   <source media="(max-width: 600px)" srcset="docs/images/pass-light-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/pass-dark.svg">
-  <img src="docs/images/pass-light.svg" alt="How long one pass with eight users takes, MoE 0.1.2 as 100. Crucible 0.52.0 measured 85, MoE 0.3.2 calculated 88 and 84." width="100%">
+  <img src="docs/images/pass-light.svg" alt="How long one pass with eight users takes, MoE 0.1.2 as 100. Crucible 0.52.0 measured 85, MoE 0.3.3 calculated 88 and 84." width="100%">
 </picture>
 
 The switches that shorten it are built. Whether they do is the first thing we will measure on the next device. For long prompts we know of no proven
 way to Loom's speed yet. [Where MoE loses time](docs/comparison.md#where-moe-loses-time)
 
-## Checked for 0.3.2, without a GPU
+## Checked for 0.3.3, without a GPU
 
 > **Nothing in this section ran on a GPU.** It shows a memory plan and simulations on a processor, no speed.
 
@@ -115,11 +115,10 @@ way to Loom's speed yet. [Where MoE loses time](docs/comparison.md#where-moe-los
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/checks-dark-narrow.svg">
   <source media="(max-width: 600px)" srcset="docs/images/checks-light-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/checks-dark.svg">
-  <img src="docs/images/checks-light.svg" alt="Three fields of squares: 1,784 GPU programs searched, 665,179 requests in random server runs, 6,472 starts." width="100%">
+  <img src="docs/images/checks-light.svg" alt="Three fields of squares: 1,789 GPU programs searched, 731,354 requests in random server runs, 6,704 starts." width="100%">
 </picture>
 
-The server runs use a toy model. One of them showed a wrong count of reused tokens
-([known problem](https://github.com/KR3EW/master-of-engines/blob/main/CHANGELOG.md#known-problems)), none a wrong answer. CPU checks cannot predict driver behavior or speed.
+The server runs use a toy model. CPU checks cannot predict driver behavior or speed.
 
 <details>
 <summary><b>The numbers, and what they do not show</b></summary>
@@ -128,13 +127,13 @@ The server runs use a toy model. One of them showed a wrong count of reused toke
 
 | On a processor | How many | Result |
 |---|---:|---:|
-| Random server runs: users come, leave, wait and run out of memory | 40,000 runs, 665,179 requests | no wrong answer |
-| Starts with pairs of switches, for 1, 2, 4 and 8 users | 6,472 | no failure |
-| GPU programs searched for conflicting memory accesses | 1,784, including 114 new | none found with modeled inputs |
-| Vulkan tests on a software driver | 652 | passed |
+| Random server runs: users come, leave, wait and run out of memory | 40,000 runs, 731,354 requests | no wrong answer |
+| Starts with pairs of switches, for 1, 2, 4 and 8 users | 6,704 | no failure |
+| GPU programs searched for conflicting memory accesses | 1,789, including 5 new | none found with modeled inputs |
+| Vulkan tests on a software driver | 659 | passed |
 
 The startup driver records work but does not compute answers. The software driver has no matrix
-instructions, so most programs that read prompts on the Radeon never run there. 84 of the new programs differ from a searched one
+instructions, so most programs that read prompts on the Radeon never run there. 84 programs differ from a searched one
 only by a hint for the cache and were compared with it instead.
 
 The search did not reach every listed access. Separately, 147 programs violate Vulkan alignment rule VUID 08986, and the built-in profile
@@ -154,46 +153,45 @@ such a start could end after minutes of loading. What the real driver takes for 
 
 </details>
 
-[What was checked, how, and what is still open](https://github.com/KR3EW/master-of-engines/blob/main/docs/verification-0.3.2.md)
+[What was checked, how, and what is still open](https://github.com/KR3EW/master-of-engines/blob/main/docs/verification-0.3.3.md)
 
-## What 0.3.2 repairs
+## What 0.3.3 repairs
 
-Most of this version is repairs. Nine faults stand out. If you keep conversations on disk, let the context grow or start with `scripts/serve.sh`, take
-0.3.2 instead of 0.3.1.
+Six faults stand out. Only the second could lead to wrong answers, on a machine where the kernels of `--accuracy close` compute wrongly; we know of
+none. Whoever comes from 0.3.1 or older also gets the
+[repairs of 0.3.2](https://github.com/KR3EW/master-of-engines/blob/main/CHANGELOG.md#032), and those matter more.
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/repairs-dark-narrow.svg">
   <source media="(max-width: 600px)" srcset="docs/images/repairs-light-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/repairs-dark.svg">
-  <img src="docs/images/repairs-light.svg" alt="Nine faults as lines over the releases, each from the version it came with to 0.3.2. The table below names them." width="100%">
+  <img src="docs/images/repairs-light.svg" alt="Six faults as lines over the releases, each from the version it came with to 0.3.3. The table below names them." width="100%">
 </picture>
 
 <details>
-<summary><b>The nine faults, and who they concerned</b></summary>
+<summary><b>The six faults, and who they concerned</b></summary>
 
 | Fault | Who it concerned | Since |
 |---|---|---|
-| **Wrong answers** from saved conversations after the files of the model were exchanged for others with the same names and sizes | `--disk-keep restarts` | 0.2.1-rc.1 |
-| The server could end with exit code 3, and all running answers were lost | `join`, which `scripts/serve.sh` turns on, mostly with `--grow-context` | 0.2.1-rc.1 |
-| The server ended when it put the first long conversation on disk, again after every start | `--disk-dir` with `--draft off` or `--draft-sources lookup` | 0.2.1-rc.1 |
-| The server ended with "safety stop" when memory was short for a moment | `--grow-context` | 0.2.1-rc.1 |
-| The memory plan was 1.3 to about 10 GB too small, so a start could end after minutes of loading | `--grow-context` | 0.2.1-rc.1 |
-| A request that overtook others could end the server | `--open-at` with two or more users | 0.2.4 |
-| Old packed weights could run together with a model of which only some layers were trained further | everybody who exchanged such a model | 0.2.1-rc.1 |
-| A damaged file of results counted as empty, and all measurements were lost | `moe tune` | 0.2.1-rc.1 |
-| One request with very many small values could take gigabytes or hold up all others | everybody | the first version |
+| A read error while the server started removed saved conversations, and they had to be read again | `--disk-keep restarts` | 0.2.1-rc.1 |
+| The lock of `--accuracy close` was gone after an update of MoE, although its kernels had given wrong numbers on this machine | whoever ran `moe tune` and uses `--accuracy close` | 0.2.1-rc.1 |
+| `cached_tokens` was too high after a background request had been interrupted | `--background auto` | 0.3.2 |
+| A safety stop could crash or hang in the graphics driver instead of ending with exit code 3 | everybody | the first version |
+| Excerpts with indented lines were hardly copied, so writing them again was slower | `--copy-numbered` | 0.3.0 |
+| Some JPEG files were refused | `--vision` | 0.2.1-rc.1 |
 
-"Since" is read from the code of each version, not tried with it.
+"Since" is read from the code of each version, not tried with it. Nobody has seen the crash or hang of the fourth on a device.
 
 </details>
 
-New and off by default: answers in JSON, the Messages API, and switches for the device profile.
+New: [one command that measures your machine](docs/help-us-test.md#what-measuresh-does), and tasks in `moe-bench` for the visible answer. New and off by
+default: `--ready-switches`, `--probe-drafts`, a switch for the device profile, and `--copy-numbered` together with `--copy-blocks`.
 [Everything that changed](https://github.com/KR3EW/master-of-engines/blob/main/CHANGELOG.md)
 
 ## Quick start
 
-Use the installer from `main` for [0.3.2](https://github.com/KR3EW/master-of-engines/releases/tag/v0.3.2).
-The installer in the tagged source archive predates the release checksums and still installs 0.3.1.
+The installer and container in the `v0.3.3` source archive still load 0.3.2, because they need the checksums of the finished release. For 0.3.3, use the
+[release files](https://github.com/KR3EW/master-of-engines/releases) or the installer on `main` once `scripts/install.sh --dry-run` names 0.3.3.
 
 You need Linux on x86-64, **Mesa 26.3.2** (exactly this version) and 63 GB of disk space for the model.
 [All requirements](#requirements)
@@ -202,7 +200,7 @@ You need Linux on x86-64, **Mesa 26.3.2** (exactly this version) and 63 GB of di
 git clone https://github.com/KR3EW/master-of-engines && cd master-of-engines
 
 scripts/install.sh --dry-run                       # looks at your system, changes nothing
-scripts/install.sh                                 # loads 0.3.2 and checks it; no root needed
+scripts/install.sh                                 # loads 0.3.2 and checks it in this source archive
 scripts/get-model.sh ~/models/mistral5-nano        # 63 GB; asks first
 scripts/serve.sh --prepare ~/models/mistral5-nano  # once, before the first start
 scripts/serve.sh ~/models/mistral5-nano            # loading takes minutes
@@ -218,7 +216,7 @@ curl -sN http://127.0.0.1:8080/v1/chat/completions \
 > [!NOTE]
 > `serve.sh` turns on **nearly all switches for speed**. They have never run on a real GPU, and some change single words of
 > an answer. If the server does not start, is slow or writes nonsense: `scripts/serve.sh --switches-off ~/models/mistral5-nano`.
-> What is new in 0.3.2 stays off.
+> What is new in 0.3.3 stays off.
 
 `--prepare` packs closer weights on your machine, in ten minutes to an hour (estimated). By hand, in a container, or if something goes wrong: [installation](docs/install.md). Everything after that:
 [user guide](docs/user-guide.md).

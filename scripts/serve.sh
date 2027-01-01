@@ -36,13 +36,15 @@ Some of them round differently, so single words of an answer can differ from tho
     prefill.even_rows, from scripts/radeon-8060s-close-0.3.2.json. They change no token.
   - With --grow-context all but --copy-blocks are on. It rounds differently; for one user you can
     add it yourself.
-  - With --copy-numbered, --copy-blocks stays off, and naming both is refused. moe has
-    --copy-numbered from 0.3.0 on; 0.2.5 and 0.2.6 do not start with it.
+  - With --copy-numbered, --copy-blocks stays on where moe takes both, which it says in
+    "moe serve --help". Up to 0.3.2 it does not: there --copy-blocks stays off, and naming both is
+    refused. moe has --copy-numbered from 0.3.0 on; 0.2.5 and 0.2.6 do not start with it.
   - --copy-numbered and --first-token-first, both new in 0.3.0, are on only if you name them.
   - All three switches that are new in 0.3.1 are off. --probe-widths is on if you name it; it needs
     --pass-rule cost. compact_experts and direct_kv are settings of a device profile and in none of
     the files here: docs/device-profile.md.
   - What is new in 0.3.2 is off too, except prefill.even_rows with --accuracy close, see above.
+  - --probe-drafts, newer than 0.3.2, is on if you name it; it needs --pass-rule cost.
   - An option you name yourself wins.
 
 The server writes one answer at a time, and further requests wait. For more people add --users 2, 4
@@ -93,6 +95,7 @@ wrong_call() {
 
 MODE=start
 SWITCHES=1
+OFF=0
 CLOSE=0
 PREPARE=0
 DISK=0
@@ -101,7 +104,7 @@ while :; do
   case "${1:-}" in
   --print | --unit) MODE="${1#--}" ;;
   --prepare) PREPARE=1 ;;
-  --switches-off) SWITCHES=0 ;;
+  --switches-off) SWITCHES=0 OFF=1 ;;
   --disk) DISK=1 ;;
   --clear-disk) CLEAR=1 ;;
   -h | --help)
@@ -341,7 +344,7 @@ if is --accuracy=close; then CLOSE=1; fi
 
 # moe refuses these as well, but the second only after minutes of loading, and a service all of them
 # only when it is started.
-for name in --users --accuracy --tuned --grow-context --pass-rule --pass-users --draft-users --join-prompts --copy-rows --copy-blocks --probe-widths --disk-dir --disk-bytes --disk-bytes-per-day --disk-keep; do
+for name in --users --accuracy --tuned --grow-context --pass-rule --pass-users --draft-users --join-prompts --copy-rows --copy-blocks --probe-widths --probe-drafts --disk-dir --disk-bytes --disk-bytes-per-day --disk-keep; do
   case "$given" in *" $name "*" $name "* | *" $name $name "*) wrong_call "$name is there twice" ;; esac
 done
 if { has --pass-users || has --draft-users; } && { is --pass-rule=cost || is --pass-rule=count; }; then
@@ -350,16 +353,23 @@ fi
 if has --grow-context && has --copy-blocks && has --users && ! is --users=1 && ! is --copy-rows=0; then
   wrong_call "--copy-blocks does not go with --grow-context for several users"
 fi
-if has --copy-numbered && has --copy-blocks; then
+# Only newer versions take --copy-numbered beside --copy-blocks. Which, the version says itself.
+numbered_and_blocks() {
+  # shellcheck disable=SC2016 # backquotes as the help has them
+  "$moe" serve --help 2>/dev/null | tr -s ' \n' ' ' | grep -F 'Goes together with `--copy-blocks`' >/dev/null
+}
+if has --copy-numbered && has --copy-blocks && ! numbered_and_blocks; then
   wrong_call "--copy-numbered does not go with --copy-blocks"
 fi
 # Without a rule in the call it is cost from below. With --switches-off it is not, and with --tuned
 # only moe knows.
-if has --probe-widths && ! is --pass-rule=cost; then
-  if has --pass-rule || has --pass-users || has --draft-users || { [ "$SWITCHES" = 0 ] && ! has --tuned; }; then
-    wrong_call "--probe-widths belongs to --pass-rule cost"
+for name in --probe-widths --probe-drafts; do
+  if has "$name" && ! is --pass-rule=cost; then
+    if has --pass-rule || has --pass-users || has --draft-users || { [ "$SWITCHES" = 0 ] && ! has --tuned; }; then
+      wrong_call "$name belongs to --pass-rule cost"
+    fi
   fi
-fi
+done
 # A version does not start with a switch it does not know, so each has a file of its own. The one of
 # 0.2.5 never changes: a service that serve.sh --unit wrote for 0.2.5 names it.
 switches=""
@@ -390,6 +400,9 @@ case "$version" in
     echo "note     --probe-widths is there from moe 0.3.1 on, and $version does not start with it" >&2
   ;;
 esac
+if has --probe-drafts && ! "$moe" serve --help 2>/dev/null | grep -e --probe-drafts >/dev/null; then
+  echo "note     ${version:-this version} does not have --probe-drafts and does not start with it" >&2
+fi
 EVEN=0
 if [ "$SWITCHES" = 1 ]; then
   # --accuracy close is refused with other kernels than those of the built-in profile. From 0.3.2 on one
@@ -408,8 +421,14 @@ if [ "$SWITCHES" = 1 ]; then
   has --join-prompts || more+=(--join-prompts 8)
   # The two above change no token. This one does, so it is not added where it was not on before:
   # with --grow-context (with several users moe refuses it there) and --accuracy close.
-  # Nor beside --copy-numbered, which it does not go with.
-  [ "$CLOSE" = 1 ] || has --grow-context || has --copy-blocks || has --copy-rows || has --copy-numbered || more+=(--copy-blocks)
+  # Nor beside --copy-numbered where the version does not take both.
+  [ "$CLOSE" = 1 ] || has --grow-context || has --copy-blocks || has --copy-rows ||
+    { has --copy-numbered && ! numbered_and_blocks; } || more+=(--copy-blocks)
+fi
+
+# Off is off: also what a newer version puts into its profile by itself.
+if [ "$OFF" = 1 ] && ! has --ready-switches && "$moe" serve --help 2>/dev/null | grep -e --ready-switches >/dev/null; then
+  more+=(--ready-switches off)
 fi
 
 # Without a name of its own the model would be called like its directory.

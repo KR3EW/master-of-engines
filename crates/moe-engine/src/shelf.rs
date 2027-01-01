@@ -15,11 +15,13 @@
 //! * **The key** lives in memory only ([`Keep::Run`]: the files are useless after the process
 //!   ends, and the next start removes them) or in a file only its owner can read
 //!   ([`Keep::Restarts`]).
+//! * **What cannot be read when the shelf is opened** stays for the next time, unless it is gone or
+//!   was damaged. It is not used meanwhile, and its space counts.
 //! * **Records of another origin** (another model, version or driver) are not used. They stay, for
 //!   whoever goes back to it, until their space is needed: then they go before all others.
-//! * **Limits**: bytes on disk (after those of another origin the state used longest ago goes
-//!   first, with the pages nobody else needs), bytes written per day, and bytes of the file system
-//!   that stay free. At the last two nothing more is written.
+//! * **Limits**: bytes on disk (after those of another origin and those that could not be read the
+//!   state used longest ago goes first, with the pages nobody else needs), bytes written per day,
+//!   and bytes of the file system that stay free. At the last two nothing more is written.
 //!
 //! This module knows files. When to write and what to read is up to the worker.
 
@@ -213,6 +215,16 @@ pub struct Shelf {
     needed: HashMap<Name, u32>,
     /// Pages that are there and that nobody needs.
     loose: HashSet<Name>,
+    /// States that are there and could not be read when the shelf was opened: when they were
+    /// written, and the bytes of their files. They are not used and stay for the next time, until
+    /// their space is needed.
+    unread: HashMap<Name, (SystemTime, u64)>,
+    /// Why the first of them could not.
+    unread_because: String,
+    /// Pages these may need, which only their heads say. Empty without them.
+    unsure: HashSet<Name>,
+    /// Bytes of files that could not be removed. Nobody uses them, but they are there.
+    stuck: HashMap<(char, Name), u64>,
     traffic: Traffic,
     bytes: u64,
     clock: u64,
@@ -344,9 +356,9 @@ fn make_dir(dir: &Path) -> io::Result<()> {
 }
 
 impl Shelf {
-    /// Opens the directory. Records of another key and what an interrupted write left are
-    /// removed. Those of another origin stay until their space is needed. Other files are not
-    /// touched.
+    /// Opens the directory. Records of another key, damaged ones and what an interrupted write left
+    /// are removed. Those of another origin and those that cannot be read now
+    /// ([`Shelf::unread`]) stay until their space is needed. Other files are not touched.
     pub fn open(config: ShelfConfig) -> Result<Shelf> {
         if config.page == 0 {
             return Err(ShelfError::Setup("pages without tokens".into()));
@@ -421,6 +433,10 @@ impl Shelf {
             pages: HashMap::new(),
             needed: HashMap::new(),
             loose: HashSet::new(),
+            unread: HashMap::new(),
+            unread_because: String::new(),
+            unsure: HashSet::new(),
+            stuck: HashMap::new(),
             traffic: Traffic::default(),
             bytes: 0,
             clock: 0,
@@ -494,37 +510,54 @@ impl Shelf {
         }
         let mut found = Vec::new();
         for (name, bytes) in heads {
-            // Of another key, or damaged.
-            let Ok((body, _)) = self.get('h', &name, bytes) else {
-                let _ = fs::remove_file(self.path('h', &name));
+            let Some(&(time, size)) = states.get(&name) else {
+                // The state is gone.
+                self.erase('h', &name);
                 continue;
             };
-            let head = Head::parse(name, &body);
-            let state = states.get(&name);
-            match head.zip(state) {
-                Some((head, &(time, size))) if head.bytes == size => {
+            let read = self.read('h', &name, bytes);
+            match read.map(|(body, _)| Head::parse(name, &body)) {
+                Ok(Some(head)) if head.bytes == size => {
                     states.remove(&name);
                     found.push((time, head, bytes));
                 }
-                // The state is gone, or it is not the one that is meant.
-                _ => {
-                    let _ = fs::remove_file(self.path('h', &name));
+                // The state is not the one that is meant.
+                Ok(Some(_)) => self.erase('h', &name),
+                // Sealed with this key, so somebody can read it.
+                Ok(None) => {
+                    states.remove(&name);
+                    self.set_aside(name, time, bytes + size, &"written in another form");
                 }
+                // Also for a bad place ([`is_lost`]): a disk that drops out says that of every file.
+                Err(ShelfError::Io(e)) if e.kind() != io::ErrorKind::NotFound => {
+                    states.remove(&name);
+                    self.set_aside(name, time, bytes + size, &e);
+                }
+                // Of another key, or damaged.
+                Err(_) => self.erase('h', &name),
             }
         }
         let mut headless = Vec::new();
         for (name, (time, bytes)) in states {
-            if !starts_with(&self.path('s', &name), MAGIC) {
-                // The process ended between the state and its head.
-                let _ = fs::remove_file(self.path('s', &name));
-                continue;
-            }
-            let Ok((body, seal)) = self.get('s', &name, bytes) else {
-                let _ = fs::remove_file(self.path('s', &name));
-                continue;
+            let read = match starts_with(&self.path('s', &name), MAGIC) {
+                Ok(true) => self.read('s', &name, bytes),
+                // The process ended between the state and its head, or it is damaged.
+                Ok(false) => Err(ShelfError::Damaged),
+                Err(e) => Err(e.into()),
+            };
+            let (body, seal) = match read {
+                Ok(read) => read,
+                Err(ShelfError::Io(e)) if e.kind() != io::ErrorKind::NotFound => {
+                    self.set_aside(name, time, bytes, &e);
+                    continue;
+                }
+                Err(_) => {
+                    self.erase('s', &name);
+                    continue;
+                }
             };
             let Some((point, rest)) = split_state(name, &body) else {
-                let _ = fs::remove_file(self.path('s', &name));
+                self.set_aside(name, time, bytes, &"written in another form");
                 continue;
             };
             let head = Head {
@@ -544,6 +577,9 @@ impl Shelf {
         for (_, head, bytes) in found {
             let foreign = head.mark != self.mark();
             self.add_state(head, bytes, foreign);
+        }
+        if !self.unread.is_empty() {
+            self.unsure = self.pages.keys().copied().collect();
         }
         self.drop_loose_pages();
         self.shrink_to(self.config.max_bytes);
@@ -568,6 +604,26 @@ impl Shelf {
             }
         }
         Ok(())
+    }
+
+    /// Keeps a state that is there and cannot be read now.
+    fn set_aside(&mut self, name: Name, time: SystemTime, bytes: u64, why: &dyn std::fmt::Display) {
+        if self.unread.is_empty() {
+            self.unread_because = why.to_string();
+        }
+        self.unread.insert(name, (time, bytes));
+        self.bytes += bytes;
+    }
+
+    /// Removes a file that no longer counts. If it stays after all it counts again.
+    fn erase(&mut self, kind: char, name: &Name) {
+        let path = self.path(kind, name);
+        if fs::remove_file(&path).is_err()
+            && let Ok(meta) = fs::symlink_metadata(&path)
+        {
+            let before = self.stuck.insert((kind, *name), meta.len());
+            self.bytes = self.bytes.saturating_sub(before.unwrap_or(0)) + meta.len();
+        }
     }
 
     /// Removes those of a state's `pages` that lost their end. After a power cut the files written
@@ -664,6 +720,17 @@ impl Shelf {
     /// States on the shelf.
     pub fn len(&self) -> usize {
         self.points.len()
+    }
+
+    /// States that are there and could not be read when the shelf was opened. They are not used;
+    /// the next start tries again.
+    pub fn unread(&self) -> usize {
+        self.unread.len()
+    }
+
+    /// Why the first of [`Shelf::unread`] could not be read.
+    pub fn unread_because(&self) -> &str {
+        &self.unread_because
     }
 
     /// Whether nothing is there.
@@ -906,6 +973,7 @@ impl Shelf {
             }
             // The same name without the mark.
             Some(_) => self.remove_state(&point.name),
+            // One that could not be read stays until this one is there.
             None => {}
         }
         if !point.pages.iter().all(|p| self.pages.contains_key(p)) {
@@ -926,6 +994,14 @@ impl Shelf {
     /// The state, then its head: a state without one does not count.
     fn put_state(&mut self, point: &Point, body: Vec<u8>) -> Result<(Head, u64)> {
         let (bytes, seal) = self.put('s', &point.name, body)?;
+        // In the place of one that could not be read, whose head goes with it.
+        if let Some((_, before)) = self.unread.remove(&point.name) {
+            self.bytes = self.bytes.saturating_sub(before);
+            self.erase('h', &point.name);
+            if self.unread.is_empty() {
+                self.unsure.clear();
+            }
+        }
         let head = Head {
             point: point.clone(),
             seal,
@@ -936,8 +1012,8 @@ impl Shelf {
         match self.put('h', &point.name, head.body()) {
             Ok((more, _)) => Ok((head, more)),
             Err(e) => {
-                let _ = fs::remove_file(self.path('s', &point.name));
                 self.bytes = self.bytes.saturating_sub(bytes);
+                self.erase('s', &point.name);
                 Err(e)
             }
         }
@@ -1045,13 +1121,32 @@ impl Shelf {
             let _ = fs::remove_file(&temporary);
             return Err(e.into());
         }
-        self.bytes += bytes;
+        // In the place of one that could not be removed.
+        let before = self.stuck.remove(&(kind, *name)).unwrap_or(0);
+        self.bytes = self.bytes.saturating_sub(before) + bytes;
         Ok((bytes, tag.into()))
     }
 
-    /// Reads and opens a record: what is in it, and its last bytes. One that does not open is
-    /// removed; one that cannot be read now stays ([`is_lost`]).
+    /// [`Shelf::read`]. A record that does not open is removed; one that cannot be read now stays
+    /// ([`is_lost`]).
     fn get(&mut self, kind: char, name: &Name, bytes: u64) -> Result<(Vec<u8>, [u8; TAG])> {
+        let opened = self.read(kind, name, bytes);
+        let useless = match &opened {
+            Ok(_) => false,
+            Err(ShelfError::Io(e)) => is_lost(e),
+            Err(_) => true,
+        };
+        if useless {
+            match kind {
+                'p' => self.remove_page(name),
+                _ => self.remove_state(name),
+            }
+        }
+        opened
+    }
+
+    /// Reads and opens a record: what is in it, and its last bytes.
+    fn read(&mut self, kind: char, name: &Name, bytes: u64) -> Result<(Vec<u8>, [u8; TAG])> {
         let begun = Instant::now();
         let read = (|| {
             let mut f = fs::File::open(self.path(kind, name))?;
@@ -1083,74 +1178,83 @@ impl Shelf {
             Ok((body, tag))
         });
         self.traffic.open_s += begun.elapsed().as_secs_f64();
-        let useless = match &opened {
-            Ok(_) => false,
-            Err(ShelfError::Io(e)) => is_lost(e),
-            Err(_) => true,
-        };
-        if useless {
-            match kind {
-                'p' => self.remove_page(name),
-                's' if self.points.contains_key(name) => self.remove_state(name),
-                _ => {
-                    let _ = fs::remove_file(self.path(kind, name));
-                }
-            }
-        }
         opened
     }
 
     fn remove_page(&mut self, name: &Name) {
-        let _ = fs::remove_file(self.path('p', name));
         self.loose.remove(name);
+        self.unsure.remove(name);
         let bytes = self.pages.remove(name).unwrap_or(0);
         self.bytes = self.bytes.saturating_sub(bytes);
+        self.erase('p', name);
     }
 
     /// The head goes first: what is left of a state does not count.
     fn remove_state(&mut self, name: &Name) {
-        let _ = fs::remove_file(self.path('h', name));
-        let _ = fs::remove_file(self.path('s', name));
         if let Some(e) = self.points.remove(name) {
             self.bytes = self.bytes.saturating_sub(e.bytes);
             self.need_no_more(&e.point.pages);
         }
+        self.erase('h', name);
+        self.erase('s', name);
     }
 
-    /// Removes pages no state needs.
-    pub fn drop_loose_pages(&mut self) {
-        for name in std::mem::take(&mut self.loose) {
-            self.remove_page(&name);
+    /// The same for one that could not be read, if it is one. With the last of them the pages that
+    /// were kept for them are loose.
+    fn remove_unread(&mut self, name: &Name) {
+        if let Some((_, bytes)) = self.unread.remove(name) {
+            self.bytes = self.bytes.saturating_sub(bytes);
+            self.erase('h', name);
+            self.erase('s', name);
+            if self.unread.is_empty() {
+                self.unsure.clear();
+            }
         }
     }
 
-    /// Removes pages without a state, then the states of another origin, then the others, each
-    /// from the one used longest ago, until at most `bytes` are left. What is held stays.
+    /// Removes pages no state needs, as far as that is known.
+    pub fn drop_loose_pages(&mut self) {
+        let unsure = &self.unsure;
+        let useless: Vec<Name> = self.loose.extract_if(|p| !unsure.contains(p)).collect();
+        for name in &useless {
+            self.remove_page(name);
+        }
+    }
+
+    /// Removes pages without a state, then the states of another origin, then those that could not
+    /// be read, then the others, each from the one used longest ago, until at most `bytes` are
+    /// left. What is held stays. Where files cannot be removed the others stay as well.
     fn shrink_to(&mut self, bytes: u64) {
         if self.bytes > bytes {
             self.drop_loose_pages();
         }
-        while self.bytes > bytes {
+        let stuck = self.stuck.len();
+        while self.bytes > bytes && self.stuck.len() == stuck {
             let oldest = self
                 .points
                 .iter()
                 .filter(|(n, _)| self.held.iter().all(|h| h.name != **n))
                 .min_by_key(|(_, e)| (!e.foreign, e.last_used))
-                .map(|(n, _)| *n);
-            let Some(name) = oldest else {
-                return;
-            };
-            self.remove_state(&name);
+                .map(|(n, e)| (*n, e.foreign));
+            let unread = self.unread.iter().min_by_key(|(n, (time, _))| (*time, **n));
+            match (oldest, unread.map(|(n, _)| *n)) {
+                (Some((name, true)), _) | (Some((name, _)), None) => self.remove_state(&name),
+                (_, Some(name)) => self.remove_unread(&name),
+                (None, None) => return,
+            }
             self.drop_loose_pages();
         }
     }
 }
 
-/// Whether a file begins like this; `false` too if it cannot be read.
-fn starts_with(path: &Path, magic: &[u8; 8]) -> bool {
+/// Whether a file begins like this.
+fn starts_with(path: &Path, magic: &[u8; 8]) -> io::Result<bool> {
     let mut begin = [0; 8];
-    let read = fs::File::open(path).and_then(|mut f| f.read_exact(&mut begin));
-    read.is_ok() && begin == *magic
+    match fs::File::open(path).and_then(|mut f| f.read_exact(&mut begin)) {
+        Ok(()) => Ok(begin == *magic),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// What a record is bound to besides its content.
@@ -1260,6 +1364,26 @@ mod tests {
             assert_eq!(s.state(&point.name).unwrap(), vec![0x0909_0909; 10_000]);
         }
         assert_eq!(fs::read(&file).unwrap(), before);
+        // Without its head again, and it cannot be read: it stays.
+        #[cfg(unix)]
+        {
+            let (head, away) = (
+                dir.join(format!("h-{}", hex(&point.name))),
+                dir.join("away"),
+            );
+            fs::remove_file(head).unwrap();
+            fs::rename(&file, &away).unwrap();
+            std::os::unix::fs::symlink(&file, &file).unwrap();
+            let s = open();
+            assert!(fs::symlink_metadata(&file).is_ok(), "it was thrown away");
+            assert_eq!((s.len(), s.unread()), (0, 1));
+            assert!(s.has_page(&point.pages[0]) && !s.unread_because().is_empty());
+            drop(s);
+            fs::rename(&away, &file).unwrap();
+            let mut s = open();
+            assert_eq!((s.len(), s.unread()), (1, 0));
+            assert_eq!(s.state(&point.name).unwrap(), vec![0x0909_0909; 10_000]);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

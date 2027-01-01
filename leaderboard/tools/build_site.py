@@ -21,7 +21,7 @@ What it does:
    docs/expected-speed.md and the checks without a GPU from README.md, each in a section of its own.
    show.py (the dial and the race) and story.py (reasons, checks, repairs) draw the upper part from the same files.
    The page takes text and values from the files, so they exist once, and is not built if a table is
-   not as the page expects. figures.py compares those tables with docs/speed-0.3.2.json.
+   not as the page expects. figures.py compares those tables with docs/speed-0.3.3.json.
    The comparison is our own measurement and never part of the community tables.
 
 Rankings and every speed column use the English series only. Series in other languages

@@ -52,7 +52,12 @@ fn next_turn(t: &Table, i: usize, max: u32) -> Request {
 }
 
 fn whole(t: &Table) {
-    for (i, u) in t.users.iter().enumerate() {
+    whole_but(t, usize::MAX);
+}
+
+/// The same but for user `left`.
+fn whole_but(t: &Table, left: usize) {
+    for (i, u) in t.users.iter().enumerate().filter(|u| u.0 != left) {
         assert_eq!(u.got.len() as u32, u.request.max_tokens, "user {i}");
     }
 }
@@ -263,6 +268,57 @@ fn the_next_in_the_background_has_its_own_count_of_held_tokens() {
     t.ask(next);
     t.play();
     assert!(t.users[3].cached >= Some(500), "{:?}", t.users[3].cached);
+}
+
+/// One in the background was broken off and looks for its conversation on disk. Another one behind
+/// it leaves the queue: what was kept for the first one stays its own, and is not counted as
+/// found.
+#[test]
+fn who_leaves_the_background_takes_nothing_from_the_one_broken_off() {
+    for memory_is_short in [false, true] {
+        // Only the long one asks the disk, and what is read of it is too short to be written.
+        let (_dir, disk) = on_disk(&format!("left{memory_is_short}"), NEVER, 2000);
+        let c = EngineConfig {
+            background: true,
+            disk: Some(disk),
+            ..config(false)
+        };
+        let mut t = Table::new(c, ROOM);
+        let behind = |request| Request {
+            background: true,
+            ..request
+        };
+        let steps = |t: &Table| {
+            let did = t.did();
+            did.iter().filter(|d| matches!(d, Did::Read(11, _))).count()
+        };
+        t.ask(behind(ask(11, 3000, 5)));
+        t.until("a part is read", |t| steps(t) > 4);
+        t.ask(ask(12, 100, 60));
+        t.until("it is broken off", |t| {
+            t.engine.stats().background_stops > 0
+        });
+        t.ask(behind(ask(13, 100, 5)));
+        t.stage.let_disk(0);
+        t.until("it asks the disk", |t| {
+            t.users[1].ended && t.stage.disk_owes() > 0
+        });
+        t.answers.lock().unwrap()[2].cancel();
+        t.until("the other one has left", |t| t.users[2].ended);
+        if memory_is_short {
+            // What is idle goes now, pass by pass.
+            t.machine.short.store(1, Relaxed);
+            t.ask(ask(14, 100, 40));
+            t.until("somebody else has an answer", |t| t.users[3].ended);
+            t.machine.short.store(0, Relaxed);
+        }
+        t.stage.let_disk(u64::MAX);
+        t.play();
+        whole_but(&t, 2);
+        assert_eq!(t.users[0].cached_at_end, Some(0), "it has read all itself");
+        // 24 parts, and one more for where it was broken off.
+        assert!(steps(&t) <= 25, "{} parts are read", steps(&t));
+    }
 }
 
 /// One writes, and what lies idle beside it is written to disk only when its memory is needed.
@@ -559,6 +615,61 @@ fn who_comes_from_the_disk_passes_a_long_prompt() {
         t.play();
         whole(&t);
     }
+}
+
+/// One place is free, and the conversation of the one that is next comes from disk. It keeps its
+/// place meanwhile: who comes behind it waits. Without [`EngineConfig::fetch_ahead`] that one goes
+/// first.
+#[test]
+fn nobody_takes_the_place_of_one_at_the_disk() {
+    for fetch_ahead in [false, true] {
+        let two = EngineConfig {
+            fetch_ahead,
+            max_active: 2,
+            ..config(false)
+        };
+        let (_dir, mut t) = one_on_disk(&format!("place{fetch_ahead}"), two);
+        t.ask(ask(13, 40, 400));
+        t.until("it writes", |t| t.users[3].got.len() > 3);
+        t.stage.let_disk(0);
+        let next = next_turn(&t, 1, 20);
+        t.ask(next);
+        t.until("it asks the disk", |t| t.stage.disk_owes() > 0);
+        t.ask(ask(14, 60, 5));
+        (0..5).for_each(|_| t.round());
+        let let_in = t.users[5].cached.is_some();
+        assert_eq!(let_in, !fetch_ahead, "fetch_ahead: {fetch_ahead}");
+        t.stage.let_disk(u64::MAX);
+        t.play();
+        whole(&t);
+        assert!(t.users[4].cached >= Some(1390), "{:?}", t.users[4].cached);
+        assert_eq!(t.users[4].first < t.users[5].first, fetch_ahead);
+    }
+}
+
+/// What was fetched ahead has to go again before there is a place for its request: it is fetched
+/// once more, and not read.
+#[test]
+fn what_was_fetched_ahead_and_had_to_go_is_fetched_again() {
+    let ahead = EngineConfig {
+        fetch_ahead: true,
+        max_active: 1,
+        ..config(false)
+    };
+    let (_dir, mut t) = one_on_disk("again", ahead);
+    t.ask(ask(13, 40, 400));
+    let next = next_turn(&t, 1, 5);
+    t.ask(next);
+    t.until("it is there", |t| t.engine.stats().disk_fetched_ahead == 1);
+    // Another program needs the memory of all that lies idle.
+    t.machine.short.store(1, Relaxed);
+    t.until("it has gone", |t| t.machine.open.load(Relaxed) == 1);
+    t.machine.short.store(0, Relaxed);
+    assert!(!t.users[3].ended && t.users[4].cached.is_none(), "too late");
+    t.play();
+    whole(&t);
+    assert_eq!(t.engine.stats().disk_fetched, 2);
+    assert!(t.users[4].cached >= Some(1390), "{:?}", t.users[4].cached);
 }
 
 /// With separate keys a request without one leaves nothing behind, also if it was broken off and

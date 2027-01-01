@@ -93,21 +93,11 @@ fn nothing_goes_back_while_work_may_be_under_way() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-unsafe extern "C" {
-    fn atexit(f: extern "C" fn()) -> i32;
-}
-
-extern "C" fn report() {
-    println!("too early: {}", null_driver::given_back_too_early());
-}
-
 /// The way of `moe serve`: the process ends inside the run, and nobody tidies up before.
 #[test]
 fn a_guarded_process_ends_before_anything_goes_back() {
     const CHILD: &str = "MOE_TEST_GUARDED_CHILD";
     if let Ok(answer) = std::env::var(CHILD) {
-        // SAFETY: a plain function that lives as long as the process.
-        unsafe { atexit(report) };
         moe_vk::audit::start_guarded(None, true).unwrap();
         let mut gpu = open(true);
         let a = gpu.create_buffer(4096).unwrap();
@@ -148,7 +138,7 @@ fn a_guarded_process_ends_before_anything_goes_back() {
             text.contains("recorded") && text.contains("safety stop"),
             "{text}"
         );
-        assert!(text.contains("too early: 0"), "{text}");
+        assert!(!text.contains(null_driver::TOO_EARLY), "{text}");
         assert!(
             !text.contains("came back") && !text.contains("device_closed"),
             "{text}"

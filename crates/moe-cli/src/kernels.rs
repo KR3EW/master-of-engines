@@ -687,6 +687,95 @@ mod tests {
         assert!(!crooked_rows(false, &made, &rows).is_empty());
     }
 
+    /// A start that cannot have the selection in one kernel says so, and only such a start.
+    #[test]
+    fn a_start_says_when_the_selection_stays_in_several_kernels() {
+        if !alone("a_start_says_when_the_selection_stays_in_several_kernels") {
+            return;
+        }
+        moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
+        let root = moe_format::testing::TempDir::new("select").unwrap();
+        let (dir, file) = (root.path().join("headers"), root.path().join("p.json"));
+        write_headers(&dir).unwrap();
+        let access = moe_vk::cache_list::parse_access(profile::ACCESS).unwrap();
+        let access = std::sync::Arc::new(access);
+        for (context, format, one, says) in [
+            (24576, "f32", true, None),
+            (32768, "f32", true, None),
+            (49152, "f32", true, Some("--max-context 32768")),
+            (131_072, "f32", true, Some("--grow-context")),
+            (262_144, "fp8", true, Some("--grow-context")),
+            (49152, "f32", false, None),
+        ] {
+            let mut text = profile::preset().unwrap();
+            text["long_conversation_format"] = format.into();
+            if one {
+                text["write"]["fast"]["index_select"] = "one".into();
+            }
+            std::fs::write(&file, text.to_string()).unwrap();
+            let context_text = context.to_string();
+            let mut more = vec!["--max-context", &context_text];
+            if profile::GROWN.contains(&context) {
+                more.push("--grow-context");
+            }
+            let args = Traced::settings_of(root.path(), &text, &more);
+            let said = args.index_select_unused();
+            let what = format!("{context} {format} {one}: {said:?}");
+            assert_eq!(said.is_some(), says.is_some(), "{what}");
+            assert!(said.iter().all(|s| s.contains(says.unwrap())), "{what}");
+            // What it says is what the walk of this start uses.
+            let kinds = (false, None, None);
+            let made = walk(&dir, &file, context, 4096, kinds, (None, None), &access).unwrap();
+            let used = made.iter().any(|(s, _)| s.glsl.contains("idx-select/"));
+            assert_eq!(used, one && said.is_none(), "{what}");
+        }
+    }
+
+    /// The modules of a start as it is from the second one on, with these switches of `moe tune`:
+    /// the default weights and the screened head.
+    fn modules_with(dir: &Path, names: &[&str]) -> std::collections::BTreeSet<String> {
+        let file = dir.with_extension("json");
+        let mut profile = profile::preset().unwrap();
+        crate::tune_rules::apply(&mut profile, names);
+        std::fs::write(&file, profile.to_string()).unwrap();
+        let access = moe_vk::cache_list::parse_access(profile::ACCESS).unwrap();
+        let kinds = (true, Some(crate::calibrate::Accuracy::Fast), None);
+        let none = (None, None);
+        let made = walk(dir, &file, 24576, 4096, kinds, none, &access.into()).unwrap();
+        made.into_iter().map(|(source, _)| source.module).collect()
+    }
+
+    /// What the built-in profile may take along before a device has run it ([`crate::ready`]):
+    /// the very modules it has without, and passes and drafts cut and ordered as they are.
+    #[test]
+    fn ready_switches_bring_no_kernel() {
+        if !alone("ready_switches_bring_no_kernel") {
+            return;
+        }
+        moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
+        let root = moe_format::testing::TempDir::new("ready").unwrap();
+        let dir = root.path().join("headers");
+        write_headers(&dir).unwrap();
+        let usual = modules_with(&dir, &[]);
+        assert!(usual.len() > 100, "{}", usual.len());
+        assert_eq!(modules_with(&dir, crate::ready::LIST), usual);
+        // The comparison sees a switch that does bring some.
+        assert_ne!(modules_with(&dir, &["head_scan"]), usual);
+
+        let plans = |names: &[&str]| {
+            let mut text = profile::preset().unwrap();
+            crate::tune_rules::apply(&mut text, names);
+            let more = ["--max-context", "24576", "--users", "8"];
+            let t = Traced::with_text(&text, &more, |_| {});
+            let gpu = t.vk.gpu().allocated_bytes();
+            (t.vk.write_plans(), t.vk.draft_plans(), gpu)
+        };
+        let usual = plans(&[]);
+        assert!(!usual.0.is_empty() && !usual.1.is_empty());
+        assert_eq!(plans(crate::ready::LIST), usual);
+        assert_ne!(plans(&["draft_order"]).1, usual.1);
+    }
+
     /// Records of the eight attention layers, and their bytes.
     const LAYERS: u64 = 8;
     const RECORD: u64 = 2048;

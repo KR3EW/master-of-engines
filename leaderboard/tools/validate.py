@@ -54,7 +54,7 @@ FORMATS_WITHOUT_CONDITIONS = ("0.3", "0.2")
 RETIRED_SCHEMA_VERSIONS = ("0.1",)
 # The language of the series that is ranked and compared with other engines.
 RANKED_LANGUAGE = "en"
-SUPPORTED_SUITE_VERSIONS = ("0.2", "0.1")
+SUPPORTED_SUITE_VERSIONS = ("0.3", "0.2", "0.1")
 MAX_BYTES_DEFAULT = 256 * 1024
 RESULTS_DIR = "leaderboard/results"
 FORMAT_EPOCH = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)

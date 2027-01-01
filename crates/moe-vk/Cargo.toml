@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }
+libc = "0.2"
 moe-core = { path = "../moe-core" }
 moe-format = { path = "../moe-format" }
 moe-pack = { path = "../moe-pack" }

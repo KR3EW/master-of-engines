@@ -1,10 +1,11 @@
-# Expected speed of 0.3.2
+# Expected speed of 0.3.3
 
-> **Calculated, not measured.** Nothing new in 0.2.2 or later has run on a device, 0.3.2 included.
+> **Calculated, not measured.** Nothing new in 0.2.2 or later has run on a device, 0.3.3 included.
 > Measured values exist only for older versions. They are listed separately below the projections.
 
-**We do not claim that 0.3.2 is faster than 0.3.1.** Nothing new in 0.3.2 is counted here. Where a value differs from the page of 0.3.1, we calculate
-better, and [a table below](#what-changed-against-the-page-of-031) says how.
+**We do not claim that 0.3.3 is faster than 0.3.2.** Nothing new in 0.3.3 is counted here, and every value is the same as for 0.3.2. What is new can be
+faster in one special case, a [whole numbered file](#--copy-numbered) that is written again. Where a value differs from the page of 0.3.1, we
+calculate better, and [a table below](#what-changed-against-the-page-of-031) says how.
 
 **Rather expect less.** We compared 54 older calculations of ours with what the device showed later: the median gain was 77 % of the
 calculated one. 25 of the 54 gave between two thirds and one and a half times of it, 7 gave more, 11 only a part, and 11 nothing or a loss.
@@ -44,14 +45,15 @@ Values without an arrow are measurements of 0.1.2. 0.2.0 was never measured with
 
 - **In brackets:** from "no switch helps" to "every switch reaches its upper estimate". It is a range of assumptions, not of measurements.
 - **Out of the box** is `moe serve` with the device profile and, for several users, `--users`. **`serve.sh` as it is** includes switches that round
-  differently and can change single tokens. What is new in 0.3.2 is off in both. [`moe tune`](tuning.md) measures the switches on your machine.
-- **Use `scripts/serve.sh` from `main`.** The one in the source archive of the tag `v0.3.2` does not know this version yet and starts it without the
+  differently and can change single tokens. What is new in 0.3.3 is off in both. [`moe tune`](tuning.md) measures the switches on your machine.
+- **Use `scripts/serve.sh` from `main`.** The one in the source archive of the tag `v0.3.3` does not know this version yet and starts it without the
   switches, so its speed is that of "Out of the box".
 - **Whole round** counts from sending the requests to the last word of the last user. It includes the waiting that the other rows leave out, so
   it is the fairer number. All users start at the same moment. If requests come one after the other, reading prompts together gains nothing.
 - **Reasoning and free prose are separate rows.** A long answer is mostly reasoning, and that is easier to draft than prose.
 - **Writing code** is code the model was given, replayed on a processor. Code it writes by itself has never been measured.
-- **191 for editing a file needs `--copy-blocks`.** It does not go together with `--copy-numbered`.
+- **191 for editing a file needs `--copy-blocks`.** For a file shown with line numbers it needs `--copy-numbered` too; up to 0.3.2
+  the two do not go together.
 - **Other accuracy modes, also calculated:** `plain`, which a server uses until the weights are packed, writes about 1 % faster. `near` is
   5 to 6 % slower than `plain` for one user and 3 to 4 % for eight.
 - **Do not add gains up.** Every cell is a calculation of its own.
@@ -119,7 +121,7 @@ Value = measurement + share × (calculated with `serve.sh` − measurement). The
   texts, and can therefore be a little above the column with 77 %.
 - **Reading 18k tokens** is the program out of the box. The switches are not calculated for that length.
 - **Rows that were never measured have no starting point.** They show the range we calculate with `serve.sh`, whatever the share.
-- The [project page](https://kr3ew.github.io/master-of-engines/#race) has a dial for every share from 0 to 100 %. All numbers as a file: [speed-0.3.2.json](speed-0.3.2.json).
+- The [project page](https://kr3ew.github.io/master-of-engines/#race) has a dial for every share from 0 to 100 %. All numbers as a file: [speed-0.3.3.json](speed-0.3.3.json).
 
 ## The same calculation, tested on 0.2.0
 
@@ -148,9 +150,25 @@ measurement, so this checks the method and is not a blind forecast.
 
 Unchanged: editing a file, 4 and 8 users with `serve.sh`, 8 users out of the box, reading out of the box, long conversations.
 
-## What is new in 0.3.2: no value for its speed
+## What is new in 0.3.3: no value for its speed
 
-Most of 0.3.2 is repairs. Its new switches are off by default, also in `scripts/serve.sh`, except for one with `--accuracy close`. None has run on a
+All new switches are off by default, also in `scripts/serve.sh`. None has run on a device. Calculated or replayed, each alone; **do not add
+them to the tables:**
+
+| | What it is about | Calculated |
+|---|---|---|
+| `--copy-numbered` together with `--copy-blocks` | writing a whole file again that was shown with line numbers | 42 % less modelled time than `--copy-numbered` alone; nearly nothing in recorded work of coding agents |
+| `write.fast.index_select` = `one` | writing in conversations of more than 2,048 tokens | no value; it can be slower |
+| `--probe-drafts` | two to four people writing | no value; one whose drafts are seldom right can write slower |
+| `--ready-switches on` | `moe serve` without `scripts/serve.sh`, which has both of its switches on anyway | nothing beyond the columns with `serve.sh` |
+
+The first row is [replayed below](#--copy-numbered), with everything it assumes.
+
+What we could check without a GPU is on [a page of its own](verification-0.3.3.md).
+
+## What came with 0.3.2: no value for its speed
+
+Its switches are off by default, also in `scripts/serve.sh`, except for one with `--accuracy close`. None has run on a
 device. Calculated or replayed, each alone; **do not add them to the tables:**
 
 | | What it is about | Calculated |
@@ -164,7 +182,7 @@ device. Calculated or replayed, each alone; **do not add them to the tables:**
 - **The repairs of `join` and of conversations on disk are about answers and crashes, not about speed.**
 - `moe tune --repeat` and `--mixed` change how switches are measured, not how fast they are.
 
-What we could check without a GPU is on [a page of its own](verification-0.3.2.md).
+What we could check without a GPU then: [verification of 0.3.2](verification-0.3.2.md).
 
 ## What came with 0.3.1: no value for its speed
 
@@ -198,8 +216,8 @@ number of rows. It is not a time.
 | only a patch | 36 | 13,640 → 12,610 | −4.2 % | 8 |
 | something else, unrelated to the file | 84 | 29,588 → 29,588 | 0.0 % | 0 |
 
-- **It is not a comparison with the usual start.** `scripts/serve.sh` turns `--copy-blocks` on and leaves it out when you ask for
-  `--copy-numbered`. Which of the two is faster for numbered files, we have not calculated.
+- **It is not a comparison with the usual start.** `scripts/serve.sh` turns `--copy-blocks` on. Up to 0.3.2 it leaves it out when you ask
+  for `--copy-numbered`; from 0.3.3 on it takes both, see below.
 - **How well the draft head of the model guesses is assumed.** With two other assumptions the whole files
   cost 14.1 and 19.6 % less instead of 14.8.
 - **It can cost more:** up to 5.8 % for a whole file and 4.3 % for a patch under the main assumption.
@@ -207,6 +225,26 @@ number of rows. It is not a time.
 - The edits follow fixed rules and are not answers of the model. Passes are the sum of two random seeds.
 - JSON in the middle of other text is not recognized, and then nothing is gained. We do not expect a gain in everyday use, where few
   answers give back a whole numbered file.
+
+**Together with `--copy-blocks`** (new in 0.3.3), replayed on January 1, 2027, without the model and without a GPU. 145 edits, 61 of
+them real changes from the history of this repository and 84 made by rule, each shown as two forms of a listing. The price of a block
+has never been measured on a device, so these are modelled times, not tokens per second:
+
+| The answer gives back | Cases | Modelled time with both, against `--copy-numbered` alone | against `--copy-blocks` alone |
+|---|---:|---:|---:|
+| the whole file as JSON | 290 | −42 % | −59 % |
+| the changed passages, old and new | 290 | −5 % | −16 % |
+| prose that quotes the file | 290 | −6 % | −17 % |
+| a unified diff | 290 | 0 % | −3 % |
+| prose that has nothing of the file | 290 | 0 % | 0 % |
+| a file that came without numbers | 145 | −43 % | 0 % |
+
+- **Most of it comes from files with few changes.** Of the 290 whole files 165 gain 8 % or more against the better of the two, and 37
+  take over 1 % longer. Where every few words change, blocks bring nothing.
+- **In recorded work of coding agents it hardly shows:** 0.4 % for 400 calls that write a file, 1 % for 400 patches, nothing for 300 other
+  calls. Other models wrote them, and they seldom give back a whole file they have read.
+- With a block priced a fifth higher, both together still take 37 % less time for whole files than `--copy-numbered` alone.
+- Blocks round differently, so this belongs to the column of switches that can change single tokens.
 
 ### `--first-token-first on`
 

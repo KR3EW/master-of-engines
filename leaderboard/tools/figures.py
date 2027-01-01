@@ -1,4 +1,4 @@
-"""Checks the numbers of the page before it is built: the tables in docs/ against docs/speed-0.3.2.json, and the README against docs/.
+"""Checks the numbers of the page before it is built: the tables in docs/ against docs/speed-0.3.3.json, and the README against docs/.
 
 Standard library only. The page shows nothing of its own: show.py and story.py read the tables, and this module makes sure that the tables are
 what was calculated. A number that differs stops the build.

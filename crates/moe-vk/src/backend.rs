@@ -234,7 +234,8 @@ pub struct VkOptions {
     /// path (expert kernels, the rest of the MoE sublayers, GDP mixers, dense
     /// feed-forward, attention, head, MTP block, the rest) and add up the
     /// time per part in [`PassCounters::gpu_seconds`]. Off: the programs have
-    /// no timestamp commands.
+    /// no timestamp commands. On: a draft never shares a submission with its pass, whatever
+    /// [`VkBackend::set_join`] says, because their times could not be told apart.
     pub gpu_timestamps: bool,
     /// With [`VkOptions::gpu_timestamps`]: a timestamp wherever the kind of
     /// kernel changes inside a part, the time keyed `part:kind` (the GDP
@@ -243,7 +244,9 @@ pub struct VkOptions {
     /// the shared expert and the expert kernels of a MoE sublayer; the
     /// head's kernels). For measurements: the keys of the coarse parts then
     /// hold only what no finer key took. A model with more kinds of stages
-    /// per program than the timestamp queries of a program is refused.
+    /// per program than the timestamp queries of a program is refused. A chain of
+    /// draft steps gets one at every barrier, keyed `draft_step/<number> step <k>: <kernels>`
+    /// (step 0: what the pass before left to copy, and what runs beside it).
     pub gpu_timestamps_fine: bool,
     /// With [`VkOptions::gpu_timestamps`]: write the GPU seconds per part,
     /// summed since the start, and the passes per row stage into this JSON

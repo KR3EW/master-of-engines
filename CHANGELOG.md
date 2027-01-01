@@ -1,8 +1,85 @@
 # Changelog
 
-## Unreleased
+## 0.3.3
 
-- JPEG files whose Adobe marker names an unknown colour transform (not 0, 1 or 2) are read instead of refused, as libjpeg-turbo does.
+**This build has not run on a Radeon,** like everything new since 0.2.2. The [verification report](docs/verification-0.3.3.md) says what was
+checked without one and what is open. It is not calculated to be faster than 0.3.2. Every new switch is off by default, in `scripts/serve.sh` too.
+
+### Before you update from 0.3.2
+
+- **Use the kernel cache of this release.** Five kernels are new, and the two caches cannot be exchanged.
+- **If you use `--tuned`, run `moe tune` again.** The results of 0.3.2 are not used; the start says so and goes on without them.
+- **Conversations on disk are read again once.** The old files stay until their space is needed.
+- **Packed weights stay** if they were made after the last change of the model files.
+
+### To go back to 0.3.2
+
+- **Write the service again** with the `serve.sh` of 0.3.2 if you had written it with `--switches-off` or `--copy-numbered`. It names options
+  that 0.3.2 refuses, and would not start.
+- **Take every other option and profile key that is new here out of your own calls and profiles,** such as `--probe-drafts` and
+  `--ready-switches`. 0.3.2 does not start with them, whatever their value.
+- Its kernel cache, its results of `moe tune` and its saved conversations count again. Packed weights are used by both.
+
+### New
+
+- `moe-bench` measures how fast the visible answer is written, apart from the reasoning: `write-prose` and `write-code`, and both
+  behind a prompt of 18,000 tokens (`--scenarios writing`). The older tasks mostly stop before the answer begins. A run whose
+  answer is cut off, too short or cannot be counted does not count and says why. Suite version 0.3; all other tasks are
+  unchanged, and so is the result format. It has not run against a real model yet. See [visible answers](docs/methodology.md#visible-answers).
+- `scripts/measure.sh` measures a machine with one command: it looks at the system, starts the server without and then with the
+  switches of `serve.sh`, runs four short tasks with `moe-bench`, and writes one file without private data. It sends nothing. It stops
+  after 45 minutes or when the GPU gets too hot. Tested with a stand-in for the server, not on a device. See
+  [Help us test](docs/help-us-test.md#what-measuresh-does).
+- `write.fast.index_select` = `one` selects the positions of the attention in one kernel per layer instead of five behind a
+  barrier each: 32 steps less per pass in conversations of more than 2,048 tokens. The same bits. For contexts of up to 32,768
+  tokens without `--grow-context`; any other start says in the log that it keeps the separate ones. Off by default, not measured on
+  a device. It adds five kernels: a build of this needs a kernel cache made for it, that of 0.3.2 does not go with it.
+- `moe serve --ready-switches on` gives the built-in profile two switches that no device has measured yet: `--join-prompts 8` and
+  `draft_group` = `kept`. They keep every token and use no kernel the profile does not use anyway. With eight short prompts at once
+  the first answer begins later and, as calculated, the last one sooner. Off by default, not measured on a device. `--tuned` and
+  options you name win. `scripts/serve.sh --switches-off` names them as off.
+- `moe serve --pass-rule cost --probe-drafts` finds out while two to four people write whether drafts pay. Until now a starting
+  estimate that was too high for eight rows could keep drafts out until the restart. In replays of recorded drafts with assumed times
+  it drafts where that is faster for all together and stops where it is not. One user whose drafts are seldom right can still write slower than
+  without drafts. Off
+  by default, not measured on a device. `/v1/moe/stats` counts the tries under `draft_probes`. See
+  [several users](docs/several-users.md#finding-out-whether-drafts-pay).
+- `--copy-numbered` and `--copy-blocks` go together: long passages of a file that was shown with line numbers are checked in blocks as
+  well. `moe serve` no longer refuses the two, and `scripts/serve.sh --copy-numbered` keeps the `--copy-blocks` it adds where the
+  installed version takes both. In replays without the model, answers that wrote a whole numbered file again took 42 % less modelled time
+  than with `--copy-numbered` alone; everyday work of agents hardly changed. Single tokens can differ from those with `--copy-blocks`
+  alone. `--copy-numbered` stays off by default and is not measured on a device. See
+  [expected speed](docs/expected-speed.md#--copy-numbered).
+- `--copy-numbered` also finds listings of the forms `12→text` and `12: text`.
+
+### Fixed
+
+- `--copy-numbered` no longer takes a space from every line of an excerpt whose lines are all indented by an even number of spaces. Such an excerpt was hardly
+  copied before; the answers were right. Since 0.3.0.
+
+Both known problems of 0.3.2 are repaired:
+
+- **A read error while the server starts no longer removes conversations kept with `--disk-keep restarts`.** They stay, the log says
+  how many and why (`conversations_not_read`), and the next start tries again. Until then they are read again from the text your client
+  sends. Only what is gone, was damaged or belongs to another key is removed. Their space counts towards `--disk-bytes`, and when it is
+  needed they go before those in use. A file that cannot be removed counts as well.
+- **With `--background auto`, `cached_tokens` is right again** for a background request that was interrupted, also if another one leaves
+  the queue while its conversation is looked for on disk. What it had read is also no longer given up for that reason.
+
+Also:
+
+- **`--accuracy close` stays locked after an update** if `moe tune` found wrong numbers from its kernels, until `moe tune` has checked them
+  again with this version, driver and power setting. Since 0.2.1-rc.1 an update of MoE lifted the lock; up to 0.2.2 a new driver did too.
+- When a safety check stops the server, the process ends at once after the message. In all versions before, the graphics driver cleaned up first,
+  while it could still be translating kernels: that could crash or hang instead of ending with exit code 3. Not seen on a device.
+- JPEG files whose Adobe marker names an unknown colour transform (not 0, 1 or 2) are read instead of refused, as libjpeg-turbo does. Since 0.2.1-rc.1, which
+  brought `--vision`.
+
+### Tests
+
+- The random scenes of `tests/interplay` have a wider set (`MOE_INTERPLAY_WIDER=1`): answers that keep to a form, copied text,
+  conversations in host memory, a disk that has to keep something free. The scenes from before are unchanged.
+- `--fetch-ahead` has tests for who keeps a place while the disk works, and for a conversation that had to go before its turn.
 
 ## 0.3.2
 

@@ -311,6 +311,13 @@ pub struct Args {
     /// used, and the log says so.
     #[arg(long)]
     tuned: bool,
+    /// `on`: switches that no device has measured yet, but that keep every token and need no kernel
+    /// the built-in profile does not use anyway: `--join-prompts 8` and `draft_group` = `kept`
+    /// (docs/device-profile.md). How much faster they are is calculated only, and the first of
+    /// several answers that are asked for at once begins later. Results of `--tuned` and options you name win. `off` (default): the
+    /// profile as it is.
+    #[arg(long, value_parser = ["on", "off"])]
+    pub(crate) ready_switches: Option<String>,
     /// Print the memory plan of the Vulkan backend for these settings (weights and the
     /// estimated runtime buffers, from the headers alone) as JSON and exit without loading.
     #[arg(long)]
@@ -340,6 +347,14 @@ pub struct Args {
     /// `--copy-blocks`, changes in scheduling can change individual tokens.
     #[arg(long)]
     probe_widths: bool,
+    /// With `--pass-rule cost`, while two to four users write: compute drafts now and then even
+    /// where the times known so far speak against them, and decide for all users together who
+    /// drafts. Otherwise a starting estimate that is too high can keep drafts out until the
+    /// restart. First after four passes, then at most one in 16, none while a prompt of one of the
+    /// `--users` waits or is read. One whose drafts are seldom right can write slower than without
+    /// drafts. Off by default. With `--copy-blocks`, changes in scheduling can change individual tokens.
+    #[arg(long)]
+    probe_drafts: bool,
     /// Rule `limits`: most writing users with whom drafts are computed (default 1); with
     /// more, every user gets one row per pass. All drafting users get the same depth, as far
     /// as eight rows allow. A request overrides it with `draft: true` or `false`.
@@ -391,12 +406,13 @@ pub struct Args {
     #[arg(long, default_value = "off", value_parser = ["off", "asked", "auto"])]
     priority: String,
     /// Copy files with line numbers also without them: where a message of the user or the result
-    /// of a tool has at least four lines `12| text`, `12|text` or `12<tab>text` that count up,
-    /// an answer that writes the file again finds it as plain text and within JSON. A message that
-    /// is JSON as a whole is looked through, JSON in the middle of other text is not. The answers
-    /// are the same as without the switch and with otherwise the same settings. Needs copied rows
-    /// and drafts (not `--draft off`), and is refused with `--copy-blocks`, also where `--tuned` or
-    /// a profile switches them on: blocks can change tokens.
+    /// of a tool has at least four lines `12| text`, `12|text`, `12: text`, `12<tab>text` or
+    /// `12→text` that count up, an answer that writes the file again finds it as plain text and
+    /// within JSON. A message that is JSON as a whole is looked through, JSON in the middle of other
+    /// text is not. Without `--copy-blocks` the answers are the same as without the switch and with
+    /// otherwise the same settings. Goes together with `--copy-blocks`: then long passages of such a
+    /// file are checked in blocks too, and since blocks round differently, single tokens can differ
+    /// from those with `--copy-blocks` alone. Needs copied rows and drafts (not `--draft off`).
     #[arg(long)]
     copy_numbered: bool,
     /// `on`: a chat model opens its reasoning with a marker nobody sees. Expect it, and check it in
@@ -479,10 +495,11 @@ impl Args {
         self.sharing() != Sharing::default()
     }
 
-    fn sharing(&self) -> Sharing {
+    pub(crate) fn sharing(&self) -> Sharing {
         Sharing {
             pass_rule: self.pass_rule.clone(),
             probe_widths: self.probe_widths,
+            probe_drafts: self.probe_drafts,
             pass_users: self.pass_users,
             draft_users: self.draft_users,
             read_pause_ms: self.read_pause_ms,
@@ -521,6 +538,7 @@ impl Args {
 pub(crate) struct Sharing {
     pass_rule: Option<String>,
     probe_widths: bool,
+    probe_drafts: bool,
     pass_users: Option<u32>,
     draft_users: Option<u32>,
     read_pause_ms: Option<u32>,
@@ -543,6 +561,9 @@ impl Sharing {
         };
         if self.probe_widths && rule != PassRule::Cost {
             return Err("--probe-widths belongs to --pass-rule cost".into());
+        }
+        if self.probe_drafts && rule != PassRule::Cost {
+            return Err("--probe-drafts belongs to --pass-rule cost".into());
         }
         Ok(rule)
     }
@@ -595,8 +616,8 @@ fn draft_policy(
     })
 }
 
-/// `--copy-numbered`, which is of use only where chains are copied at all, and keeps the tokens
-/// only without blocks: with more to copy from, more of an answer would be rounded their way.
+/// `--copy-numbered`, which is of use only where chains are copied at all. It goes with blocks: with
+/// more to copy from, more of an answer is rounded their way, which whoever asks for them accepts.
 fn copies_numbered(
     args: &Args,
     backend: &model::BackendArgs,
@@ -607,18 +628,6 @@ fn copies_numbered(
     }
     if model::copy_rows(backend) == 0 {
         return Err("--copy-numbered needs --copy-rows or --device-profile".into());
-    }
-    if model::copy_blocks(backend) {
-        let instead = if backend.copy_blocks {
-            "leave out --copy-blocks"
-        } else if backend.tuned.is_some() {
-            "--tuned switched them on, leave it out"
-        } else {
-            "the device profile has them on, set \"copy_blocks\" to false there"
-        };
-        return Err(format!(
-            "--copy-numbered does not go with --copy-blocks, which can change tokens: {instead}"
-        ));
     }
     if draft_policy(args, backend, variable)? == moe_engine::Policy::Off {
         return Err(
@@ -713,6 +722,7 @@ pub(crate) fn share_passes(
     use moe_engine::PassRule;
     config.pass_rule = args.rule()?;
     config.probe_widths = args.probe_widths;
+    config.probe_drafts = args.probe_drafts;
     config.max_active = users;
     config.max_held = crate::profile::HELD;
     config.serial_prompts = true;
@@ -773,14 +783,14 @@ fn count_places(args: &Args, backend: &mut model::BackendArgs) -> Result<(), Str
 }
 
 pub fn run(args: &Args) -> Result<String, String> {
-    let mut chosen;
-    let args = if args.tuned {
-        chosen = args.clone();
+    let mut chosen = args.clone();
+    if args.tuned {
         log(&crate::tuned::use_in(&mut chosen)?);
-        &chosen
-    } else {
-        args
-    };
+    }
+    if let Some(line) = crate::ready::use_in(&mut chosen)? {
+        log(&line);
+    }
+    let args = &chosen;
     let mut backend = args.backend.clone();
     // Tests serve with a driver that computes nothing; a released program does not look.
     #[cfg(debug_assertions)]
@@ -793,13 +803,16 @@ pub fn run(args: &Args) -> Result<String, String> {
         crate::tuned::allow_close()?;
     }
     backend.resolve_profile()?;
+    if let Some(why) = backend.index_select_unused() {
+        log(&json!({"event": "index_select", "used": false, "reason": why}));
+    }
     // Older plans ignore scheduling options. Only validate them for a start or a new probe.
-    if !args.plan_only || args.probe_widths {
+    if !args.plan_only || args.probe_widths || args.probe_drafts {
         if backend.profile.is_some() || backend.users.is_some() {
             args.sharing().rule()?;
         } else if args.shares_passes() {
             return Err(
-                "--pass-rule, --probe-widths, --pass-users, --draft-users, --read-pause-ms, \
+                "--pass-rule, --probe-widths, --probe-drafts, --pass-users, --draft-users, --read-pause-ms, \
                  --join-prompts and --first-token-first need --users or --device-profile"
                     .into(),
             );
@@ -1524,11 +1537,18 @@ mod tests {
             .args
     }
 
-    /// Blocks round differently, whoever switched them on.
+    /// Blocks check what is copied without the numbers as well, whoever switched them on.
     #[test]
-    fn numbered_files_do_not_go_with_blocks() {
-        let e = run(&numbered_start(&["--copy-rows", "8", "--copy-blocks"])).unwrap_err();
-        assert!(e.contains("leave out --copy-blocks"), "{e}");
+    fn numbered_files_go_with_blocks() {
+        let both = |args: &Args| {
+            assert!(model::copy_blocks(&args.backend));
+            copies_numbered(args, &args.backend, None)
+        };
+        let named = numbered_start(&["--copy-rows", "8", "--copy-blocks"]);
+        assert_eq!(both(&named), Ok(true));
+        // The start goes on to the model, which is not there.
+        let e = run(&named).unwrap_err();
+        assert!(e.contains("/nonexistent/model"), "{e}");
 
         // What `--tuned` puts there, with and without the switch among the measured ones.
         let tuned = |switches: &[&'static str], more: &[&str]| {
@@ -1539,31 +1559,30 @@ mod tests {
             args.backend.tuned = Some(profile.to_string());
             args
         };
-        let e = run(&tuned(&["copy_blocks"], &[])).unwrap_err();
-        assert!(e.contains("--copy-blocks") && e.contains("--tuned"), "{e}");
-        let mut other = tuned(&["join"], &[]);
-        other.backend.resolve_profile().unwrap();
-        assert_eq!(copies_numbered(&other, &other.backend, None), Ok(true));
-
-        // A profile of one's own.
-        let mut profile = crate::profile::preset().unwrap();
-        profile["copy_blocks"] = true.into();
-        let file = std::env::temp_dir().join(format!("moe-numbered-{}.json", std::process::id()));
-        std::fs::write(&file, profile.to_string()).unwrap();
-        let said = run(&numbered_start(&[
-            "--device-profile",
-            file.to_str().unwrap(),
-        ]));
-        std::fs::remove_file(&file).unwrap();
-        let e = said.unwrap_err();
-        assert!(
-            e.contains("\"copy_blocks\"") && !e.contains("--tuned"),
-            "{e}"
-        );
+        let mut with = tuned(&["copy_blocks"], &[]);
+        with.backend.resolve_profile().unwrap();
+        assert_eq!(both(&with), Ok(true));
+        let mut without = tuned(&["join"], &[]);
+        without.backend.resolve_profile().unwrap();
+        assert!(!model::copy_blocks(&without.backend));
+        assert_eq!(copies_numbered(&without, &without.backend, None), Ok(true));
 
         // Without copied rows there are no blocks either, and nothing to copy.
         let e = run(&tuned(&["copy_blocks"], &["--copy-rows", "0"])).unwrap_err();
         assert!(e.contains("needs --copy-rows"), "{e}");
+    }
+
+    /// `scripts/serve.sh` asks the help whether this version takes both.
+    #[test]
+    fn the_help_says_that_numbered_files_go_with_blocks() {
+        use clap::CommandFactory;
+        let help = Line::command().render_long_help().to_string();
+        let words: Vec<&str> = help.split_whitespace().collect();
+        assert!(
+            words
+                .join(" ")
+                .contains("Goes together with `--copy-blocks`")
+        );
     }
 
     /// Without drafts no chain is copied. What counts is what the start would use.
@@ -1815,5 +1834,40 @@ mod tests {
         let mut config = moe_engine::EngineConfig::default();
         share_passes(&mut config, &args.sharing(), 8).unwrap();
         assert!(config.probe_widths);
+    }
+
+    #[test]
+    fn drafts_are_probed_when_asked_for_and_only_by_cost() {
+        let probes = |more: &[&str]| {
+            let line = [&["serve", "--model", "m"], more].concat();
+            let args = Line::try_parse_from(line).map_err(|e| e.to_string())?.args;
+            assert_eq!(args.shares_passes(), !more.is_empty());
+            let mut config = moe_engine::EngineConfig::default();
+            share_passes(&mut config, &args.sharing(), 4)?;
+            Ok::<_, String>((config.probe_drafts, config.probe_widths))
+        };
+        assert_eq!(probes(&[]), Ok((false, false)));
+        assert_eq!(probes(&["--pass-rule", "cost"]), Ok((false, false)));
+        let on = probes(&["--pass-rule", "cost", "--probe-drafts"]);
+        assert_eq!(on, Ok((true, false)));
+        for other in [
+            &["--probe-drafts"][..],
+            &["--probe-drafts", "--pass-rule", "count"],
+            &["--probe-drafts", "--pass-rule", "limits"],
+            &["--probe-drafts", "--pass-users", "3"],
+        ] {
+            let said = probes(other).unwrap_err();
+            assert!(
+                said.contains("--probe-drafts belongs to --pass-rule cost"),
+                "{said}"
+            );
+        }
+        let every: Vec<_> = crate::tune_rules::SWITCHES.iter().map(|s| s.name).collect();
+        assert!(!Sharing::of(&every).probe_drafts);
+        // A plan says so before it reads the model.
+        let line = "serve --model missing --users 4 --plan-only --probe-drafts";
+        let args = Line::try_parse_from(line.split(' ')).unwrap().args;
+        let error = run(&args).unwrap_err();
+        assert!(error.contains("--probe-drafts belongs to"), "{error}");
     }
 }

@@ -26,7 +26,7 @@ FORECAST_FILE = os.path.join("docs", "expected-speed.md")
 README_FILE = "README.md"
 OWN_ENGINE = "MoE "
 # The current release. A test compares it with the README and with the title of the forecast.
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 # The numbers of this version as a file, and the report on its checks; figures.py compares the tables with them.
 FIGURES_FILE = os.path.join("docs", "speed-%s.json" % VERSION)
 VERIFICATION_FILE = os.path.join("docs", "verification-%s.md" % VERSION)

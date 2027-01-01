@@ -377,21 +377,20 @@ pub fn allow_close() -> Result<(), String> {
     close_in(&crate::model::own_cache_dir()?, Key::here().ok().as_ref())
 }
 
-/// A measurement for exactly this key decides. Without one, wrong numbers with any driver lock it:
-/// that another driver does better has to be measured first.
+/// A measurement for exactly this key decides. Without one, wrong numbers with any driver and any
+/// version of this program lock it: that another one does better has to be measured first.
 fn close_in(dir: &Path, key: Option<&Key>) -> Result<(), String> {
     let result = |t: &Tuned| t.checks.get(FP8_WAVES).cloned();
     let here = key.and_then(|k| Tuned::find(dir, k).ok());
     let result = here.as_ref().and_then(result).or_else(|| {
-        let same =
-            |t: &Tuned| t.key.program == program() && key.is_none_or(|k| k.device == t.key.device);
+        let same = |t: &Tuned| key.is_none_or(|k| k.device == t.key.device);
         let old = Tuned::all(dir).into_iter().filter(same);
         old.filter_map(|t| result(&t)).find(|r| r != PASSED)
     });
     match result {
         Some(result) if result != PASSED => Err(format!(
             "--accuracy close is locked on this machine: `moe tune` found wrong numbers from its \
-             kernels ({result}). After a change of the driver `moe tune` checks them again"
+             kernels ({result}). Run `moe tune` to check them again, or start without --accuracy close"
         )),
         _ => Ok(()),
     }
@@ -488,6 +487,28 @@ mod tests {
         t.save(&d).unwrap();
         assert_eq!(close(Some(&next)), Ok(()));
         assert!(close(Some(&here)).is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Nor because there is another version of this program now.
+    #[test]
+    fn close_stays_locked_after_an_update() {
+        let d = dir("close-update");
+        let close = |key: Option<&Key>| close_in(&d, key);
+        let mut here = Key::sample();
+        here.program = program();
+        let mut before = here.clone();
+        before.program = "a version before".into();
+        let mut t = Tuned::new(before);
+        t.checks.insert(FP8_WAVES.into(), "wrong".into());
+        t.save(&d).unwrap();
+        for key in [Some(&here), None] {
+            assert!(close(key).unwrap_err().contains("locked"));
+        }
+        let mut t = Tuned::new(here.clone());
+        t.checks.insert(FP8_WAVES.into(), PASSED.into());
+        t.save(&d).unwrap();
+        assert_eq!(close(Some(&here)), Ok(()));
         std::fs::remove_dir_all(d).unwrap();
     }
 

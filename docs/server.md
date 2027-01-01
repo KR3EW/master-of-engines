@@ -400,6 +400,10 @@ on with limits that fit the disk ([user guide](user-guide.md#long-conversations)
 - **A disk that hangs or is slower than reading the prompt again** is not waited for. The prompt is read, and the log
   says so (`conversation_not_fetched`). With `f32` that begins somewhere below 40 MB per second (computed): USB sticks, SD
   cards and slow network drives are no use.
+- **Files that cannot be read when the server starts** (too many open files, say, or a disk that drops out) stay, and the next
+  start tries again. Until then these conversations are read again from their text, and the log says how many and why
+  (`conversations_not_read`). Their space counts towards `--disk-bytes`; when it is needed they go before those in use. Only
+  what is gone or was damaged is removed. Versions up to 0.3.2 removed them.
 - **A full disk** costs reading again, no answer. What could not be written is given up and counted in `disk_errors`, and the
   log says why (`conversation_not_saved`). But `--disk-bytes` knows only the server's own files: if less than that is free, the
   server can fill the disk for everybody else. `--disk-keep-free` prevents that. `scripts/serve.sh --disk` also takes no more
@@ -1064,6 +1068,8 @@ The engine of `moe serve` reports under `engine` in `/v1/moe/stats`, among other
   `last_s`);
 - `width_probes`, only with [`--probe-widths`](several-users.md#trying-wider-passes): for each number of rows (`rows`) the
   passes that tried it (`passes`) and those of them whose time counted (`measured`);
+- `draft_probes`, only with [`--probe-drafts`](several-users.md#finding-out-whether-drafts-pay): passes that computed drafts to
+  learn what so many rows take;
 - times (`prefill_seconds`, `pass_seconds`, `mtp_seconds`) and seeds (`seeds_chosen`, `last_seed`).
   `pass_seconds` and `mtp_seconds` are the time of the calls, with what the processor prepares and
   reads for them. **The time in which the GPU has nothing to do is in them,** so what is left between

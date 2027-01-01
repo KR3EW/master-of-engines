@@ -12,8 +12,8 @@ own column, but it did not run in this comparison: its values (†) are calculat
 The section on 0.2.0 below shows how.
 
 **MoE 0.2.2 and later are not in this comparison.** Nothing new in them has run on a device, so their
-speed is not known. That includes the current version, 0.3.2. All measured values of MoE here are of 0.1.2 and 0.2.0. What we
-expect of 0.3.2 is calculated: beside the newest version of every engine [below](#newer-versions-calculated-not-measured), and in full on
+speed is not known. That includes the current version, 0.3.3. All measured values of MoE here are of 0.1.2 and 0.2.0. What we
+expect of 0.3.3 is calculated: beside the newest version of every engine [below](#newer-versions-calculated-not-measured), and in full on
 [a page of its own](expected-speed.md).
 
 ## Speed
@@ -85,7 +85,7 @@ about 256 tokens and gets 256. Tokens per second of all users together, medians.
 Crucible holds the first texts back until nearly all prompts are read. That helps it in the speed table, where the clock starts with the first text:
 28 % ahead of MoE with four users and 46 % with eight. Over the whole round it is 8 % and 13 %. Loom's lead is real in both: 39 % over the
 whole round with four users. With eight users Crucible and Gufo are less than 3 % apart, a tie. ‡ and \* mean the same as above. Nobody has reported
-whole rounds for the newer versions of the other engines. For MoE 0.3.2 we calculate 112 to 127 for four users and 120 to 154 for
+whole rounds for the newer versions of the other engines. For MoE 0.3.3 we calculate 112 to 127 for four users and 120 to 154 for
 eight, from out of the box to `serve.sh`. Do not set that against the measured values of older versions above: the others have become faster too.
 [How we calculate it](expected-speed.md#speed-calculated-not-measured).
 
@@ -94,7 +94,7 @@ eight, from out of the box to `serve.sh`. Do not set that against the measured v
 **None of this ran on our machine.** The other engines have moved on since December 23, most of them a lot. For a rough idea of
 today we multiply our own measurement by the gain that was reported since. State of January 1, 2027, tokens per second:
 
-| | MoE 0.3.2 | Crucible 0.63.0 | faf 3.0.0 | Loom 0.3.0 | Gufo 0.46.0 | libosmos 0.40.0 |
+| | MoE 0.3.3 | Crucible 0.63.0 | faf 3.0.0 | Loom 0.3.0 | Gufo 0.46.0 | libosmos 0.40.0 |
 |---|---:|---:|---:|---:|---:|---:|
 | Reasoning before prose, after 18k tokens | 72 to 76 | 81 to 84 | 72 to 83 | 67.1 | 84 | 64 to 69 |
 | Reasoning before code, after 18k tokens | 78 to 81 | 90 to 94 | 82 to 90 | 77.4 | 95 | 68 to 70 |
@@ -111,7 +111,7 @@ today we multiply our own measurement by the gain that was reported since. State
 showed later: 25 gave between two thirds and one and a half times the calculated gain, 7 gave more, 11 only a part, and 11 nothing or a loss. The
 median was 77 %. So rather expect less: [what MoE reaches if only part of the gain arrives](expected-speed.md#if-only-part-of-the-gain-arrives).
 
-**MoE is still not the fastest engine.** Against the version we measured, 0.3.2 should write 6 to 12 % faster, edit files 10 to 51 %, and
+**MoE is still not the fastest engine.** Against the version we measured, 0.3.3 should write 6 to 12 % faster, edit files 10 to 51 %, and
 serve four people 4 to 23 % and eight people 3 to 46 % faster. The lower value is the program out of the box, the upper one `scripts/serve.sh`. The
 others gained too, so with one user most of them write faster.
 Closest to the front is editing a file: Loom lies within our range. Loom is the only engine with the same version as then, so its values
@@ -119,8 +119,8 @@ are measured.
 
 Where each gain comes from:
 
-- **MoE 0.3.2:** from the [expected speed](expected-speed.md). The lower value is `moe serve` with the device profile, the upper one is `scripts/serve.sh` with
-  nearly all switches, some of which can change single tokens. Nothing new in 0.3.2 is counted. For reading 18k tokens there is only the value out of
+- **MoE 0.3.3:** from the [expected speed](expected-speed.md). The lower value is `moe serve` with the device profile, the upper one is `scripts/serve.sh` with
+  nearly all switches, some of which can change single tokens. Nothing new in 0.3.3 is counted, so the values are those of 0.3.2. For reading 18k tokens there is only the value out of
   the box. Nothing new since 0.2.2 has run on a device.
 - **Crucible:** the gain of 0.53.0 in the project's own [paired test](https://github.com/jaedync/crucible-strix-halo/pull/309), same prompts and
   settings before and after: 13 to 14 % for one user, 22 to 23 % for four and 27 % for eight, applied to our value of 0.52.0. The lower value for eight
@@ -184,8 +184,8 @@ model computes one token for every row, and with eight users each of them has on
 |---|---:|---|
 | MoE 0.1.2 | 100 | measured |
 | Crucible 0.52.0 | 85 | measured |
-| MoE 0.3.2, best switches, same tokens | 88 | calculated |
-| MoE 0.3.2, plus a switch that can change single tokens | 84 | calculated |
+| MoE 0.3.3, best switches, same tokens | 88 | calculated |
+| MoE 0.3.3, plus a switch that can change single tokens | 84 | calculated |
 
 Shorter is better. The measured times come from the arrival of the tokens at the client. Crucible has become faster since, so 84 would not catch the
 version of today.

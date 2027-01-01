@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "moe-bench"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "clap",
  "serde",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "moe-cli"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "clap",
  "libc",
@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "moe-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "moe-format",
  "moe-sample",
@@ -712,11 +712,11 @@ dependencies = [
 
 [[package]]
 name = "moe-draft"
-version = "0.3.2"
+version = "0.3.3"
 
 [[package]]
 name = "moe-engine"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "aes-gcm",
  "getrandom",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "moe-eval"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "moe-core",
  "moe-draft",
@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "moe-format"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "libc",
  "memmap2",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "moe-grammar"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "moe-tokenizer",
  "serde_json",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "moe-image"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "image-webp",
  "png",
@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "moe-pack"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "memmap2",
  "moe-format",
@@ -800,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "moe-ref"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "moe-core",
  "moe-format",
@@ -813,14 +813,14 @@ dependencies = [
 
 [[package]]
 name = "moe-sample"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "moe-grammar",
 ]
 
 [[package]]
 name = "moe-server"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "axum",
  "futures-core",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "moe-tokenizer"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "fancy-regex",
  "serde",
@@ -849,13 +849,14 @@ dependencies = [
 
 [[package]]
 name = "moe-twin"
-version = "0.3.2"
+version = "0.3.3"
 
 [[package]]
 name = "moe-vk"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "ash",
+ "libc",
  "moe-core",
  "moe-format",
  "moe-image",

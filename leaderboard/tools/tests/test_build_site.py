@@ -1020,11 +1020,11 @@ class Checks(Charts):
     def test_a_number_that_is_not_in_the_reports_stops_the_build(self):
         for old, new, expected in (
             ("| 84.66 |", "| 98.66 |", "planned memory"),
-            ("40,000 runs, 665,179 requests", "40,000 runs, 665,180 requests", "number of requests"),
-            ("40,000 runs, 665,179 requests", "41,000 runs, 665,179 requests", "number of runs"),
-            ("| 6,472 |", "| 6,476 |", "number of starts"),
-            ("| 1,784, including 114 new |", "| 1,785, including 114 new |", "number of programs"),
-            ("| 1,784, including 114 new |", "| 1,784, including 115 new |", "number of new"),
+            ("40,000 runs, 731,354 requests", "40,000 runs, 731,355 requests", "number of requests"),
+            ("40,000 runs, 731,354 requests", "41,000 runs, 731,354 requests", "number of runs"),
+            ("| 6,704 |", "| 6,708 |", "number of starts"),
+            ("| 1,789, including 5 new |", "| 1,790, including 5 new |", "number of programs"),
+            ("| 1,789, including 5 new |", "| 1,789, including 6 new |", "number of new"),
         ):
             with self.subTest(new=new):
                 self.refused("README.md", old, new, expected)
@@ -1112,7 +1112,7 @@ class Show(Charts):
         later_names, later = self.rows("## Newer versions: calculated, not measured")
         gain = lambda label: show.gain({label: [show.span(later[label][0], "", label)]}, label, value((speed_names, speed[label]), "MoE 0.1.2"))  # noqa: E731
         both = [gain(label).split(" to ") for label in ("Reasoning before prose, after 18k tokens", "Reasoning before code, after 18k tokens")]
-        self.assertIn("0.3.2 should write %s to %s %% faster, edit files %s %%, and serve four people %s %% and eight people %s %% faster" % (
+        self.assertIn("0.3.3 should write %s to %s %% faster, edit files %s %%, and serve four people %s %% and eight people %s %% faster" % (
             min(one for one, _ in both), max(two for _, two in both), gain("Editing a file"), gain("4 users, together"), gain("8 users, together")), text)
 
     def test_our_own_engine_is_in_every_chart_of_newer_versions(self):
@@ -1196,12 +1196,12 @@ class Show(Charts):
         self.assertEqual(self.build()[0], 2)
 
     def test_the_repairs_are_those_of_the_readme(self):
-        self.refused("README.md", "| 0.2.4 |", "| 0.2.9 |", "no release before")
-        self.refused("README.md", "Nine faults stand out", "Ten faults stand out", "another number")
+        self.refused("README.md", "| 0.3.0 |", "| 0.2.9 |", "no release before")
+        self.refused("README.md", "Six faults stand out", "Seven faults stand out", "another number")
         rows = front.only_table(self.texts["README.md"], story.REPAIRS_HEADING, "README.md")[1]
         section = page_section(self.page(), "repairs")
-        self.assertEqual((len(rows), section.count("<li data-who=")), (9, 9))
-        self.assertIn("Nine faults are gone.", section)
+        self.assertEqual((len(rows), section.count("<li data-who=")), (6, 6))
+        self.assertIn("Six faults are gone. The oldest had been there since the first version.", section)
         for (_, _, since), shown in zip(rows, re.findall(r">since ([^<]+)</text>", section)):
             self.assertEqual(shown, since)
         found = {who for fault in story.faults(self.texts["README.md"]) for who in fault["concerns"]}
@@ -1209,7 +1209,7 @@ class Show(Charts):
 
     def test_the_fields_have_as_many_squares_as_the_table_says(self):
         section = page_section(self.page(), "proof")
-        for field, count, lit in zip(re.findall(r'<svg class="field".*?</svg>', section), (1784, 666, 809), (114, 1, 0)):
+        for field, count, lit in zip(re.findall(r'<svg class="field".*?</svg>', section), (1789, 732, 838), (5, 0, 0)):
             row = field.split('<g id="', 1)[1].split("</g>", 1)[0].count("<rect")
             rest = field.split("</defs>", 1)[1]
             self.assertEqual(rest.count("<use") * row + rest.count("<rect"), count)

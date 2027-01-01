@@ -24,7 +24,7 @@ page is a promise.
 1. **Measure.** Everything new in 0.2.2 and later has been tested, but not on a device. Until our own machine is replaced,
    [your measurements](docs/help-us-test.md) are the fastest way there. What does not help goes out again. For the two
    switches for prompts that came with 0.3.1, `compact_experts` and `direct_kv`, equal output comes first and time second.
-   [What is open](docs/verification-0.3.2.md).
+   [What is open](docs/verification-0.3.3.md).
 2. **Read prompts faster, and serve several users faster.** There we are clearly behind.
 3. **More versions of the driver.** Today only Mesa 26.3.2 is accepted. Others follow once they have been checked on the device.
 

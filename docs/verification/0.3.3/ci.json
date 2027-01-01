@@ -1,0 +1,426 @@
+{
+  "backend_picked": {
+    "cases": [
+      {
+        "equal_to_logit_path": 10,
+        "equal_to_reference": 10,
+        "steps": 10
+      },
+      {
+        "equal_to_logit_path": 10,
+        "equal_to_reference": 10,
+        "steps": 10
+      },
+      {
+        "equal_to_logit_path": 10,
+        "equal_to_reference": 10,
+        "steps": 10
+      },
+      {
+        "equal_to_logit_path": 10,
+        "equal_to_reference": 10,
+        "steps": 10
+      }
+    ],
+    "url": "https://github.com/KR3EW/master-of-engines/actions/runs/53183884215/job/164718514397"
+  },
+  "before": {
+    "commit": "29b5e70635e749638bde42e27be32f46b8ddcdd6",
+    "workflows": {
+      "leaderboard-check": {
+        "passed": 1,
+        "skipped": [
+          "submission"
+        ],
+        "url": "https://github.com/KR3EW/master-of-engines/actions/runs/53159775351"
+      }
+    }
+  },
+  "branch": "pre/0.3.3",
+  "commit": "5a8e4ece59bf6972e3940359a171c0fc01086b54",
+  "direct_kv": {
+    "cases": [
+      {
+        "dispatches": 4,
+        "words_different": 0
+      },
+      {
+        "dispatches": 8,
+        "words_different": 0
+      }
+    ],
+    "url": "https://github.com/KR3EW/master-of-engines/actions/runs/53183884215/job/164718535492"
+  },
+  "index_select": {
+    "selections": 48,
+    "ties_at_the_last_place": 2,
+    "ties_at_the_threshold": 40,
+    "url": "https://github.com/KR3EW/master-of-engines/actions/runs/53183884215/job/164718535492",
+    "validation_url": "https://github.com/KR3EW/master-of-engines/actions/runs/53183884597/job/164694098761"
+  },
+  "kernels": {
+    "generator_keys": 1829,
+    "modules": 1789,
+    "settings": 1085,
+    "url": "https://github.com/KR3EW/master-of-engines/actions/runs/53183884215/job/164726845442"
+  },
+  "long": {
+    "passed": [
+      "a_conversation_comes_back_from_disk",
+      "a_conversation_without_differences_pauses_the_sieve",
+      "a_draft_behind_its_pass_changes_no_bit",
+      "a_draft_window_changes_no_bit_of_the_model",
+      "a_draw_handed_back_before_its_draft_costs_no_row",
+      "a_draw_handed_back_takes_no_tables_of_another_outcome",
+      "a_full_memory_is_an_answer",
+      "a_joined_pass_has_the_bits_of_two_submissions",
+      "a_key_that_needs_the_whole_bound_is_kept",
+      "a_window_keeps_the_last_rows_where_they_are",
+      "a_write_that_does_not_touch_its_page_is_noticed",
+      "bits_of_long_rows_give_the_exact_lists",
+      "coarse_scores_give_the_exact_lists",
+      "drafts_without_the_nucleus_change_no_token",
+      "every_row_stage_chooses_the_same_positions",
+      "growing_memory_gives_the_same_bits",
+      "packed_stores_round_like_the_host_and_read_as_they_write",
+      "pages_that_change_and_pages_that_are_shared",
+      "pages_that_move",
+      "switched_off_and_on_with_a_conversation",
+      "tables_made_ahead_change_no_bit",
+      "the_total_is_apart_from_the_longest_conversation",
+      "union_lists_over_several_windows"
+    ],
+    "url": "https://github.com/KR3EW/master-of-engines/actions/runs/53183884215/job/164718471563"
+  },
+  "tests": {
+    "ci": {
+      "kernels of the device profile (macos-latest, part 1 of 2)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718470091,
+        "passed": 1,
+        "skip_lines": 0
+      },
+      "kernels of the device profile (macos-latest, part 2 of 2)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718527882,
+        "passed": 1,
+        "skip_lines": 0
+      },
+      "kernels of the device profile (ubuntu-latest, part 1 of 4)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718537261,
+        "passed": 1,
+        "skip_lines": 0
+      },
+      "kernels of the device profile (ubuntu-latest, part 2 of 4)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718507695,
+        "passed": 1,
+        "skip_lines": 0
+      },
+      "kernels of the device profile (ubuntu-latest, part 3 of 4)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718509786,
+        "passed": 1,
+        "skip_lines": 0
+      },
+      "kernels of the device profile (ubuntu-latest, part 4 of 4)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718537807,
+        "passed": 1,
+        "skip_lines": 0
+      },
+      "nano headers (not blocking)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718526563,
+        "passed": 6,
+        "skip_lines": 0
+      },
+      "starts with the device profile (1 users, part 1 of 3)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718511574,
+        "passed": 5,
+        "skip_lines": 0
+      },
+      "starts with the device profile (1 users, part 2 of 3)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718526082,
+        "passed": 5,
+        "skip_lines": 0
+      },
+      "starts with the device profile (1 users, part 3 of 3)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718472178,
+        "passed": 5,
+        "skip_lines": 0
+      },
+      "starts with the device profile (2 users, part 1 of 3)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718472330,
+        "passed": 5,
+        "skip_lines": 0
+      },
+      "starts with the device profile (2 users, part 2 of 3)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718472073,
+        "passed": 5,
+        "skip_lines": 0
+      },
+      "starts with the device profile (2 users, part 3 of 3)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718511528,
+        "passed": 5,
+        "skip_lines": 0
+      },
+      "starts with the device profile (4 users, part 1 of 3)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718472410,
+        "passed": 5,
+        "skip_lines": 0
+      },
+      "starts with the device profile (4 users, part 2 of 3)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718473169,
+        "passed": 5,
+        "skip_lines": 0
+      },
+      "starts with the device profile (4 users, part 3 of 3)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718472984,
+        "passed": 5,
+        "skip_lines": 0
+      },
+      "starts with the device profile (8 users, part 1 of 3)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718473077,
+        "passed": 5,
+        "skip_lines": 0
+      },
+      "starts with the device profile (8 users, part 2 of 3)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718472034,
+        "passed": 5,
+        "skip_lines": 0
+      },
+      "starts with the device profile (8 users, part 3 of 3)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718472552,
+        "passed": 5,
+        "skip_lines": 0
+      },
+      "test (macos-latest)": {
+        "failed": 0,
+        "ignored": 24,
+        "job": 164718472795,
+        "passed": 2131,
+        "skip_lines": 319
+      },
+      "test (ubuntu-latest)": {
+        "failed": 0,
+        "ignored": 24,
+        "job": 164718505977,
+        "passed": 2131,
+        "skip_lines": 319
+      },
+      "vulkan on lavapipe (backend)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718514397,
+        "passed": 17,
+        "skip_lines": 0
+      },
+      "vulkan on lavapipe (choice)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718515468,
+        "passed": 19,
+        "skip_lines": 1
+      },
+      "vulkan on lavapipe (engine)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718472003,
+        "passed": 11,
+        "skip_lines": 0
+      },
+      "vulkan on lavapipe (kernels)": {
+        "failed": 0,
+        "ignored": 6,
+        "job": 164718535492,
+        "passed": 492,
+        "skip_lines": 2
+      },
+      "vulkan on lavapipe (long)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718471563,
+        "passed": 23,
+        "skip_lines": 0
+      },
+      "vulkan on lavapipe (pictures)": {
+        "failed": 0,
+        "ignored": 1,
+        "job": 164718535609,
+        "passed": 10,
+        "skip_lines": 2
+      },
+      "vulkan on lavapipe (prefill)": {
+        "failed": 0,
+        "ignored": 3,
+        "job": 164718472573,
+        "passed": 47,
+        "skip_lines": 3
+      },
+      "vulkan on lavapipe (prefill-kernels)": {
+        "failed": 0,
+        "ignored": 4,
+        "job": 164718473040,
+        "passed": 19,
+        "skip_lines": 0
+      },
+      "vulkan on lavapipe (variants-expert)": {
+        "failed": 0,
+        "ignored": 3,
+        "job": 164718472417,
+        "passed": 14,
+        "skip_lines": 0
+      },
+      "vulkan on lavapipe (variants-trunk)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164718473107,
+        "passed": 7,
+        "skip_lines": 0
+      }
+    },
+    "validation": {
+      "bounds (bounds)": {
+        "failed": 0,
+        "ignored": 5,
+        "job": 164694098891,
+        "passed": 400,
+        "skip_lines": 0
+      },
+      "sync (backend)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164694098680,
+        "passed": 19,
+        "skip_lines": 0
+      },
+      "sync (choice)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164694098614,
+        "passed": 21,
+        "skip_lines": 1
+      },
+      "sync (engine)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164694098780,
+        "passed": 13,
+        "skip_lines": 0
+      },
+      "sync (kernels)": {
+        "failed": 0,
+        "ignored": 6,
+        "job": 164694098761,
+        "passed": 494,
+        "skip_lines": 2
+      },
+      "sync (long)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164694098682,
+        "passed": 25,
+        "skip_lines": 0
+      },
+      "sync (pictures)": {
+        "failed": 0,
+        "ignored": 1,
+        "job": 164694098665,
+        "passed": 12,
+        "skip_lines": 2
+      },
+      "sync (prefill)": {
+        "failed": 0,
+        "ignored": 3,
+        "job": 164694098708,
+        "passed": 49,
+        "skip_lines": 3
+      },
+      "sync (prefill-kernels)": {
+        "failed": 0,
+        "ignored": 4,
+        "job": 164694098667,
+        "passed": 21,
+        "skip_lines": 0
+      },
+      "sync (variants-expert)": {
+        "failed": 0,
+        "ignored": 3,
+        "job": 164694098698,
+        "passed": 16,
+        "skip_lines": 0
+      },
+      "sync (variants-trunk)": {
+        "failed": 0,
+        "ignored": 0,
+        "job": 164694098651,
+        "passed": 9,
+        "skip_lines": 0
+      }
+    }
+  },
+  "workflows": {
+    "ci": {
+      "attempt": 2,
+      "no_machine_at_attempt_1": [
+        "kernels of the device profile (macos-latest, part 1 of 2)"
+      ],
+      "passed": 38,
+      "skipped": [],
+      "url": "https://github.com/KR3EW/master-of-engines/actions/runs/53183884215"
+    },
+    "install": {
+      "passed": 7,
+      "skipped": [],
+      "url": "https://github.com/KR3EW/master-of-engines/actions/runs/53183884236"
+    },
+    "secrets": {
+      "passed": 3,
+      "skipped": [],
+      "url": "https://github.com/KR3EW/master-of-engines/actions/runs/53183884178"
+    },
+    "validation": {
+      "passed": 13,
+      "skipped": [],
+      "url": "https://github.com/KR3EW/master-of-engines/actions/runs/53183884597"
+    },
+    "workflows-lint": {
+      "passed": 3,
+      "skipped": [],
+      "url": "https://github.com/KR3EW/master-of-engines/actions/runs/53183884226"
+    }
+  }
+}

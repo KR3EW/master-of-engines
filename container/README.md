@@ -48,8 +48,8 @@ refuses to start. For those, put one of these lists in the place of the four lin
       - --device-profile=radeon-8060s
 ```
 
-- **Numbered files (requires MoE 0.3.0 or later):** replace `--copy-blocks` with `--copy-numbered`; do not keep both.
-  Leave drafts on. The server also refuses blocks enabled by a profile or `--tuned` with this option.
+- **Numbered files (requires MoE 0.3.0 or later):** up to 0.3.2 replace `--copy-blocks` with `--copy-numbered`; those versions
+  refuse both together, also where a profile or `--tuned` switches the blocks on. Newer ones take both: add it. Leave drafts on.
 - **`--probe-widths` (requires MoE 0.3.1 or later) is off.** It can be added while `--pass-rule=cost` is there.
 - **Another value for an option that is there,** such as `--join-prompts=1`: change its line. A second one is refused.
 - **`--accuracy=close` has weights of its own.** Make them once, before the start: `docker compose -f container/compose.yaml run

@@ -112,7 +112,20 @@ pub(crate) fn single() -> bool {
 }
 pub(crate) fn stop(e: impl std::fmt::Display) -> ! {
     let _ = writeln!(std::io::stderr(), "safety stop: {e}");
-    std::process::exit(3)
+    leave(3)
+}
+/// Ends the process at once. What the driver would clean up at an orderly exit is in use: other
+/// threads may still translate kernels, and the exit could crash or hang and lose the code.
+/// Nothing else is lost: the log and the trace are written without a buffer, files of
+/// conversations have their names only once they are whole, and the system gives locks back.
+pub(crate) fn leave(code: i32) -> ! {
+    #[cfg(unix)]
+    // SAFETY: takes a number and does not return.
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }
 /// Move forward exactly one phase. Require the distribution before serving.
 pub fn advance() {
@@ -562,4 +575,31 @@ fn file_is_optional_not_admission() {
         assert_eq!(phase(), 4);
     }
     complete();
+}
+#[cfg(unix)]
+#[test]
+fn a_safety_stop_runs_nothing_of_the_libraries() {
+    // The driver cleans up at the exit of a process, while its threads may still translate
+    // kernels. Here that ends the process with another code.
+    extern "C" fn library() {
+        // SAFETY: ends the process at once.
+        unsafe { libc::_exit(99) }
+    }
+    if std::env::var_os("MOE_TEST_SAFETY_STOP").is_some() {
+        // SAFETY: a function without arguments that lives as long as the process.
+        assert_eq!(unsafe { libc::atexit(library) }, 0);
+        stop("because")
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "audit::a_safety_stop_runs_nothing_of_the_libraries",
+            "--nocapture",
+        ])
+        .env("MOE_TEST_SAFETY_STOP", "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("safety stop: because"), "{said}");
+    assert_eq!(output.status.code(), Some(3), "{said}");
 }

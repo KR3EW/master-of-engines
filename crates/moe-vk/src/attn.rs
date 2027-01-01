@@ -1147,7 +1147,8 @@ pub struct AttnSources {
     src_rows: usize,
     src_pending: usize,
     src_chunks: usize,
-    block_pages: u32,
+    /// Pages per unit of the kernels that select chunk by chunk; `None` without them.
+    block_pages: Option<u32>,
     tile_cap: u32,
     chunk_cap: u32,
     src_tiles: Vec<usize>,
@@ -1376,6 +1377,11 @@ impl AttnOp {
             let (n, g) = crate::variant8::attn::gather_source(&l, strict, fast);
             (n, g, crate::variant8::attn::chunk_source(&l, strict, fast))
         };
+        let one = direct
+            && fast.select_one
+            && crate::indexer::one::fits(&l)
+            && crate::indexer::one::runs_on(gpu.caps())
+            && !self.sieves(store);
         {
             let mut pipe = |gpu: &mut Gpu, id: String, src: String| build(gpu, kernels, &id, &src);
             let p_prep = pipe(
@@ -1388,7 +1394,12 @@ impl AttnOp {
                 AttnKernel::Post.id(&l, strict),
                 AttnKernel::Post.glsl(&l, strict),
             )?;
-            let p_gather = pipe(gpu, gather_src.id, gather_src.glsl)?;
+            let p_gather = if one {
+                let (id, glsl) = crate::indexer::one::source(&l);
+                pipe(gpu, id, glsl)?
+            } else {
+                pipe(gpu, gather_src.id, gather_src.glsl)?
+            };
             let p_chunk = pipe(gpu, chunk_src.id, chunk_src.glsl)?;
             let p_sum = pipe(
                 gpu,
@@ -1405,9 +1416,17 @@ impl AttnOp {
                 let (id, glsl) = crate::indexer::block::source(k, &l, strict, blocked)?;
                 pipe(gpu, id, glsl)
             };
-            let p_hist = select_pipe(IdxKernel::Hist)?;
-            let p_count = select_pipe(IdxKernel::Count)?;
-            let p_compact = select_pipe(IdxKernel::Compact)?;
+            // The selection and the addresses in one kernel, or `idx-hist` to `idx-compact` and
+            // `attn-address`.
+            let steps = if one {
+                None
+            } else {
+                Some([
+                    select_pipe(IdxKernel::Hist)?,
+                    select_pipe(IdxKernel::Count)?,
+                    select_pipe(IdxKernel::Compact)?,
+                ])
+            };
 
             let (act, nw, sc, hist, sel, kvc, part) = (
                 self.act, self.nw, self.sc, self.hist, self.sel, self.kvc, self.part,
@@ -1640,39 +1659,41 @@ impl AttnOp {
                     )?;
                 }
             }
-            let chunk_s = cost.seconds(u64::from(l.page * block_pages) * 4 * u64::from(stage));
-            for level in [2u32, 3] {
+            if let Some([p_hist, p_count, p_compact]) = steps {
+                let chunk_s = cost.seconds(u64::from(l.page * block_pages) * 4 * u64::from(stage));
+                for level in [2u32, 3] {
+                    stages.push(work(
+                        "idx-hist",
+                        p_hist,
+                        [sc, hist, tab, tab, tab],
+                        pcs(&[(1, level)]),
+                        grid_rows,
+                        chunks.div_ceil(block_pages),
+                        chunk_s,
+                        src_chunks,
+                    ));
+                }
                 stages.push(work(
-                    "idx-hist",
-                    p_hist,
+                    "idx-count",
+                    p_count,
                     [sc, hist, tab, tab, tab],
-                    pcs(&[(1, level)]),
+                    pcs(&[]),
+                    grid_rows,
+                    chunks.div_ceil(block_pages),
+                    chunk_s,
+                    src_chunks,
+                ));
+                stages.push(work(
+                    "idx-compact",
+                    p_compact,
+                    [sc, hist, tab, sel, sel],
+                    pcs(&[]),
                     grid_rows,
                     chunks.div_ceil(block_pages),
                     chunk_s,
                     src_chunks,
                 ));
             }
-            stages.push(work(
-                "idx-count",
-                p_count,
-                [sc, hist, tab, tab, tab],
-                pcs(&[]),
-                grid_rows,
-                chunks.div_ceil(block_pages),
-                chunk_s,
-                src_chunks,
-            ));
-            stages.push(work(
-                "idx-compact",
-                p_compact,
-                [sc, hist, tab, sel, sel],
-                pcs(&[]),
-                grid_rows,
-                chunks.div_ceil(block_pages),
-                chunk_s,
-                src_chunks,
-            ));
             // 5. Gather, attention.
             let row_bytes = u64::from(s.topk) * u64::from(l.krec()) * 4;
             for b in 0..if direct { 0 } else { nbuf } {
@@ -1687,20 +1708,33 @@ impl AttnOp {
                     src_rows,
                 ));
             }
-            stages.push(work(
-                if direct {
-                    "attn-address"
-                } else {
-                    "attn-gather pending"
-                },
-                p_gather,
-                [store.pending_kv(), sel, tab, kvc, kvc],
-                pcs(&[(1, u32::MAX)]),
-                gather_groups,
-                stage,
-                0.0,
-                src_rows,
-            ));
+            if one {
+                stages.push(work(
+                    "idx-select",
+                    p_gather,
+                    [sc, hist, tab, sel, kvc],
+                    pcs(&[]),
+                    1,
+                    stage,
+                    cost.seconds(3 * u64::from(l.scs()) * 4),
+                    src_rows,
+                ));
+            } else {
+                stages.push(work(
+                    if direct {
+                        "attn-address"
+                    } else {
+                        "attn-gather pending"
+                    },
+                    p_gather,
+                    [store.pending_kv(), sel, tab, kvc, kvc],
+                    pcs(&[(1, u32::MAX)]),
+                    gather_groups,
+                    stage,
+                    0.0,
+                    src_rows,
+                ));
+            }
             stages.push(work(
                 "attn-chunk",
                 p_chunk,
@@ -1744,7 +1778,7 @@ impl AttnOp {
                     src_rows,
                     src_pending,
                     src_chunks,
-                    block_pages,
+                    block_pages: (!one).then_some(block_pages),
                     tile_cap: ppb,
                     chunk_cap: chunks,
                     src_tiles,

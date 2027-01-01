@@ -18,6 +18,16 @@
       "Now list the three rules a guest should read first.",
       "Which of them is broken most easily, and why?"
     ],
+    "write_prose": [
+      "Write a short story of about 700 words about a lighthouse keeper who finds a letter addressed to her in a bottle. Give it a beginning, a turn and a quiet end. Write only the story, without a heading and without remarks.",
+      "Explain to a curious twelve-year-old why the sea has tides, why there are usually two a day and why some are higher than others. About 700 words of running text with everyday comparisons, without lists and without a heading. Write only the text.",
+      "Write a letter of about 700 words to a friend who is thinking of moving from a large city to a small village. Describe what you gained and what you miss after two years there, with concrete scenes from everyday life. Write only the letter."
+    ],
+    "write_code": [
+      "Write a Python module (standard library only) for a library that lends tools: classes for tools, members and loans, functions to lend, return and extend, a list of overdue loans, and saving to and loading from a JSON file. About 120 lines with type hints and short docstrings. Answer with one code block only.",
+      "Write a TypeScript module without dependencies that evaluates arithmetic expressions given as text: numbers, + - * /, brackets, unary minus and named variables. Use a tokenizer and a recursive descent parser, and report errors with their position. About 120 lines. Answer with one code block only.",
+      "Write a Go program (standard library only) that reads a web server log from standard input and prints the ten most requested paths, the number of answers per status class and the busiest hour. Skip broken lines and count them. About 120 lines. Answer with one code block only."
+    ],
     "abort": "Write a very long story about a day in the workshop, at least 3000 words.",
     "after_abort": "Answer with the single word: ready.",
     "determinism": "Describe in exactly ten numbered steps how a member books a machine, using only the handbook. Reference code of this run: {challenge}."
@@ -39,6 +49,16 @@
       "Übersetze diesen Satz in einfache Worte, die ein Kind versteht.",
       "Nenne jetzt die drei Regeln, die ein Gast zuerst lesen sollte.",
       "Welche davon wird am leichtesten gebrochen, und warum?"
+    ],
+    "write_prose": [
+      "Schreibe eine Kurzgeschichte von etwa 700 Wörtern über eine Leuchtturmwärterin, die in einer Flasche einen an sie gerichteten Brief findet. Mit einem Anfang, einer Wendung und einem ruhigen Ende. Schreibe nur die Geschichte, ohne Überschrift und ohne Anmerkungen.",
+      "Erkläre einem neugierigen zwölfjährigen Kind, warum es am Meer Ebbe und Flut gibt, warum meist zweimal am Tag und warum manche Fluten höher sind als andere. Etwa 700 Wörter Fließtext mit Vergleichen aus dem Alltag, ohne Listen und ohne Überschrift. Schreibe nur den Text.",
+      "Schreibe einen Brief von etwa 700 Wörtern an eine Freundin, die überlegt, aus einer Großstadt in ein kleines Dorf zu ziehen. Beschreibe, was du nach zwei Jahren dort gewonnen hast und was dir fehlt, mit konkreten Szenen aus dem Alltag. Schreibe nur den Brief."
+    ],
+    "write_code": [
+      "Schreibe ein Python-Modul (nur Standardbibliothek) für einen Werkzeugverleih: Klassen für Werkzeuge, Mitglieder und Ausleihen, Funktionen zum Ausleihen, Zurückgeben und Verlängern, eine Liste überfälliger Ausleihen sowie Speichern in und Laden aus einer JSON-Datei. Etwa 120 Zeilen mit Typangaben und kurzen Docstrings. Antworte nur mit einem Codeblock.",
+      "Schreibe ein TypeScript-Modul ohne Abhängigkeiten, das als Text gegebene Rechenausdrücke auswertet: Zahlen, + - * /, Klammern, Vorzeichen und benannte Variablen. Mit Zerlegung in Zeichen und einem Parser mit rekursivem Abstieg, Fehler mit Angabe der Stelle. Etwa 120 Zeilen. Antworte nur mit einem Codeblock.",
+      "Schreibe ein Go-Programm (nur Standardbibliothek), das ein Webserver-Protokoll von der Standardeingabe liest und die zehn meistgefragten Pfade, die Zahl der Antworten je Statusklasse und die Stunde mit den meisten Anfragen ausgibt. Fehlerhafte Zeilen überspringen und zählen. Etwa 120 Zeilen. Antworte nur mit einem Codeblock."
     ],
     "abort": "Schreibe eine sehr lange Geschichte über einen Tag in der Werkstatt, mindestens 3000 Wörter.",
     "after_abort": "Antworte mit dem einen Wort: bereit.",

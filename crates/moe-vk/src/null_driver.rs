@@ -90,6 +90,9 @@ pub(crate) fn takes_submissions() -> bool {
     enabled() && ANSWER.load(Ordering::SeqCst) != 0
 }
 
+/// What this driver says whenever it happens.
+pub const TOO_EARLY: &str = "null driver: given back too early";
+
 /// Objects given back to this driver while work was under way: a real driver could still be
 /// using them.
 pub fn given_back_too_early() -> u64 {
@@ -99,6 +102,8 @@ pub fn given_back_too_early() -> u64 {
 fn give_back() {
     if UNDER_WAY.load(Ordering::SeqCst) != 0 {
         GIVEN_BACK.fetch_add(1, Ordering::SeqCst);
+        // At once: a process that a check ends has nobody left to ask.
+        eprintln!("{TOO_EARLY}");
     }
 }
 

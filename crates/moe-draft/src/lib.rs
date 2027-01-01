@@ -19,6 +19,8 @@
 //! - [`SharedLookupSource`]: the same across conversations, with the
 //!   frequencies of the continuations as branches of a tree.
 //! - [`CopyConfig`]: long chains while the output repeats the conversation (off by default).
+//! - [`Gate::set_draft_probes`]: whose drafts pay beside other conversations, by measured times
+//!   (off by default).
 //! - [`Stats`]: counters for passes, rows, accepted tokens per source and
 //!   depth, discarded rows.
 //! - [`toy`]: a deterministic toy model, picker and sources for tests.
@@ -50,6 +52,7 @@
 //! assert!(driver.stats().passes <= 40);
 //! ```
 
+mod beside;
 mod clock;
 mod copy;
 mod driver;

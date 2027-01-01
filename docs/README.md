@@ -23,8 +23,8 @@
 |---|---|
 | [Comparison](comparison.md) | seven engines on one machine, measured with MoE 0.1.2, where the newest versions should stand, where MoE loses time |
 | [Measurements of 0.2.0](measurements-0.2.0.md), [of 0.1.2](measurements-0.1.2.md) | our own versions, measured |
-| [Expected speed of 0.3.2](expected-speed.md) | the current version. A forecast: calculated, not measured. [All numbers as JSON](speed-0.3.2.json) |
-| [Verification of 0.3.2](verification-0.3.2.md), [of 0.3.1](verification-0.3.1.md) | what was checked without a device, and what is still open |
+| [Expected speed of 0.3.3](expected-speed.md) | the current version. A forecast: calculated, not measured. [All numbers as JSON](speed-0.3.3.json) |
+| [Verification of 0.3.3](verification-0.3.3.md), [of 0.3.2](verification-0.3.2.md), [of 0.3.1](verification-0.3.1.md) | what was checked without a device, and what is still open |
 | [Accuracy](accuracy.md) | how far the fast mode is from the original weights |
 | [Measure the accuracy yourself](measure-accuracy.md) | `moe logits`: all logits at positions you name, and how to compare them |
 | [Methodology](methodology.md) | how the benchmark works, and what it cannot do |

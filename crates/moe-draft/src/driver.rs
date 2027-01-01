@@ -15,6 +15,7 @@
 //! accepted tokens one by one in order and cut the path where generation
 //! without drafts would have stopped.
 
+use crate::beside::{MOST, Offers};
 use crate::clock::{MonotonicClock, SharedClock};
 use crate::copy::{CopyConfig, CopyState};
 use crate::gate::{CostTable, DraftPays, Gate, GateCandidate, GateConfig, SecondStep};
@@ -230,6 +231,8 @@ struct Conversation {
     /// Whether a draft beside other conversations pays, and whether this pass had one.
     pays: DraftPays,
     drafted: bool,
+    /// Its last drafts, for the decision about all of them together.
+    offers: Offers,
     copy: Option<CopyState>,
 }
 
@@ -282,6 +285,10 @@ pub struct Driver<M: RowModel, P: TokenPicker> {
     first: Option<ConversationId>,
     /// The next pass tries a width ([`Driver::probe_next`]).
     probe: bool,
+    /// The next pass computes the drafts at hand to learn what so many rows take.
+    draft_probe: bool,
+    /// No such pass now ([`Driver::hold_draft_probes`]).
+    held: bool,
     stats: Stats,
     scratch: Scratch,
     report: PassReport,
@@ -315,6 +322,8 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             tickets: 0,
             first: None,
             probe: false,
+            draft_probe: false,
+            held: false,
             stats,
             scratch: Scratch::default(),
             report: PassReport::default(),
@@ -404,6 +413,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             drafted_two: false,
             pays: DraftPays::default(),
             drafted: false,
+            offers: Offers::default(),
             copy: (self.cfg.copy.on() && self.cfg.policy != Policy::Off && finish.is_none())
                 .then(|| CopyState::new(&self.cfg.copy, texts, prompt)),
         });
@@ -480,6 +490,12 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
     /// Counted in [`Stats::width_probes`]. With copy blocks a different schedule can change tokens.
     pub fn probe_next(&mut self) {
         self.probe = true;
+    }
+
+    /// While on, no pass is computed only to learn what drafts take
+    /// ([`Gate::set_draft_probes`]), e.g. because a prompt waits behind it.
+    pub fn hold_draft_probes(&mut self, on: bool) {
+        self.held = on;
     }
 
     fn index_of(&self, conversation: ConversationId) -> Option<usize> {
@@ -575,12 +591,15 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             tickets,
             first,
             probe: trying,
+            draft_probe,
+            held,
             stats,
             scratch: s,
             report,
             clock,
         } = self;
         let trying = std::mem::take(trying);
+        let timing = std::mem::take(draft_probe) && !*held;
         report.rows = 0;
         report.tokens.clear();
         report.finished.clear();
@@ -828,6 +847,15 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 }));
                 gate.select(&s.gcands, n_active, cfg.max_rows_per_pass, &mut s.selected);
                 let (row, step) = gate.shared_prices(n_active, s.selected.len());
+                if gate.probes_drafts() {
+                    for (slot, &ci) in s.active.iter().enumerate() {
+                        let conv = &mut conversations[ci];
+                        let own = |c: &&Cand| c.slot == slot as u32 && c.chain && c.depth == 1;
+                        if let Some(c) = s.cands.iter().find(own).filter(|_| conv.drafted) {
+                            conv.offers.add(c.p_reach);
+                        }
+                    }
+                }
                 for (slot, &ci) in s.active.iter().enumerate() {
                     let conv = &mut conversations[ci];
                     if !std::mem::take(&mut conv.drafted) {
@@ -837,6 +865,15 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                     let gain = s.selected.iter().find(own);
                     let gain = gain.map_or(0.0, |&i| s.cands[i as usize].p_reach - row);
                     conv.pays.learn(gain, step);
+                }
+                let room = cfg.max_rows_per_pass.saturating_sub(n_active);
+                let all = 0..s.gcands.len() as u32;
+                let mut all = all.filter(|&i| s.gcands[i as usize].eligible).take(room);
+                if timing && let Some(first) = all.next() {
+                    stats.draft_probes += 1;
+                    s.selected.clear();
+                    s.selected.push(first);
+                    s.selected.extend(all);
                 }
             }
             Policy::Gate => {
@@ -1002,6 +1039,17 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         s.requests.clear();
         s.request_slots.clear();
         let probe = by_cost && stats.passes % SHARED_PROBE == SHARED_PROBE - 1;
+        // With draft probes for all of them together.
+        let plan = (by_cost && running <= MOST)
+            .then(|| {
+                let of = |&i: &usize| &conversations[i];
+                let offers: Vec<_> = s.active.iter().map(|i| &of(i).offers).collect();
+                let may: Vec<_> = s.active.iter().map(|i| drafts(of(i))).collect();
+                let room = cfg.max_rows_per_pass.saturating_sub(n_active);
+                gate.plan_drafts(&offers, &may, room, *held)
+            })
+            .flatten();
+        *draft_probe = plan.as_ref().is_some_and(|p| p.probe);
         let active_after = n_active; // upper bound, good enough for the draft decision
         for (slot, &ci) in s.active.iter().enumerate() {
             let conv = &mut conversations[ci];
@@ -1093,7 +1141,11 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             let depth = match policy {
                 _ if !drafts(conv) => 0,
                 Policy::FixedDepth(d) if by_cost => {
-                    let asked = conv.draft == Some(true) || conv.pays.yes() || probe;
+                    let asked = conv.draft == Some(true)
+                        || match &plan {
+                            Some(plan) => plan.ask[slot],
+                            None => conv.pays.yes() || probe,
+                        };
                     d.min(max).min(usize::from(asked))
                 }
                 Policy::Gate => gate.draft_depth_in(conv.id, 0, active_after, max, &s.covered),

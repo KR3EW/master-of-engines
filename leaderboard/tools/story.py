@@ -287,8 +287,8 @@ def field(squares, lit, label, name):
 
 def proof_section(readme, comparison, forecast):
     found, record = simulations(readme), track_record(comparison, forecast)
-    if found["programs"] != 1784:
-        fail("README.md", "the page says 1,700 programs were searched and 84 compared; that is of 1,784")
+    if found["programs"] != 1789:
+        fail("README.md", "the page says 1,705 programs were searched and 84 compared; that is of 1,789")
     if forecast is not None and "without a test of the kernel on the device, gave about a quarter." not in front.joined(forecast):
         fail(FORECAST_FILE, "the sentence on kernels that were only calculated is gone; the record of our calculations relies on it")
     groups = (("above", "gave more"), ("near", "came true"), ("part", "only a part"), ("none", "nothing or a loss"))
@@ -316,13 +316,13 @@ def proof_section(readme, comparison, forecast):
         '<h3 class="wide">What we could check without a GPU</h3>',
         "<p><strong>None of this says how fast MoE is.</strong> It was run on processors, to find what would crash or answer wrongly.</p>",
         '<div class="fields">',
-        "<div>%s<h4>%s GPU programs</h4><p>One square each, the %d new ones in orange. We searched 1,700 of them for memory accesses that get in each other's way; the other 84 differ from those only in a cache hint. "
+        "<div>%s<h4>%s GPU programs</h4><p>One square each, the %d new ones in orange. We searched 1,705 of them for memory accesses that get in each other's way; the other 84 differ from those only in a cache hint. "
         "None was found with modeled inputs; not every access was reached.</p></div>"
         % (field(found["programs"], found["new"], "%s squares, %d of them orange." % (number(found["programs"]), found["new"]), "f1"),
            number(found["programs"]), found["new"]),
         "<div>%s<h4>%s requests</h4><p>A square is a thousand. In %s random runs of the server with a toy model, users came, left and ran out of memory. "
-        "No answer was wrong. One run, in orange, counted reused tokens wrongly.</p></div>"
-        % (field(requests, 1, "%d squares, one of them orange." % requests, "f2"), number(found["requests"]), number(found["runs"])),
+        "No answer was wrong.</p></div>"
+        % (field(requests, 0, "%d squares." % requests, "f2"), number(found["requests"]), number(found["runs"])),
         "<div>%s<h4>%s starts</h4><p>A square is %d. Every pair of switches, for 1, 2, 4 and 8 users, on a driver that records the work and computes "
         "nothing. None failed.</p></div>"
         % (field(-(-found["starts"] // STARTS_PER_SQUARE), 0, "%d squares." % -(-found["starts"] // STARTS_PER_SQUARE), "f3"),
@@ -339,17 +339,17 @@ def proof_section(readme, comparison, forecast):
 
 REPAIRS_HEADING = "## What %s repairs" % front.VERSION
 REPAIRS_HEAD = ["Fault", "Who it concerned", "Since"]
-NUMBER_WORDS = {7: "Seven", 8: "Eight", 9: "Nine", 10: "Ten", 11: "Eleven", 12: "Twelve"}
+NUMBER_WORDS = {4: "Four", 5: "Five", 6: "Six", 7: "Seven", 8: "Eight", 9: "Nine", 10: "Ten", 11: "Eleven", 12: "Twelve"}
 FIRST = "the first version"
 # The releases of CHANGELOG.md, oldest first; a test compares them.
-RELEASES = ("0.1.0", "0.1.1", "0.1.2", "0.2.0", "0.2.1-rc.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.3.0", "0.3.1", "0.3.2")
+RELEASES = ("0.1.0", "0.1.1", "0.1.2", "0.2.0", "0.2.1-rc.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.3.0", "0.3.1", "0.3.2", "0.3.3")
 # (what a visitor does, what the column [Who it concerned] says then)
 CONCERNS = (
-    ("I start with scripts/serve.sh", ("`scripts/serve.sh`",)),
     ("I keep conversations on disk", ("`--disk-",)),
-    ("I let the context grow", ("`--grow-context`",)),
-    ("Several people use it", ("two or more users",)),
     ("I ran moe tune", ("`moe tune`",)),
+    ("Agents work in the background", ("`--background auto`",)),
+    ("My client shows line numbers", ("`--copy-numbered`",)),
+    ("I send pictures", ("`--vision`",)),
 )
 EVERYBODY = "everybody"
 
@@ -380,8 +380,8 @@ def repairs_section(readme):
     out = [
         '<section class="repairs" aria-labelledby="repairs">',
         '<h2 id="repairs">What %s repairs</h2>' % esc(front.VERSION),
-        '<div class="opening"><p class="big">%s faults are gone. Most had been there since %s.</p>'
-        % (NUMBER_WORDS[len(rows)], esc(max({row["since"] for row in rows}, key=[row["since"] for row in rows].count))),
+        '<div class="opening"><p class="big">%s faults are gone. The oldest had been there since %s.</p>'
+        % (NUMBER_WORDS[len(rows)], esc(min(rows, key=lambda row: row["index"])["since"])),
         "<p>Each line begins with the release that brought the fault and ends with the one that repairs it. That is read from the code of each "
         'version, not tried with it. <a href="%sCHANGELOG.md">Everything that changed</a></p></div>' % front.DOCS_URL,
         '<div id="repairs-app"></div>',
@@ -393,7 +393,7 @@ def repairs_section(readme):
             for index in range(len(RELEASES)))
         out.append(
             '<li data-who="%s"><p class="fault">%s</p><p class="who">%s</p><div class="life"><svg aria-hidden="true" focusable="false">'
-            '<line class="had" x1="%s" x2="100%%" y1="50%%" y2="50%%"/>%s</svg><svg class="since" focusable="false"><text x="%s" y="1em">since %s</text></svg></div></li>'
+            '<line class="had" x1="%s" x2="100%%" y1="50%%" y2="50%%"/>%s</svg><svg class="since" focusable="false"><text x="%s" y="1em"%s>since %s</text></svg></div></li>'
             % (" ".join(map(str, row["concerns"])), front.inline(row["fault"]), front.inline(row["who"]), at(row["index"]), dots,
-               at(row["index"]), esc(row["since"])))
+               at(row["index"]), ' text-anchor="end"' if row["index"] * 4 > last * 3 else "", esc(row["since"])))
     return out + ["</ol>", "</section>"]

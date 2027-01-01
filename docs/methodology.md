@@ -2,7 +2,7 @@
 
 How speed and accuracy are measured for the leaderboard, and what makes a run valid.
 
-> **Status: first draft, suite version 0.2, result format 0.4.** A first implementation of the benchmark tool exists
+> **Status: first draft, suite version 0.3, result format 0.4.** A first implementation of the benchmark tool exists
 > as the crate `moe-bench` (binary `moe-bench`). It covers the speed scenarios through the HTTP interface and writes
 > result files; where it differs from this specification, the section [The tool: moe-bench](#the-tool-moe-bench)
 > says so. It has been run against an engine, but no result has been published yet. Every count, tolerance and
@@ -186,7 +186,7 @@ the counted runs, all prompt tokens (`prompt`), the ones that were read (`cold`)
 it was read. A cold scenario may find at most 5 % of its prompt in a cache (the chat template); a file with more is
 rejected. If the endpoint does not count reused tokens, the field is `not-reported`.
 
-Not measured in suite 0.2: energy per token. The counters need administrator rights on most systems.
+Not measured in suite 0.3: energy per token. The counters need administrator rights on most systems.
 
 ### The three numbers next to the long generation rate
 
@@ -371,6 +371,8 @@ Default settings of the engine, or tuned (`settings.tuned = true`). The two are 
 - `tool.suite_version` is the version of scenarios, corpus and rules. Results are comparable only within the same
   suite version. A new suite version does not make old results invalid, but outdated. It will change rarely and be
   announced in Discussions first.
+- Suite 0.3 adds the `write-*` scenarios. The texts, limits and rules of all others are those of suite 0.2, and files of
+  suite 0.2 stay valid. The result format has no place for the new scenarios.
 
 ## The tool: moe-bench
 
@@ -427,7 +429,8 @@ commands. This section states how the first implementation reads the rules above
 - **Foreign load.** Before every run the tool asks `/health`; if it reports active or queued requests, the tool waits
   and, if the endpoint stays busy, flags the run. Without such a route, foreign load shows only as spread: a metric
   with a coefficient of variation above 5 % is `noisy`, single runs more than 15 % from the median are marked.
-- **Failed runs** (error status, time limit, broken stream or missing required metrics) stop the session.
+- **Failed runs** (error status, time limit, broken stream or missing required metrics) stop the session. Only a
+  `write-*` run whose answers arrived but [do not count](#visible-answers) does not.
   A warm-up or counted run is never retried automatically.
 - **Sampling.** Every scenario names its sampling preset in `bench/suite.json`, and the result file records it per
   scenario (`sampling_preset`). `greedy` is temperature 0. The vendor preset is the recommendation of the model
@@ -454,9 +457,49 @@ report (`moe-bench-report-<label>.json`) only, because the result format has no 
 |---|---|
 | `agent-prose`, `agent-code`, `agent-extract` | Tasks behind a system text of about 18,000 tokens, as an agent sends them all day. The warm-up reads the text cold (reported as `cold_read`); the counted runs find it cached and measure the generation rate in a long context. |
 | `agent-copy` | Reproducing a section of the system text word for word. Never part of a mean. |
+| `write-prose`, `write-code` | How fast the **visible** answer is written, after a short prompt: see [Visible answers](#visible-answers). |
+| `write-prose-18k`, `write-code-18k` | The same tasks behind the system text of about 18,000 tokens. |
 | `prefill-2k`, `prefill-18k` | Cold reading in further sizes. |
 | `followup` | Several turns of one conversation: time to first token and reading rate from the second turn on, and the share of cached prompt tokens if the endpoint reports it. |
 | `abort-recovery` | Closing the connection in the middle of a long answer, then the time to first token of the next request. |
+
+#### Visible answers
+
+`decode-*` and `agent-*` stop after a fixed number of tokens, and a model that reasons often has not begun its answer
+by then. Their rates are mostly those of reasoning. The `write-*` scenarios (set `writing`) leave room for the whole
+answer, 6144 tokens, and count only what a reader sees.
+
+- **The value** is `answer_tok_s`: the tokens of the visible answer after its first one, divided by the time from its
+  first to its last token. Reasoning stands beside it as `reasoning_tokens` and `reasoning_tok_s`. The pause between
+  the two belongs to neither.
+- **Three tasks each.** A run sends all three, one after the other, and its rate covers them together; `text_1_*` to
+  `text_3_*` have each on its own. No prompt contains a text or a file to continue or repeat, and the handbook of the
+  long variant has nothing to do with the tasks. The warm-up sends the first task only.
+- **Same conditions.** Sampling is the vendor preset. Every counted run has a fixed seed of its own, the same for
+  every engine, so that no run can repeat the text of the one before. The engines still write different texts.
+- **Where the answer begins.** Reasoning is what the endpoint sends as `reasoning_content` or `reasoning`, or what
+  stands in the text before `</think>` or `[/THINK]`. Blanks around the answer are left out of its time.
+- **How many tokens it has.** All generated tokens without the ones reported as reasoning. That includes the closing
+  tag and the end mark, two or three tokens. If the endpoint does not report reasoning, the tool sends it the visible
+  text as a prompt with one token to generate, outside the timed window, and takes the prompt tokens without those of
+  the chat template (`answer-recounted`). Nothing is estimated from characters.
+- **When a run does not count.** It is kept under `failed` with the reason as its outcome, the session goes on, and
+  the command ends with status 1. It is not among the aborted runs.
+
+| Outcome | Meaning |
+|---|---|
+| `answer-too-short` | Fewer than 400 visible tokens. |
+| `answer-cut-off` | The answer reached the token limit. |
+| `no-answer` | Nothing but reasoning. |
+| `reasoning-near-limit` | Reasoning took 70 % of the limit or more. Some engines end it there themselves, some with a sentence of their own, to leave room for an answer. |
+| `reasoning-in-answer` | Reasoning went on after the answer had begun. |
+| `answer-in-pieces` | More than 5 % of the answer arrived at once at its beginning, so the time it took was not seen. |
+| `answer-not-countable`, `no-usage` | The endpoint gives no usable token counts. |
+
+Remarks that do not keep a run from counting: `reasoning-ended-by-engine` (the reasoning ends with a long piece at once,
+probably put in; it then has no rate), `no-reasoning-seen` (the endpoint showed none; if the model reasoned in plain
+text without tags, the tool cannot tell it from the answer) and `little-code` (less than half of a code answer stands
+in code blocks; `answer_code_pct` has the share).
 
 `moe-bench compare` runs two endpoints in alternation, run by run (A B A B), and prints medians, ranges and the
 ratio for each comparable metric. If either series has a counted run marked `token-not-visible`, the table

@@ -1,7 +1,7 @@
 {
- "version": "0.3.2",
+ "version": "0.3.3",
  "state": "2027-01-01",
- "note": "Nothing here was measured with MoE 0.3.2. \"calculated\" and \"expected\" are calculations. docs/expected-speed.md and docs/comparison.md explain every value; the page is not built if they differ from this file.",
+ "note": "Nothing here was measured with MoE 0.3.3. \"calculated\" and \"expected\" are calculations. docs/expected-speed.md and docs/comparison.md explain every value; the page is not built if they differ from this file.",
  "dial": {
   "formula": "value = measured + share * (calculated with serve.sh - measured)",
   "median_share": 0.77
@@ -688,12 +688,12 @@
    "measured"
   ],
   [
-   "MoE 0.3.2, best switches, same tokens",
+   "MoE 0.3.3, best switches, same tokens",
    88,
    "calculated"
   ],
   [
-   "MoE 0.3.2, plus a switch that can change single tokens",
+   "MoE 0.3.3, plus a switch that can change single tokens",
    84,
    "calculated"
   ]

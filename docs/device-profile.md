@@ -32,6 +32,28 @@ got 85 instead of 79 tokens per second for prose, 125 to 130 instead of 114 whil
 prompts were read at 1,670 to 1,680 instead of 1,390 to 1,470 tokens per second. All answers had the same
 tokens. With several users the switches are not measured, and neither is anything that came after that build.
 
+**Two switches need no measurement to be safe.** `moe serve --ready-switches on` (default `off`) adds them to the built-in
+profile before `moe tune` has run:
+
+| Switch | What it does | What it can cost |
+|---|---|---|
+| `--join-prompts 8` | reads up to eight short prompts that wait together at once | the first of several answers begins later: calculated up to 1.1 s with eight prompts at the same moment, 0.4 s with four. A request to an idle server waits 4 ms |
+| `write.fast.draft_group` = `kept` | keeps packed rows of the draft head while conversations take turns | 7 MB of memory of the process |
+
+- **The tokens are the same,** and no kernel runs that the profile does not use anyway. Tests compare the kernels and the
+  plans of the passes with and without.
+- **They are the only ones.** Other switches keep every bit too, but may be slower: they bring other kernels, move work on
+  the GPU or change drafts. Those wait for a measurement.
+- **They are not measured on a device.** Most of what they gain comes from `--join-prompts`, and only where several short prompts
+  arrive together. If requests come one by one, expect next to nothing from it.
+- **What was measured wins:** if `--tuned` finds results for this number of users, they decide alone. Options you name win too:
+  `--join-prompts 1` switches that one off again. A profile file stays as it is.
+- With `--copy-blocks` none of them is on, because another schedule can then change tokens. With `--accuracy close` only
+  `--join-prompts` is.
+- With `--disk-keep restarts`, conversations saved without them are read once more, and the other way round.
+
+The log says what is on (`"event":"ready_switches"`).
+
 The switches further down that are off by default have never run on a device. [`moe tune`](tuning.md) measures them on
 yours, and `--tuned` switches on the ones that helped. Two it does not measure:
 [`compact_experts` and `direct_kv`](#trying-compact_experts-and-direct_kv).
@@ -56,9 +78,11 @@ proposals were wrong than right. The profile has it on.
 
 `--copy-numbered` of `moe serve` is for clients that show the model files with line numbers. An
 answer that writes such a file again leaves the numbers out, so every line used to end the copy.
-With the switch, at least four lines that count up (`12| text`, `12|text` or `12<tab>text`) in a
-message of the user or the result of a tool can be copied without their numbers, as plain text and
-as a string in the arguments of a tool call. Listings within JSON are found where the text is JSON
+With the switch, at least four lines that count up (`12| text`, `12|text`, `12: text`, `12<tab>text`
+or `12→text`) in a message of the user or the result of a tool can be copied without their numbers,
+as plain text and as a string in the arguments of a tool call. Up to 0.3.2 only the forms with a bar
+and a tab are found. Where a file is there in several versions, the newest one is copied. Line ends
+stay as they were shown: where the file came with CRLF and the answer writes LF, less is gained. Listings within JSON are found where the text is JSON
 as a whole, as many tools answer. JSON in the middle of other text, or with text before or behind
 it, is not taken apart. System messages, earlier answers and pictures are left alone.
 
@@ -68,12 +92,19 @@ index has room for 131,072 extra tokens, counting both forms of the files and a 
 It works back from the newest file and stops at the first form that does not fit. A large file can
 therefore leave older files out of the index. None of these limits shortens the prompt.
 
-The prompt stays as it was sent, and every token is verified as before: the output is the same as
-without the switch, with otherwise the same settings (weights, profile, switches) and without
-`--copy-blocks`. With more to copy from, more of an answer would go through blocks, and they can
-change tokens. So the server refuses the two together before it loads the model, also where
-`--tuned` or a profile switches the blocks on. It refuses as well where drafts are off
-(`--draft off`, or `MOE_DRAFT=off` without a profile), because nothing is copied then.
+The prompt stays as it was sent, and every token is verified as before. **Without `--copy-blocks`**
+the output is the same as without the switch, with otherwise the same settings (weights, profile,
+switches).
+
+**With `--copy-blocks`** long passages of such a file are checked in blocks as well. Blocks round
+differently, and now more of an answer goes through them, so single tokens can differ from those with
+`--copy-blocks` alone, as they can differ between that and no blocks. The accuracy of a block is the
+same either way. For a conversation that writes alone and undisturbed, the same request still has its
+blocks in the same places. In a replay without the model, answers that wrote a whole numbered file
+again took far less time with both than with either of the two, and those with nothing to copy took
+the same passes ([expected speed](expected-speed.md#--copy-numbered)). Versions up to 0.3.2 refuse the
+two together. The server refuses the switch where drafts are off (`--draft off`, or `MOE_DRAFT=off`
+without a profile), because nothing is copied then.
 
 The switch helps where whole files are written again, which is rare in most sessions, and has not
 been measured on a device; it is off by default. `text_rows` and `accepted_text_rows` under
@@ -330,6 +361,13 @@ the addresses of its four records once and their values together, instead of wai
 bits.
 
 All three are off by default: they are counted in machine code, not measured.
+
+`write.fast.index_select` = `one` chooses the 2,048 best positions of a row and looks up where their
+records lie in one kernel, with one workgroup per row. Without it five kernels run one after the other, each
+behind a barrier, in all eight attention layers. It compares and counts whole numbers only, so the
+positions, and with them every bit, stay the same. It applies to contexts of up to 32,768 tokens without
+`--grow-context` and changes something once a conversation is longer than 2,048 tokens. Any other start
+keeps the separate kernels and says so in the log (`"event":"index_select"`, `"used":false`). Off by default, not measured; `moe tune` does not measure it, because its texts are shorter.
 
 `prefill.even_rows` puts 16 spare bytes instead of 8 between the rows of the operands that the
 products of the prompt path stage in workgroup memory. Vulkan asks for a multiple of 16 bytes there
@@ -757,7 +795,8 @@ Every write pass holds at most one row per user, plus one draft row each if draf
   drafts only while the drafted row and the draft step have lately brought more than their time,
   and the surest rows get the places, up to eight rows in all. Where drafts do not pay, all
   users draft once in 64 passes to notice when they do. Separately, [the optional `--probe-widths`
-  switch](several-users.md#trying-wider-passes) occasionally tries all writers together, up to eight.
+  switch](several-users.md#trying-wider-passes) occasionally tries all writers together, up to eight,
+  and [`--probe-drafts`](several-users.md#finding-out-whether-drafts-pay) tries drafts with two to four of them.
 
 With `--copy-blocks`, changing the schedule can change individual tokens through rounding.
 

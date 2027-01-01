@@ -8,11 +8,12 @@ or nothing. **None of the switches
 has ever run on a device.** Their results were compared bit by bit on a software driver or on a processor, their gains are
 only counted or computed. Whether they help, nobody knows. `moe tune` finds out on your machine and writes down the ones that do.
 
-`moe tune` of 0.3.2 also measures `write.fast.weight_loads`, with `--sampling` `write.fast.draft_filter`, and with `--allow-rounding`
+`moe tune` also measures, since 0.3.2, `write.fast.weight_loads`, with `--sampling` `write.fast.draft_filter`, and with `--allow-rounding`
 `prefill.small_experts_rows`. **It does not measure these, and they are off unless you ask for them:** `--copy-numbered`,
 `--first-token-first`, `--expect-reasoning`, `--fetch-ahead`, and what came with 0.3.1: `--probe-widths`, `prefill.compact_experts` and `prefill.direct_kv`
-([how to try the last two](device-profile.md#trying-compact_experts-and-direct_kv)). What an older version measured does not count
-for 0.3.2: run `moe tune` again after the update.
+([how to try the last two](device-profile.md#trying-compact_experts-and-direct_kv)). New in 0.3.3 and not measured either:
+`--probe-drafts`, `--ready-switches` and `write.fast.index_select`. What an older version measured does not count
+for 0.3.3: run `moe tune` again after the update.
 
 ```sh
 moe tune  --model "$MODEL" --kernel-cache "$CACHE"           # up to 45 minutes
@@ -247,8 +248,8 @@ measured. If something does not fit, the server starts without it, and the log s
 ```
 
 What you name on the command line wins over the file. Delete the file whenever you like. One exception: if `moe tune` found
-wrong numbers from the kernels of `--accuracy close`, that stays locked after a change of the driver until `moe tune` has
-checked them again.
+wrong numbers from the kernels of `--accuracy close`, that stays locked after a change of the driver or of MoE until `moe tune` has
+checked them again. What it finds then holds for that version, driver and power setting; with another one the old result locks it again.
 
 ## Stopping
 

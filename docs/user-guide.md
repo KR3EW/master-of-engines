@@ -3,9 +3,9 @@
 How to work with MoE once it is [installed](install.md). Every option and field in detail is in the
 [server reference](server.md).
 
-This guide is for MoE 0.3.2. **That version has not run on a real device,** so nothing here about its speed is measured:
+This guide is for MoE 0.3.3. **That version has not run on a real device,** so nothing here about its speed is measured:
 [what we expect](expected-speed.md), [what we measured with older versions](comparison.md),
-[what was checked without a device](verification-0.3.2.md).
+[what was checked without a device](verification-0.3.3.md).
 
 The examples call `moe` directly. `MODEL` is the directory of the model, `CACHE` the kernel cache, here as `scripts/install.sh`
 puts it:
@@ -203,8 +203,9 @@ any time, and the same command goes on from there. The answers stay the same unl
 [All about tuning](tuning.md). Your result would [help us a lot](help-us-test.md).
 
 If your client shows the model files with line numbers and lets it write whole files again, `--copy-numbered` (off by
-default, not measured on a device) can copy the lines without their numbers. It does not go with `--copy-blocks`:
-`moe serve` refuses the two together, and `scripts/serve.sh` leaves out the `--copy-blocks` it would add.
+default, not measured on a device) can copy the lines without their numbers. It gains most together with `--copy-blocks`, which
+`scripts/serve.sh` adds; single words can then differ. Versions up to 0.3.2 refuse the two together, and with those the script
+leaves out the `--copy-blocks` it would add.
 [How it works](device-profile.md).
 
 ## Stop
