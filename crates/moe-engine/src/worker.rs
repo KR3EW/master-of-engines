@@ -715,6 +715,13 @@ fn audit_failure(e: impl std::fmt::Display) {
     if auditing() && !no_room(&e.to_string()) {
         use std::io::Write;
         let _ = writeln!(std::io::stderr(), "safety stop: backend: {e}");
+        // Not in an orderly way: the driver would clean up what its threads may still use.
+        #[cfg(unix)]
+        // SAFETY: takes a number and does not return.
+        unsafe {
+            libc::_exit(3)
+        }
+        #[cfg(not(unix))]
         std::process::exit(3);
     }
 }
@@ -1299,8 +1306,9 @@ struct Worker<B: Backend> {
     /// If the reading of the first one of them was broken off: the conversation with what it
     /// has read.
     broken_off: Option<u64>,
-    /// Tokens it found held when it was first let in, if it was broken off since.
-    background_cached: Option<u32>,
+    /// When the request that was broken off had come, and the tokens it found held when it was
+    /// first let in. [`Worker::broken_off`] is of this one and no other.
+    background_cached: Option<(Instant, u32)>,
     /// When the request in the background had its last pass.
     background_pass: Instant,
     /// Requests that wait with a part of their prompt read.
@@ -2312,7 +2320,9 @@ impl<B: Backend> Worker<B> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         core.counters.background_stops += 1;
-        let first = self.background_cached.unwrap_or(job.cached);
+        let before = self.background_cached;
+        let before = before.filter(|(of, _)| *of == job.submitted);
+        let first = before.map_or(job.cached, |(_, n)| n);
         if kept {
             // It stays busy, so that the others do not push it out.
             self.broken_off = Some(job.conv);
@@ -2323,7 +2333,7 @@ impl<B: Backend> Worker<B> {
                 .close(job.conv)
                 .inspect_err(|e| audit_failure(e));
         }
-        self.background_cached = Some(first);
+        self.background_cached = Some((job.submitted, first));
         drop(guard);
         // As if it had not been let in yet, but for its seed.
         self.totals.requests -= 1;
@@ -3917,8 +3927,9 @@ impl<B: Backend> Worker<B> {
                     let background = self.config.background && request.background;
                     let cached = u32::try_from(reuse).unwrap_or(u32::MAX);
                     // What it read itself before it was broken off was not held for it.
-                    let cached = match self.background_cached.filter(|_| background) {
-                        Some(first) => first.min(cached),
+                    let itself = |(of, _): &(Instant, u32)| background && *of == submitted;
+                    let cached = match self.background_cached.filter(itself) {
+                        Some((_, first)) => first.min(cached),
                         None => cached,
                     };
                     let cached = begun.as_ref().map_or(cached, |b| b.cached.min(cached));
@@ -4342,25 +4353,22 @@ impl<B: Backend> Worker<B> {
                 if at == 0 {
                     self.blocked = None;
                 }
-                self.forget(submitted, request.cache_key, request.background);
+                self.forget(submitted, request.cache_key);
             }
         }
-        // What was broken off belongs to the one that waits already, else to the first one here.
-        let mut first = !self.waiting.iter().any(|w| w.0.background);
         let mut at = 0;
         while at < self.background.len() {
             if !self.background[at].1.cancelled() {
                 at += 1;
-                first = false;
             } else if let Some((request, _, submitted)) = self.background.remove(at) {
-                self.forget(submitted, request.cache_key, first);
+                self.forget(submitted, request.cache_key);
             }
         }
     }
 
-    /// Books a request that left before it was let in. What was read for it is idle from now on;
-    /// `background`: also what [`Worker::break_off`] kept.
-    fn forget(&mut self, submitted: Instant, key: Option<u64>, background: bool) {
+    /// Books a request that left before it was let in. What was read for it is idle from now on,
+    /// also what [`Worker::break_off`] kept.
+    fn forget(&mut self, submitted: Instant, key: Option<u64>) {
         self.queued.fetch_sub(1, Ordering::Relaxed);
         self.totals.requests += 1;
         self.totals.cancelled += 1;
@@ -4374,14 +4382,14 @@ impl<B: Backend> Worker<B> {
             }
             b.submitted != submitted
         });
-        if background && self.config.background {
-            self.background_cached = None;
-            if let Some(conv) = self.broken_off.take()
-                && let Some(rec) = core.convs.get_mut(&conv)
-            {
-                rec.busy = false;
-                rec.last_used = self.clock;
-            }
+        // The one that was broken off may be at the disk now, in neither queue.
+        let itself = self.background_cached.take_if(|(of, _)| *of == submitted);
+        if itself.is_some()
+            && let Some(conv) = self.broken_off.take()
+            && let Some(rec) = core.convs.get_mut(&conv)
+        {
+            rec.busy = false;
+            rec.last_used = self.clock;
         }
         drop(core);
         self.close_nameless(key);
@@ -5944,4 +5952,39 @@ pub(crate) fn run<B: Backend>(
     worker.abort_all("the engine was shut down");
     worker.save_the_rest(&rx);
     worker.publish();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_safety_stop_runs_nothing_of_the_libraries() {
+        // The driver cleans up at the exit of a process, while its threads may still translate
+        // kernels. Here that ends the process with another code.
+        extern "C" fn library() {
+            // SAFETY: ends the process at once.
+            unsafe { libc::_exit(99) }
+        }
+        if std::env::var_os("MOE_TEST_BACKEND_STOP").is_some() {
+            // SAFETY: a function without arguments that lives as long as the process.
+            assert_eq!(unsafe { libc::atexit(library) }, 0);
+            enable_audit();
+            audit_failure("because");
+            unreachable!("it goes on");
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worker::tests::a_safety_stop_runs_nothing_of_the_libraries",
+                "--nocapture",
+            ])
+            .env("MOE_TEST_BACKEND_STOP", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("safety stop: backend: because"), "{said}");
+        assert_eq!(output.status.code(), Some(3), "{said}");
+    }
 }

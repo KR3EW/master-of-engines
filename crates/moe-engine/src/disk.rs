@@ -449,6 +449,9 @@ impl<R> Disk<R> {
     ) -> Result<Self, ShelfError> {
         config.page = page;
         let shelf = Shelf::open(config)?;
+        if let Some(line) = not_read(&shelf) {
+            note(&line);
+        }
         let (orders, inbox) = channel();
         let (outbox, answers) = channel();
         let gate = Arc::new(Gate::new(under_way.back));
@@ -617,6 +620,14 @@ impl<R> Drop for Disk<R> {
 pub(crate) fn note(line: &serde_json::Value) {
     use std::io::Write as _;
     let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// What the log says if some states could not be read at the start.
+fn not_read(shelf: &Shelf) -> Option<serde_json::Value> {
+    (shelf.unread() > 0).then(|| {
+        json!({"event": "conversations_not_read", "level": "warn", "states": shelf.unread(),
+            "reason": shelf.unread_because(), "next": "they stay and are tried again at the next start"})
+    })
 }
 
 /// Says why something was not written or read; the same reason once an hour.
@@ -990,6 +1001,42 @@ mod tests {
         assert!(matches!(next(), Some(Answer::Failed)));
         drop(orders);
         thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What stays because it cannot be read now is told, or nobody would know why it is read again.
+    #[cfg(unix)]
+    #[test]
+    fn states_that_cannot_be_read_at_the_start_are_told() {
+        let dir = std::env::temp_dir().join(format!("moe-disk-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || {
+            Shelf::open(ShelfConfig {
+                dir: dir.clone(),
+                keep: crate::shelf::Keep::Restarts,
+                max_bytes: 1 << 24,
+                max_bytes_per_day: 1 << 24,
+                keep_free: 0,
+                page: 2,
+                origin: "x".into(),
+            })
+            .unwrap()
+        };
+        let mut shelf = open();
+        let p = shelf.point(&[1]);
+        shelf.put_point(&p, &[11]).unwrap();
+        drop(shelf);
+        assert_eq!(not_read(&open()), None);
+        let files = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path());
+        let head = files
+            .into_iter()
+            .find(|f| f.file_name().unwrap().to_string_lossy().starts_with("h-"));
+        let head = head.unwrap();
+        std::fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink(&head, &head).unwrap();
+        let line = not_read(&open()).unwrap();
+        assert_eq!(line["states"], 1);
+        assert!(line["reason"].as_str().is_some_and(|r| !r.is_empty()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

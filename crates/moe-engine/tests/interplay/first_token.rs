@@ -27,6 +27,8 @@ pub(super) struct User {
     pub(super) request: Request,
     pub(super) got: Vec<u32>,
     pub(super) cached: Option<u32>,
+    /// The same as its end says it, which may be another time it was let in.
+    pub(super) cached_at_end: Option<u32>,
     pub(super) first: Option<Duration>,
     pub(super) ended: bool,
     /// What the engine says it was.
@@ -131,6 +133,7 @@ impl Table {
             request,
             got: Vec::new(),
             cached: None,
+            cached_at_end: None,
             first: None,
             ended: false,
             seed: None,
@@ -162,7 +165,10 @@ impl Table {
                         user.got.push(id);
                     }
                     Event::Prompt { cached, .. } => _ = user.cached.get_or_insert(cached),
-                    Event::End(end) => (user.ended, user.seed) = (true, Some(end.seed)),
+                    Event::End(end) => {
+                        (user.ended, user.seed) = (true, Some(end.seed));
+                        user.cached_at_end = Some(end.cached_tokens);
+                    }
                 }
             }
         }
