@@ -50,6 +50,7 @@ Also:
 
 - When a safety check stops the server, the process ends at once after the message. Before, the graphics driver cleaned up first,
   while it could still be translating kernels: that could crash or hang instead of ending with exit code 3. Not seen on a device.
+- JPEG files whose Adobe marker names an unknown colour transform (not 0, 1 or 2) are read instead of refused, as libjpeg-turbo does.
 
 ### Tests
 
