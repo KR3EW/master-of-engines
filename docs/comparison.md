@@ -170,8 +170,10 @@ counted what it costs. The lower value of every row is now the program out of th
 ## Not in the table
 
 Two more engines run this model on this kind of machine. **We have not measured them.** What they say about themselves cannot be set beside our values:
-[Strigid 0.8.0](https://github.com/strigid-ai/strigid) names 104.6 tokens per second for prose, 141.3 for code and 229 for eight users, with 4-bit weights of its own.
-[PwnPeter 1.6.0](https://github.com/PwnPeter/Mistral5-Nano-Strix-Halo-gfx1151) names 71.1 for prose, 82.9 for code, 168 for four users and 2,978 for reading, with the original weights.
+[Strigid 0.8.0](https://github.com/strigid-ai/strigid) names 141.3 tokens per second for code. That is visible code without reasoning, always the
+most likely token, after a short prompt; our rows are reasoning with sampling, for which it names 85.3. It has 4-bit weights of its own.
+[PwnPeter 1.6.0](https://github.com/PwnPeter/Mistral5-Nano-Strix-Halo-gfx1151) names 71.1 for prose, 82.9 for code with little reasoning and 168 for
+four users, with the original weights; prompts, sampling and power are not given. We want to measure both in the next comparison.
 
 ## Where MoE loses time
 
