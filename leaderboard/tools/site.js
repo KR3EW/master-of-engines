@@ -99,8 +99,9 @@
       function tell() {
         if (!best()) {
           var close = front(), mine = lanes.filter(function (lane) { return lane.item.classList.contains("own") && close.indexOf(lane) < 0; });
-          result.textContent = "Too close to call: " + close.concat(mine).map(time).join(", ") + " for " + now.work.toLocaleString("en-US") + " " +
-            now.unit + (later ? ". Calculated, not measured." : ".");
+          // Only the two in front are close. Whoever comes behind them has a sentence of its own.
+          result.textContent = "Too close to call between " + close.map(time).join(" and ") + " for " + now.work.toLocaleString("en-US") + " " +
+            now.unit + "." + mine.map(function (lane) { return " " + time(lane) + "."; }).join("") + (later ? " Calculated, not measured." : "");
           return;
         }
         var first = best(), own = lanes.filter(function (lane) { return lane.item.classList.contains("own"); })[0];

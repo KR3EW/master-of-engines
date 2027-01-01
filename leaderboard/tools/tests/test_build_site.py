@@ -1107,7 +1107,7 @@ class Show(Charts):
         self.assertIn("MoE %s</span>" % front.VERSION, section)
         self.assertNotIn("MoE 0.1.2", section)
         self.assertIn("var task = 0, later = true", build_site.SCRIPT)
-        self.assertIn("Too close to call", build_site.SCRIPT)
+        self.assertIn("Too close to call between ", build_site.SCRIPT)
 
     def test_an_older_version_has_the_value_we_measured(self):
         self.refused("docs/comparison.md", "| 147 to 191 | 107.0 § |", "| 147 to 191 | 97.0 § |", "not what we measured")
