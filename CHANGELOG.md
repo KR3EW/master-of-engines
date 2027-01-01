@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `moe serve --ready-switches on` gives the built-in profile two switches that no device has measured yet: `--join-prompts 8` and
+  `draft_group` = `kept`. They keep every token and use no kernel the profile does not use anyway. With eight short prompts at once the first answer begins later and the last one much sooner. Off by default; what
+  they gain is calculated, not measured. `--tuned` and options you name win.
 - `scripts/serve.sh --disk` keeps long conversations on disk instead of reading them again: up to 262,144 tokens each, at most
   100 GB and at most half of what is free, at most 200 GB written per day. It is off unless you name it, because the text of
   conversations is then written, encrypted. `--clear-disk` removes it all. For the container there is `container/disk.yaml`.

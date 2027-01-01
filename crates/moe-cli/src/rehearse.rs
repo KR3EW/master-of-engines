@@ -257,13 +257,16 @@ const EQUAL: [&str; 5] = [
 ];
 const ROUNDING: [&str; 2] = ["copy_blocks", "mul_add"];
 
-/// [`EQUAL`] alone and with [`ROUNDING`], and then everything `moe tune` can switch on at once
+/// What `moe serve --ready-switches on` has ([`crate::ready::LIST`]), by the names here.
+const READY: [&str; 2] = ["join_prompts", "draft_group=kept"];
+
+/// [`EQUAL`] alone and with [`ROUNDING`], [`READY`], and then everything `moe tune` can switch on at once
 /// with the options of a server that go with it.
 fn combinations() -> Vec<Vec<&'static str>> {
     let with = |more: &[&'static str]| [&EQUAL[..], more].concat();
     // Two memory plans that do not fit where the pair in front does (docs/several-users.md).
     let tight = |more| vec!["copy_blocks", "half_streams", more];
-    let mut out = vec![with(&[]), with(&ROUNDING)];
+    let mut out = vec![with(&[]), with(&ROUNDING), READY.to_vec()];
     out.extend(["accuracy=fast", "draft_group=together"].map(tight));
     let rounds = |name: &str| {
         let of = name.split('=').next().unwrap_or(name);
@@ -511,6 +514,24 @@ mod tests {
         }
     }
 
+    /// The set a server can have without a measurement is rehearsed as a whole.
+    #[test]
+    fn the_ready_switches_are_rehearsed_together() {
+        let dir = moe_format::testing::TempDir::new("ready-set").unwrap();
+        let file = dir.path().join("p.json");
+        let args = arguments(Path::new("m"), &file, 8, &READY).unwrap();
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let mut want = profile::preset().unwrap();
+        crate::tune_rules::apply(&mut want, crate::ready::LIST);
+        assert_eq!(written, want);
+        assert_eq!(
+            args.sharing(),
+            crate::serve::Sharing::of(crate::ready::LIST)
+        );
+        assert!(combinations().iter().any(|s| s == &READY));
+    }
+
     #[test]
     fn every_pair_is_there_for_every_number_of_users() {
         let all = starts();
@@ -539,7 +560,7 @@ mod tests {
         assert_eq!(
             changes,
             [
-                false, true, true, true, false, true, true, true, false, true, true, true
+                false, true, false, true, true, false, true, true, true, false, true, true, true
             ]
         );
         // The weights of `--accuracy fast` meet every way to shape the products of a pass:
