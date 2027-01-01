@@ -18,7 +18,7 @@ body:
       options:
         - It did not start
         - It started and answered
-        - I measured with moe-bench
+        - I measured with measure.sh or moe-bench
         - I ran moe tune to the end
         - I ran moe tune and stopped it, or it stopped
         - The machine or the desktop hung or switched off
@@ -27,8 +27,8 @@ body:
   - type: textarea
     id: tune
     attributes:
-      label: Output of moe tune or moe-bench
-      description: The text `moe tune` prints at the end, or the table of `moe-bench`. It can be pasted as it is.
+      label: Output of measure.sh, moe tune or moe-bench
+      description: The file of `scripts/measure.sh` (attach it, it can be too long to paste), the text `moe tune` prints at the end, or the table of `moe-bench`.
     validations:
       required: false
   - type: textarea

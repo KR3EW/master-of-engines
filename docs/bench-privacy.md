@@ -74,6 +74,29 @@ writes it to `moe-bench-texts-<label>.json` beside the report. That works only f
 self-check, because an answer about networks or files has addresses and paths of its own. Nothing is sent, and the
 validator refuses the file. Read it before you give it to anybody.
 
+### The file of scripts/measure.sh
+
+`scripts/measure.sh` puts the reports of several calls of `moe-bench` into one file. It opens no connection but the one to the
+server it starts on this machine, and sends nothing. The file has the format `moe-measure` 0.1; it is not a result for the
+leaderboard. It holds:
+
+| Field | What it is |
+|---|---|
+| `created_utc` | the time of the call in UTC, truncated to the hour |
+| `moe`, `mesa` | versions; Mesa is `unknown` if it was not found |
+| `weights` | `prepared`, or `plain` with `--plain` |
+| `system_warnings`, `time_limit_min`, `max_temp_c` | how many warnings the look at the system gave (not their text), and the limits; no temperature (`null`) if it cannot be read |
+| `max_temp_from` | where the limit for the temperature comes from: `option`, `gpu`, `default` or `no-sensor` |
+| `machine` | what `moe-bench machine` records, see the table above; `null` if that could not be written without private data |
+| `starts` | one entry per start: |
+| `name`, `profile`, `options` | `defaults` or `switches`, the file name of the device profile, and the options of the server without paths and port |
+| `result`, `reason`, `exit_status` | how it ended, in fixed words, for example `complete`, `too-hot`, `no-temperature` or `did-not-start` |
+| `ready_s`, `gpu_temp_c` | seconds until the first answer; temperature of the GPU before and at most, in whole degrees |
+| `tasks` | for each task its name, whether all its runs counted, and the detail report of `moe-bench` |
+
+The log of the server is never in it. If a start fails, the log stays in a directory beside the file, and its last lines are shown on
+the screen: **they can have paths in them, so look before you copy them.** The script passes none of your `MOE_` variables to the server.
+
 ## What the tool reads but never keeps: host name and user name
 
 An earlier version of this document said the host name is never read. That is not what the tool does, and this

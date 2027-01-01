@@ -6,6 +6,10 @@
   behind a prompt of 18,000 tokens (`--scenarios writing`). The older tasks mostly stop before the answer begins. A run whose
   answer is cut off, too short or cannot be counted does not count and says why. Suite version 0.3; all other tasks are
   unchanged, and so is the result format. See [visible answers](docs/methodology.md#visible-answers).
+- `scripts/measure.sh` measures a machine with one command: it looks at the system, starts the server without and then with the
+  switches of `serve.sh`, runs four short tasks with `moe-bench`, and writes one file without private data. It sends nothing. It stops
+  after 45 minutes or when the GPU gets too hot. Tested with a stand-in for the server, not on a device. See
+  [Help us test](docs/help-us-test.md#what-measuresh-does).
 
 ## 0.3.2
 
