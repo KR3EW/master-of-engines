@@ -208,6 +208,32 @@ can change individual tokens. A probe costs time. The net effect on a device is 
 With the option on, `/v1/moe/stats` reports `width_probes` by actual row count (`rows`, `passes`,
 `measured`). To return to the usual scheduling, restart without `--probe-widths`.
 
+### Finding out whether drafts pay
+
+With four people writing, a draft for each means a pass of eight rows instead of four. Whether that is faster depends on how long
+eight rows take on your machine and on how often the drafts are right. `--pass-rule cost` starts from an estimate, and if that is
+too high, it never computes such a pass and never learns better. `--probe-drafts` lets it find out. It is off by default.
+
+```sh
+scripts/serve.sh "$MODEL" --users 4 --probe-drafts      # the script adds --pass-rule cost
+```
+
+- **It tries.** At most one pass in 16 computes the drafts at hand only to learn what so many rows take, and never while a prompt
+  waits or is read. Two measured times of a row count are enough. It does not try what could not pay even with cheap rows.
+- **It decides for all together.** The last 32 drafts of everybody are played against the measured times. A plan in which one user
+  falls behind so that the others gain has to bring clearly more.
+- **It goes back.** Where drafts do not pay, it writes without them, and looks again now and then: after 256 passes at first, later
+  less often. So a slow spell of the machine does not keep the drafts out for good.
+
+It works with two to four people writing at the same time; with more, each draft is
+decided by itself as with `--pass-rule cost` alone, and only the measured times replace the estimate. Most of the gain
+needs drafts that are computed in one step for everybody (`write.fast.draft_group` = `together` in the
+[device profile](device-profile.md)). With two people, the sum while both write can be a little lower than with `--pass-rule cost`
+alone, because nobody is left behind for it. Without a cost profile nothing is tried. With `--copy-blocks`, a different schedule can change
+individual tokens. None of this has been measured on a device.
+
+`/v1/moe/stats` reports the tries as `draft_probes`.
+
 ## Measured with 0.1.2
 
 The defaults that are new in 0.2.0 are not measured with several users. The tables show 0.1.2.

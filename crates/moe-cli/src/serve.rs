@@ -347,6 +347,13 @@ pub struct Args {
     /// `--copy-blocks`, changes in scheduling can change individual tokens.
     #[arg(long)]
     probe_widths: bool,
+    /// With `--pass-rule cost`, while two to four users write: compute drafts now and then even
+    /// where the times known so far speak against them, and decide for all users together who
+    /// drafts. Otherwise a starting estimate that is too high can keep drafts out until the
+    /// restart. At most one pass in 16, none while a prompt waits or is read. Off by default.
+    /// With `--copy-blocks`, changes in scheduling can change individual tokens.
+    #[arg(long)]
+    probe_drafts: bool,
     /// Rule `limits`: most writing users with whom drafts are computed (default 1); with
     /// more, every user gets one row per pass. All drafting users get the same depth, as far
     /// as eight rows allow. A request overrides it with `draft: true` or `false`.
@@ -490,6 +497,7 @@ impl Args {
         Sharing {
             pass_rule: self.pass_rule.clone(),
             probe_widths: self.probe_widths,
+            probe_drafts: self.probe_drafts,
             pass_users: self.pass_users,
             draft_users: self.draft_users,
             read_pause_ms: self.read_pause_ms,
@@ -528,6 +536,7 @@ impl Args {
 pub(crate) struct Sharing {
     pass_rule: Option<String>,
     probe_widths: bool,
+    probe_drafts: bool,
     pass_users: Option<u32>,
     draft_users: Option<u32>,
     read_pause_ms: Option<u32>,
@@ -550,6 +559,9 @@ impl Sharing {
         };
         if self.probe_widths && rule != PassRule::Cost {
             return Err("--probe-widths belongs to --pass-rule cost".into());
+        }
+        if self.probe_drafts && rule != PassRule::Cost {
+            return Err("--probe-drafts belongs to --pass-rule cost".into());
         }
         Ok(rule)
     }
@@ -720,6 +732,7 @@ pub(crate) fn share_passes(
     use moe_engine::PassRule;
     config.pass_rule = args.rule()?;
     config.probe_widths = args.probe_widths;
+    config.probe_drafts = args.probe_drafts;
     config.max_active = users;
     config.max_held = crate::profile::HELD;
     config.serial_prompts = true;
@@ -804,12 +817,12 @@ pub fn run(args: &Args) -> Result<String, String> {
         log(&json!({"event": "index_select", "used": false, "reason": why}));
     }
     // Older plans ignore scheduling options. Only validate them for a start or a new probe.
-    if !args.plan_only || args.probe_widths {
+    if !args.plan_only || args.probe_widths || args.probe_drafts {
         if backend.profile.is_some() || backend.users.is_some() {
             args.sharing().rule()?;
         } else if args.shares_passes() {
             return Err(
-                "--pass-rule, --probe-widths, --pass-users, --draft-users, --read-pause-ms, \
+                "--pass-rule, --probe-widths, --probe-drafts, --pass-users, --draft-users, --read-pause-ms, \
                  --join-prompts and --first-token-first need --users or --device-profile"
                     .into(),
             );
@@ -1825,5 +1838,40 @@ mod tests {
         let mut config = moe_engine::EngineConfig::default();
         share_passes(&mut config, &args.sharing(), 8).unwrap();
         assert!(config.probe_widths);
+    }
+
+    #[test]
+    fn drafts_are_probed_when_asked_for_and_only_by_cost() {
+        let probes = |more: &[&str]| {
+            let line = [&["serve", "--model", "m"], more].concat();
+            let args = Line::try_parse_from(line).map_err(|e| e.to_string())?.args;
+            assert_eq!(args.shares_passes(), !more.is_empty());
+            let mut config = moe_engine::EngineConfig::default();
+            share_passes(&mut config, &args.sharing(), 4)?;
+            Ok::<_, String>((config.probe_drafts, config.probe_widths))
+        };
+        assert_eq!(probes(&[]), Ok((false, false)));
+        assert_eq!(probes(&["--pass-rule", "cost"]), Ok((false, false)));
+        let on = probes(&["--pass-rule", "cost", "--probe-drafts"]);
+        assert_eq!(on, Ok((true, false)));
+        for other in [
+            &["--probe-drafts"][..],
+            &["--probe-drafts", "--pass-rule", "count"],
+            &["--probe-drafts", "--pass-rule", "limits"],
+            &["--probe-drafts", "--pass-users", "3"],
+        ] {
+            let said = probes(other).unwrap_err();
+            assert!(
+                said.contains("--probe-drafts belongs to --pass-rule cost"),
+                "{said}"
+            );
+        }
+        let every: Vec<_> = crate::tune_rules::SWITCHES.iter().map(|s| s.name).collect();
+        assert!(!Sharing::of(&every).probe_drafts);
+        // A plan says so before it reads the model.
+        let line = "serve --model missing --users 4 --plan-only --probe-drafts";
+        let args = Line::try_parse_from(line.split(' ')).unwrap().args;
+        let error = run(&args).unwrap_err();
+        assert!(error.contains("--probe-drafts belongs to"), "{error}");
     }
 }

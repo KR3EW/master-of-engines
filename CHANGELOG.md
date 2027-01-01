@@ -16,6 +16,11 @@
 - `moe serve --ready-switches on` gives the built-in profile two switches that no device has measured yet: `--join-prompts 8` and
   `draft_group` = `kept`. They keep every token and use no kernel the profile does not use anyway. With eight short prompts at once the first answer begins later and the last one much sooner. Off by default; what
   they gain is calculated, not measured. `--tuned` and options you name win.
+- `moe serve --pass-rule cost --probe-drafts` finds out while two to four people write whether drafts pay. Until now a starting
+  estimate that was too high for eight rows could keep drafts out until the restart, and one user could fall behind while the
+  others drafted. In replays of recorded drafts with assumed times it drafts where that is faster and stops where it is not. Off
+  by default, not measured on a device. `/v1/moe/stats` counts the tries under `draft_probes`. See
+  [several users](docs/several-users.md#finding-out-whether-drafts-pay).
 
 ## 0.3.2
 

@@ -786,7 +786,8 @@ Every write pass holds at most one row per user, plus one draft row each if draf
   drafts only while the drafted row and the draft step have lately brought more than their time,
   and the surest rows get the places, up to eight rows in all. Where drafts do not pay, all
   users draft once in 64 passes to notice when they do. Separately, [the optional `--probe-widths`
-  switch](several-users.md#trying-wider-passes) occasionally tries all writers together, up to eight.
+  switch](several-users.md#trying-wider-passes) occasionally tries all writers together, up to eight,
+  and [`--probe-drafts`](several-users.md#finding-out-whether-drafts-pay) tries drafts with two to four of them.
 
 With `--copy-blocks`, changing the schedule can change individual tokens through rounding.
 

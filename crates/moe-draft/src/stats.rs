@@ -97,6 +97,9 @@ pub struct Stats {
     pub sure_passes: u64,
     /// Passes that tried a width, by their rows.
     pub width_probes: Vec<WidthProbe>,
+    /// Passes that computed the drafts at hand to learn what so many rows take
+    /// ([`Gate::set_draft_probes`](crate::Gate::set_draft_probes)).
+    pub draft_probes: u64,
 }
 
 impl Stats {

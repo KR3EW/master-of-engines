@@ -28,6 +28,7 @@
 //! deeper drafts than one in which they are seldom right (free prose), even
 //! when both run in the same passes.
 
+use crate::beside::{Beside, Offers, Plan};
 use std::collections::{BinaryHeap, HashMap};
 
 /// Number of depth buckets of the acceptance statistics; deeper tokens share
@@ -415,6 +416,8 @@ pub struct Gate {
     observed: Vec<(f64, f64)>,
     /// Tries passes of all writing conversations now and then ([`Gate::set_width_probes`]).
     widths: Option<WidthProbes>,
+    /// Tries drafts beside other conversations ([`Gate::set_draft_probes`]).
+    beside: Option<Beside>,
 }
 
 #[derive(PartialEq)]
@@ -460,6 +463,7 @@ impl Gate {
             profile: None,
             observed: Vec::new(),
             widths: None,
+            beside: None,
         };
         gate.set_cost_table(cost);
         gate
@@ -488,6 +492,7 @@ impl Gate {
         self.profile = profile;
         self.observed.clear();
         self.set_width_probes(self.widths.is_some());
+        self.set_draft_probes(self.beside.is_some());
     }
 
     /// The device profile the gate plans with, if any.
@@ -504,6 +509,11 @@ impl Gate {
         };
         let r = rows.max(1);
         let prior = profile.pass_seconds(r);
+        if let Some(beside) = &self.beside {
+            return beside
+                .pass_seconds(r)
+                .unwrap_or_else(|| prior * beside.level(r, |n| profile.pass_seconds(n)));
+        }
         // Row counts not observed yet scale with how far the observed ones
         // are from the profile.
         let (mut obs, mut prof) = (0.0, 0.0);
@@ -524,6 +534,53 @@ impl Gate {
             }
             _ => prior * scale,
         }
+    }
+
+    /// Switches the draft probes on or off (the default) and forgets what they have measured.
+    ///
+    /// With them, while two to four conversations write by [`crate::DriverConfig::by_cost`], a
+    /// pass with drafts is computed now and then although the times known so far speak against
+    /// it, and measured times replace the starting table. The gate only learns the times of
+    /// passes that are computed: a row count that its profile holds for too dear would never be
+    /// corrected. Who drafts is then decided for all of them together, so that nobody is left
+    /// behind for a few tokens more in sum. Nothing without a profile.
+    pub fn set_draft_probes(&mut self, on: bool) {
+        self.beside = on.then(Beside::default);
+    }
+
+    /// Whether the gate decides with draft probes: switched on, and there is a profile.
+    pub(crate) fn probes_drafts(&self) -> bool {
+        self.beside.is_some() && self.profile.is_some()
+    }
+
+    /// Records that one step of the model's draft head took `seconds` for `conversations` at
+    /// once. Without [draft probes](Self::set_draft_probes) nothing is kept: the price of a
+    /// draft is then the average of [`observe_draft`](Self::observe_draft).
+    pub fn observe_draft_step(&mut self, conversations: usize, seconds: f64) {
+        let valid = (1..=64).contains(&conversations) && seconds.is_finite() && seconds >= 0.0;
+        if let Some(beside) = self.beside.as_mut().filter(|_| valid) {
+            beside.learn_step(conversations, seconds);
+        }
+    }
+
+    /// Who drafts for the next pass, which has a row for each of the `offers` anyway and `room`
+    /// for more; `None` without draft probes.
+    pub(crate) fn plan_drafts(
+        &mut self,
+        offers: &[&Offers],
+        may: &[bool],
+        room: usize,
+        held: bool,
+    ) -> Option<Plan> {
+        self.profile.as_ref()?;
+        let mut beside = self.beside.take()?;
+        let n = offers.len() + room.min(offers.len());
+        // What a pass takes by what was learned so far.
+        self.beside = Some(beside.clone());
+        let pass: Vec<f64> = (1..=n).map(|r| self.expected_pass_seconds(r)).collect();
+        let plan = beside.plan(offers, may, room, held, &|r| pass[r - 1], self.step_cost(0));
+        self.beside = Some(beside);
+        Some(plan)
     }
 
     /// Registers a source and returns its index.
@@ -789,6 +846,9 @@ impl Gate {
             let o = &mut self.observed[rows - 1];
             o.0 = o.0 * PROFILE_DECAY + 1.0;
             o.1 = o.1 * PROFILE_DECAY + seconds;
+            if let Some(beside) = &mut self.beside {
+                beside.learn_pass(rows, seconds);
+            }
             if let Some(widths) = &mut self.widths {
                 let times = widths.of(rows);
                 times.last[times.seen as usize % PROBE_ENOUGH] = seconds;

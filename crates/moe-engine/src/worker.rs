@@ -1983,6 +1983,7 @@ impl<B: Backend> Worker<B> {
             }
         }
         driver.gate_mut().set_width_probes(config.probe_widths);
+        driver.gate_mut().set_draft_probes(config.probe_drafts);
         if drafting {
             // Cannot fail: the driver takes far more sources than these.
             if config.lookup {
@@ -5264,6 +5265,10 @@ impl<B: Backend> Worker<B> {
                 self.driver.probe_next();
             }
         }
+        if self.config.probe_drafts {
+            let waits = first || short || long.is_some() || !aside.is_empty() || self.reading();
+            self.driver.hold_draft_probes(waits);
+        }
         // A block only where the backend can take it now: not beside a prompt being read.
         let mut blocks = self.config.copy.blocks;
         if blocks > 0 {
@@ -5367,6 +5372,13 @@ impl<B: Backend> Worker<B> {
         }
         self.hand_out_shortlists();
         let observed = std::mem::take(&mut self.core.borrow_mut().mtp_observed);
+        // Conversations that draft in one step are booked with an equal share each.
+        if observed.iter().all(|o| o.0 == 1) {
+            let seconds = observed.iter().map(|o| o.1).sum();
+            self.driver
+                .gate_mut()
+                .observe_draft_step(observed.len(), seconds);
+        }
         for (steps, seconds) in observed {
             self.driver.gate_mut().observe_draft(0, steps, seconds);
         }
@@ -5675,6 +5687,7 @@ impl<B: Backend> Worker<B> {
                 .config
                 .probe_widths
                 .then(|| driver.width_probes.clone()),
+            draft_probes: self.config.probe_drafts.then_some(driver.draft_probes),
             cost_profile: self
                 .driver
                 .gate()

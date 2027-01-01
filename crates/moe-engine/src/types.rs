@@ -139,6 +139,13 @@ pub struct EngineConfig {
     /// may never be corrected. Off by default. Needs a cost profile; the other
     /// rules never probe. With copy blocks a different schedule can change individual tokens.
     pub probe_widths: bool,
+    /// With [`PassRule::Cost`], while two to four conversations write: a pass with drafts is
+    /// computed now and then although the times known so far speak against it, and who drafts
+    /// is decided for all of them together ([`moe_draft::Gate::set_draft_probes`]). Without it
+    /// a starting estimate that is too high for a wide pass can keep drafts out for as long as
+    /// the engine runs. Off by default. Needs a cost profile and drafts; the other rules never
+    /// probe. With copy blocks a different schedule can change individual tokens.
+    pub probe_drafts: bool,
     /// With [`PassRule::Limits`]: most conversations in one writing pass; with more, they take
     /// turns.
     pub conversations_per_pass: usize,
@@ -297,6 +304,7 @@ impl Default for EngineConfig {
             max_draft_rows: None,
             pass_rule: PassRule::Limits,
             probe_widths: false,
+            probe_drafts: false,
             conversations_per_pass: usize::MAX,
             long_answer_after: Duration::ZERO,
             draft_conversations: usize::MAX,

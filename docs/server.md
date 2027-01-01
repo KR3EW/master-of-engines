@@ -1064,6 +1064,8 @@ The engine of `moe serve` reports under `engine` in `/v1/moe/stats`, among other
   `last_s`);
 - `width_probes`, only with [`--probe-widths`](several-users.md#trying-wider-passes): for each number of rows (`rows`) the
   passes that tried it (`passes`) and those of them whose time counted (`measured`);
+- `draft_probes`, only with [`--probe-drafts`](several-users.md#finding-out-whether-drafts-pay): passes that computed drafts to
+  learn what so many rows take;
 - times (`prefill_seconds`, `pass_seconds`, `mtp_seconds`) and seeds (`seeds_chosen`, `last_seed`).
   `pass_seconds` and `mtp_seconds` are the time of the calls, with what the processor prepares and
   reads for them. **The time in which the GPU has nothing to do is in them,** so what is left between

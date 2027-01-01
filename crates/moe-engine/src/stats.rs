@@ -276,6 +276,9 @@ pub struct EngineStats {
     /// Passes that tried a width, by the rows they had; `None` without
     /// [`crate::EngineConfig::probe_widths`].
     pub width_probes: Option<Vec<moe_draft::WidthProbe>>,
+    /// Passes that computed drafts to learn what so many rows take; `None` without
+    /// [`crate::EngineConfig::probe_drafts`].
+    pub draft_probes: Option<u64>,
     /// Name of the device profile the draft gate started from, if any.
     pub cost_profile: Option<String>,
     /// Seeds the engine chose itself.
@@ -485,6 +488,9 @@ impl EngineStats {
         if let Some(probes) = &self.width_probes {
             let probe = |p: &moe_draft::WidthProbe| json!({"rows": p.rows, "passes": p.passes, "measured": p.measured});
             value["width_probes"] = probes.iter().map(probe).collect();
+        }
+        if let Some(probes) = self.draft_probes {
+            value["draft_probes"] = json!(probes);
         }
         value
     }
