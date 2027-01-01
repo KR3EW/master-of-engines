@@ -1401,6 +1401,33 @@ mod tests {
             assert!(start(&["even_rows", more]).is_err_and(|e| e.contains("--accuracy close")));
         }
     }
+    /// The file `scripts/serve.sh` starts `--accuracy close` with: the preset and this one switch,
+    /// or the start would be refused.
+    #[test]
+    fn the_script_for_close_weights_has_even_rows_and_nothing_else() {
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/radeon-8060s-close-0.3.2.json"
+        );
+        let text = std::fs::read_to_string(file).unwrap();
+        let mut want = preset().unwrap();
+        want["prefill"]["even_rows"] = true.into();
+        let has: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(has, want);
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: BackendArgs,
+        }
+        for more in [&[][..], &["--grow-context", "--max-context", "262144"]] {
+            let line = ["moe", "--accuracy", "close", "--device-profile", file];
+            let line = line.iter().chain(more);
+            let mut args = Line::try_parse_from(line).unwrap().backend;
+            args.resolve_profile().unwrap();
+            assert!(args.profile.unwrap().prefill.even_rows);
+        }
+    }
     #[test]
     fn integrated_prompt_choices() {
         let mut v: serde_json::Value =

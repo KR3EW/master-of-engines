@@ -27,7 +27,7 @@ passed() {
   echo "PASSED $n: $*"
 }
 # An installation of this version that is none.
-for version in 0.2.0 0.2.3 0.2.5 0.2.6 0.3.0 0.3.1 0.3.10; do
+for version in 0.2.0 0.2.3 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2 0.3.10; do
   at="$W/$version/v"
   mkdir -p "$at/moe-kernel-cache-radeon-8060s/kernel-cache"
   ln -s v "$W/$version/current"
@@ -280,6 +280,47 @@ use 0.2.0
 call 0 --print "$M" --accuracy close
 options "radeon-8060s $kernels --accuracy close"
 passed "--accuracy close keeps --pass-rule cost and --join-prompts, unless they are named or nothing is wanted"
+
+# From 0.3.2 on --accuracy close goes with one setting for kernels, prefill.even_rows, and serve.sh has a
+# file with it. Until serve.sh knows that version, a copy of it is told.
+before="$S"
+if ! grep -q '^"moe 0.3.2")' "$S/serve.sh"; then
+  S="$W/next"
+  cp -R "$before" "$S"
+  cp "$S/radeon-8060s-all-0.3.1.json" "$S/radeon-8060s-all-0.3.2.json"
+  awk '{ print } /^"moe 0.3.1"\)/ { gsub(/0[.]3[.]1/, "0.3.2"); print }' "$before/serve.sh" >"$S/serve.sh"
+fi
+use 0.3.2
+all="$S/$(file_of 0.3.2) $kernels"
+even="$S/radeon-8060s-close-0.3.2.json $kernels"
+call 0 --print "$M" --accuracy near
+options "$all --pass-rule cost --join-prompts 8 --copy-blocks --accuracy near"
+for close in "--accuracy close" "--users 4 --accuracy=close" "--accuracy=close --grow-context --users=2"; do
+  # shellcheck disable=SC2086 # several words on purpose
+  call 0 --print "$M" $close
+  options "$even --pass-rule cost --join-prompts 8 $close"
+done
+call 0 --unit "$M" --accuracy close
+grep -qF -- "\"--device-profile\" \"${even%% *}\"" <<<"$out" || fail "another profile in the service: $out"
+call 0 --switches-off --print "$M" --accuracy close
+options "radeon-8060s $kernels --accuracy close"
+call 0 --print "$M" --accuracy close --tuned
+options "radeon-8060s $kernels --accuracy close --tuned"
+for own in "" "--pass-rule=count --join-prompts=1" "--copy-blocks"; do
+  # shellcheck disable=SC2086 # several words on purpose
+  call 0 "$M" --accuracy close $own
+  [ "$(grep -cF "prefill.even_rows" <<<"$err")" = 1 ] || fail "no word about even_rows with $own: $err"
+  if grep -qF "no switch of this script" <<<"$err"; then fail "it says that nothing is on with $own: $err"; fi
+done
+mv "${even%% *}" "$W/away"
+call 1 --print "$M" --accuracy close
+grep -qF "is missing" <<<"$err" || fail "not that the file is missing: $err"
+mv "$W/away" "${even%% *}"
+S="$before"
+use 0.3.1
+call 0 "$M" --accuracy close
+if grep -qF even_rows <<<"$out$err"; then fail "0.3.1 refuses this setting: $out $err"; fi
+passed "--accuracy close reads prompts with even_rows from 0.3.2 on"
 
 # Calls that contradict themselves end here, before minutes of loading or as a service that never starts.
 refused() {
@@ -630,7 +671,10 @@ for file in container/Containerfile container/compose.yaml container/README.md .
   images="$(grep -oE 'moe:[0-9]+[.][0-9]+[.][0-9]+' "$ROOT/$file" | sort -u)"
   [ "$images" = "moe:$default" ] || fail "$file names another image: $images"
 done
-grep -qx "COPY install.sh $(file_of "$default") /usr/local/share/moe/" "$ROOT/container/Containerfile" ||
+files="$(file_of "$default")"
+close="${files/-all-/-close-}"
+if [ "$close" != "$files" ] && [ -f "$S/$close" ]; then files="$files $close"; fi
+grep -qx "COPY install.sh $files /usr/local/share/moe/" "$ROOT/container/Containerfile" ||
   fail "the image does not get the switches of $default"
 of_serve() {
   # shellcheck disable=SC2086 # several words on purpose

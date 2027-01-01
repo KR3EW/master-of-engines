@@ -32,7 +32,8 @@ The switches are in scripts/radeon-8060s-all-0.3.1.json (0.3.0 and 0.2.6 have fi
 with their number, 0.2.5 has radeon-8060s-all.json), --pass-rule cost, --join-prompts and --copy-blocks.
 Some of them round differently, so single words of an answer can differ from those without.
   - With --tuned or another version than 0.2.5, 0.2.6, 0.3.0 and 0.3.1 they stay off.
-  - With --accuracy close only --pass-rule cost and --join-prompts are on. They change no token.
+  - With --accuracy close only --pass-rule cost and --join-prompts are on, and from 0.3.2 on
+    prefill.even_rows, from scripts/radeon-8060s-close-0.3.2.json. They change no token.
   - With --grow-context all but --copy-blocks are on. It rounds differently; for one user you can
     add it yourself.
   - With --copy-numbered, --copy-blocks stays off, and naming both is refused. moe has
@@ -387,9 +388,17 @@ case "$version" in
     echo "note     --probe-widths is there from moe 0.3.1 on, and $version does not start with it" >&2
   ;;
 esac
+EVEN=0
 if [ "$SWITCHES" = 1 ]; then
-  # --accuracy close is refused with other kernels than those of the built-in profile.
-  if [ "$CLOSE" = 0 ]; then
+  # --accuracy close is refused with other kernels than those of the built-in profile. From 0.3.2 on one
+  # setting goes with it: prefill.even_rows, the same kernels by a rule of Vulkan they break otherwise.
+  if [ "$CLOSE" = 1 ]; then
+    case "$version" in
+    "moe 0.2."* | "moe 0.3."[01]) switches="" ;;
+    *) switches="${switches/-all-/-close-}" EVEN=1 ;;
+    esac
+  fi
+  if [ -n "$switches" ]; then
     profile="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$switches"
     [ -f "$profile" ] || die "$profile is missing. --switches-off does without it"
   fi
@@ -509,7 +518,9 @@ start)
       echo "With --accuracy close and these options only --copy-blocks is on, because you named it. It can round differently," \
         "so single words of an answer can differ." >&2
       ;;
-    000) echo "With --accuracy close and these options no switch of this script is on." >&2 ;;
+    000)
+      [ "$EVEN" = 1 ] || echo "With --accuracy close and these options no switch of this script is on." >&2
+      ;;
     *)
       if [ "$cost" = 1 ]; then on="--pass-rule cost"; else on="--join-prompts"; fi
       echo "With --accuracy close and these options$only $on is on, for several users. It has never run on a device;" \
@@ -519,6 +530,10 @@ start)
     if [ "$blocks" = 1 ] && [ "$cost$join" != 00 ]; then
       echo "--copy-blocks is on as well, because you named it. It can round differently, so single words of an answer" \
         "can differ." >&2
+    fi
+    if [ "$EVEN" = 1 ]; then
+      echo "Prompts are read with prefill.even_rows, which keeps to a rule of Vulkan and changes no token. It can make reading" \
+        "slower, and has never run on a device; --switches-off starts without it." >&2
     fi
   elif [ "$SWITCHES" = 1 ]; then
     echo "Nearly all switches for speed are on. They have never run on a device; --switches-off starts without them." >&2

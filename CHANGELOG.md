@@ -41,6 +41,8 @@
 - `prefill.even_rows` now also goes with `--accuracy close`, with every pair of expert kernels and with every
   combination of `pdense_wide`, `attn_merged` and `gdp_fold` the profile accepts. Before, `close` refused it and the others had no
   kernels for it in the cache. Without a profile there is `--prefill-even-rows`. Off by default, the same bits, speed not measured.
+  `scripts/serve.sh` turns it on with `--accuracy close` too, as it does with the other weights. By a calculation reading prompts takes
+  up to about 12 % longer with it; `--switches-off` leaves it out.
 - `write.fast.weight_loads` = `stream` loads the weights of the write path past the last cache of the GPU, so that they do not push
   out what is needed again. The same bits. Off by default, speed not measured; with eight rows it may be slower. The kernels
   of `mul_add`, which `scripts/serve.sh` turns on, have no such form yet. `moe tune` measures it.

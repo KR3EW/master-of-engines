@@ -2,7 +2,7 @@
 
 `moe` has switches for the Radeon 8060S that should make it faster and are off in the program. `scripts/serve.sh` and the
 container turn nearly all of them on that go together, without having measured anything (with `--switches-off` or `--tuned`
-none, with `--accuracy close` only `--pass-rule cost` and `--join-prompts`). Of those that are new in 0.2.6
+none, with `--accuracy close` only `--pass-rule cost`, `--join-prompts` and, from 0.3.2 on, `prefill.even_rows`). Of those that are new in 0.2.6
 `write.fast.ahead` = `tables` is on there. Its value `draft`, `prefill.experts_beside` and the value `all` of `write.fast.expert_start` are off even there: calculated, they bring little
 or nothing. **None of the switches
 has ever run on a device.** Their results were compared bit by bit on a software driver or on a processor, their gains are
