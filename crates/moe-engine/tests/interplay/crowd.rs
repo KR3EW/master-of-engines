@@ -52,7 +52,12 @@ fn next_turn(t: &Table, i: usize, max: u32) -> Request {
 }
 
 fn whole(t: &Table) {
-    for (i, u) in t.users.iter().enumerate() {
+    whole_but(t, usize::MAX);
+}
+
+/// The same but for user `left`.
+fn whole_but(t: &Table, left: usize) {
+    for (i, u) in t.users.iter().enumerate().filter(|u| u.0 != left) {
         assert_eq!(u.got.len() as u32, u.request.max_tokens, "user {i}");
     }
 }
@@ -263,6 +268,57 @@ fn the_next_in_the_background_has_its_own_count_of_held_tokens() {
     t.ask(next);
     t.play();
     assert!(t.users[3].cached >= Some(500), "{:?}", t.users[3].cached);
+}
+
+/// One in the background was broken off and looks for its conversation on disk. Another one behind
+/// it leaves the queue: what was kept for the first one stays its own, and is not counted as
+/// found.
+#[test]
+fn who_leaves_the_background_takes_nothing_from_the_one_broken_off() {
+    for memory_is_short in [false, true] {
+        // Only the long one asks the disk, and what is read of it is too short to be written.
+        let (_dir, disk) = on_disk(&format!("left{memory_is_short}"), NEVER, 2000);
+        let c = EngineConfig {
+            background: true,
+            disk: Some(disk),
+            ..config(false)
+        };
+        let mut t = Table::new(c, ROOM);
+        let behind = |request| Request {
+            background: true,
+            ..request
+        };
+        let steps = |t: &Table| {
+            let did = t.did();
+            did.iter().filter(|d| matches!(d, Did::Read(11, _))).count()
+        };
+        t.ask(behind(ask(11, 3000, 5)));
+        t.until("a part is read", |t| steps(t) > 4);
+        t.ask(ask(12, 100, 60));
+        t.until("it is broken off", |t| {
+            t.engine.stats().background_stops > 0
+        });
+        t.ask(behind(ask(13, 100, 5)));
+        t.stage.let_disk(0);
+        t.until("it asks the disk", |t| {
+            t.users[1].ended && t.stage.disk_owes() > 0
+        });
+        t.answers.lock().unwrap()[2].cancel();
+        t.until("the other one has left", |t| t.users[2].ended);
+        if memory_is_short {
+            // What is idle goes now, pass by pass.
+            t.machine.short.store(1, Relaxed);
+            t.ask(ask(14, 100, 40));
+            t.until("somebody else has an answer", |t| t.users[3].ended);
+            t.machine.short.store(0, Relaxed);
+        }
+        t.stage.let_disk(u64::MAX);
+        t.play();
+        whole_but(&t, 2);
+        assert_eq!(t.users[0].cached_at_end, Some(0), "it has read all itself");
+        // 24 parts, and one more for where it was broken off.
+        assert!(steps(&t) <= 25, "{} parts are read", steps(&t));
+    }
 }
 
 /// One writes, and what lies idle beside it is written to disk only when its memory is needed.
