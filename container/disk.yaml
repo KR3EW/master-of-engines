@@ -16,18 +16,19 @@ services:
       - serve
       - --model=/model
       - --model-id=mistral5-nano
-      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.1.json
+      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.2.json
       - --pass-rule=cost
       - --join-prompts=8
       - --kernel-cache=/opt/moe/kernel-cache
       - --grow-context
       - --max-context=262144
       - --disk-dir=/conversations/moe
-      # Most space used; what was used longest ago makes room. Nothing here looks at how much is free, so
-      # have more than that, or set DISK_BYTES to at most half of what is.
+      # Most space used; what was used longest ago makes room. Set DISK_BYTES to at most half of what is free.
       - --disk-bytes=${DISK_BYTES:-100G}
       # Most bytes written per day (UTC), to spare an SSD. A hard disk can take more.
       - --disk-bytes-per-day=${DISK_BYTES_PER_DAY:-200G}
+      # So much stays free, whoever fills the disk. With less than that nothing is written.
+      - --disk-keep-free=${DISK_KEEP_FREE:-20G}
       # To go on after a restart of the container. The key then lies beside the files: whoever can read
       # DISK_DIR, or a backup of it, can read the conversations. Up to 0.3.1, delete DISK_DIR/moe before you
       # exchange the files of the model: the server does not notice, and the answers would be wrong.
