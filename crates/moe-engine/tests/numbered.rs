@@ -389,7 +389,7 @@ async fn numbered_files_are_checked_in_blocks_too() {
             let heard = Arc::clone(&widths);
             let watch: Watch = Box::new(move |rows, _| {
                 if rows[0].logits {
-                    let at = rows[0].row.position.into();
+                    let at = rows[0].row.position;
                     heard.lock().unwrap().push((at, rows.len()));
                 }
             });

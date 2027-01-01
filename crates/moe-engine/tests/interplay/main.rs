@@ -906,7 +906,7 @@ impl Play {
             let masked = u64::from(mask.is_some());
             self.machine.masked.fetch_add(masked, Relaxed);
             let drawn = mix(self.seed ^ 0x7E47, self.requests);
-            let copy_texts = match self.scene.echo && self.scene.texts && drawn % 3 > 0 {
+            let copy_texts = match self.scene.echo && self.scene.texts && !drawn.is_multiple_of(3) {
                 true => {
                     let how = (&sampler, seed.unwrap_or(5));
                     let ends = self.scene.masks;
