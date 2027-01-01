@@ -17,6 +17,10 @@
   for no form are computed as before. See [structured output](docs/server.md#structured-output).
 - `MOE_MESSAGES_API=1` also serves the Messages API (`/v1/messages`, `/v1/messages/count_tokens`), without stored state. Off by
   default.
+- `moe-bench` measures how fast the visible answer is written, apart from the reasoning: `write-prose` and `write-code`, and both
+  behind a prompt of 18,000 tokens (`--scenarios writing`). The older tasks mostly stop before the answer begins. A run whose
+  answer is cut off, too short or cannot be counted does not count and says why. Suite version 0.3; all other tasks are
+  unchanged, and so is the result format. See [visible answers](docs/methodology.md#visible-answers).
 - `GET /v1/models/{id}`.
 - `moe serve --fetch-ahead on` brings the conversation of the next request back from disk while the answers before it
   are still written, if there is memory for it. Off by default; needs `--disk-dir`. The order of the requests and the

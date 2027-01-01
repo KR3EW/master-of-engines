@@ -14,6 +14,7 @@ use crate::origin::{EngineCounters, LookupSetting, Origin};
 use crate::stats::{Summary, median, summarise};
 use crate::suite::{Corpus, Kind, Lang, ScenarioDef, Suite};
 use crate::users::{SHORT_WINDOW_S, parallel_metrics};
+use crate::visible;
 use crate::written::Written;
 
 /// Settings of a session that are not part of the suite definition.
@@ -49,6 +50,15 @@ pub struct RunRecord {
     pub written: Vec<Written>,
 }
 
+impl RunRecord {
+    /// True if the requests of this run ended well, but an answer does not count (the outcome
+    /// says why). Such a run is kept apart and does not stop the session.
+    #[must_use]
+    pub fn not_scored(&self) -> bool {
+        !self.ok && visible::REASONS.contains(&self.outcome.as_str())
+    }
+}
+
 /// All runs of one scenario in one language for one endpoint.
 #[derive(Debug, Clone)]
 pub struct ScenarioResult {
@@ -60,7 +70,8 @@ pub struct ScenarioResult {
     pub warmup: Vec<RunRecord>,
     /// Counted runs that succeeded, in order.
     pub runs: Vec<RunRecord>,
-    /// Failed attempts, if provided by the caller.
+    /// Runs that ended well but do not count, for example because the answer was too short
+    /// (only `write` scenarios have them).
     pub failed: Vec<RunRecord>,
 }
 
@@ -210,6 +221,8 @@ pub struct Session<'a> {
     no_lookup: bool,
     /// False once the endpoint turned out to have no engine counters.
     has_counters: bool,
+    /// Prompt tokens of a message of one token, once it was asked for.
+    one_token_prompt: Option<u64>,
     /// Calibrations of the languages this session has left, to restore them on return.
     saved: Vec<(Lang, Calibration)>,
     /// Characters per token used to size prompts (nominal, or measured by `calibrate`).
@@ -258,6 +271,7 @@ impl<'a> Session<'a> {
             lookup: LookupSetting::NotReported,
             no_lookup: false,
             has_counters: true,
+            one_token_prompt: None,
             saved: Vec::new(),
             chars_per_token: config.chars_per_token,
             overhead_tokens: 0.0,
@@ -488,12 +502,23 @@ impl<'a> Session<'a> {
         max_tokens: u64,
         options: &RequestOptions,
     ) -> StreamTiming {
+        self.send_seeded(messages, def, max_tokens, options, self.suite.seed)
+    }
+
+    fn send_seeded(
+        &self,
+        messages: &[Value],
+        def: &ScenarioDef,
+        max_tokens: u64,
+        options: &RequestOptions,
+        seed: u64,
+    ) -> StreamTiming {
         let body = chat_body(
             &self.target,
             messages,
             max_tokens,
             &self.sampling(def),
-            self.suite.seed,
+            seed,
         );
         let t = stream_chat(&self.target, &body, options);
         if !t.is_complete() && !matches!(def.kind, Kind::Abort) {
@@ -532,6 +557,7 @@ impl<'a> Session<'a> {
             flags.push("foreign-load-at-start".to_owned());
         }
         let before = self.counters();
+        let mut answers = Vec::new();
         let mut record = match def.kind {
             Kind::Decode => self.single(def, "decode", def.max_tokens),
             Kind::Prefill => self.single(def, "prefill", def.max_tokens),
@@ -540,15 +566,23 @@ impl<'a> Session<'a> {
             Kind::Followup => self.followup(def),
             Kind::Parallel => self.parallel(def),
             Kind::Abort => self.abort(def),
+            Kind::Write => {
+                answers = self.write(def, round);
+                record_of_answers(&answers)
+            }
         };
         self.add_origin(before, &mut record);
+        if def.kind == Kind::Write && record.ok {
+            // May ask the endpoint for token counts, so only after its totals were read.
+            self.score_answers(def, &answers, &mut record);
+        }
         if def.kind == Kind::Ttft {
             // Its few tokens are not there to measure a generation rate.
             record.flags.retain(|flag| flag != "short-window");
         }
         record.flags.splice(0..0, flags);
         record.ok = record.ok && record.metrics.contains_key(def.kind.key_metric());
-        if !record.ok {
+        if !record.ok && !record.not_scored() {
             self.aborted_runs += 1;
         }
         if self.config.progress {
@@ -610,6 +644,149 @@ impl<'a> Session<'a> {
             record.metrics.remove("prefill_tok_s");
         }
         record
+    }
+
+    /// Sends the three tasks of a `write` scenario one after the other; a warm-up sends only the
+    /// first. Every counted run has a seed of its own, the same for every engine: with one seed
+    /// for all, each run could repeat the text of the one before, and an engine that drafts
+    /// from earlier text would copy it.
+    fn write(&mut self, def: &ScenarioDef, round: u32) -> Vec<StreamTiming> {
+        let warmup = round < self.config.warmup_runs;
+        let number = if warmup {
+            0
+        } else {
+            round - self.config.warmup_runs + 1
+        };
+        let system = if def.behind_system_text {
+            format!(
+                "[session {}-{}] {}",
+                self.session_id,
+                def.id,
+                self.corpus.system_text()
+            )
+        } else {
+            self.corpus.task("system_short").to_owned()
+        };
+        let texts = self.corpus.texts(def.task.as_deref().unwrap_or_default());
+        let wanted = if warmup { 1 } else { texts.len() };
+        let mut answers = Vec::new();
+        for task in texts.into_iter().take(wanted) {
+            let (options, _) = self.next_request(&def.id);
+            let messages = [
+                json!({"role": "system", "content": system}),
+                json!({"role": "user", "content": format!("{task} (request {number})")}),
+            ];
+            let seed = self.suite.seed + u64::from(number);
+            answers.push(self.send_seeded(&messages, def, def.max_tokens, &options, seed));
+        }
+        answers
+    }
+
+    /// Takes the visible answers apart from the reasoning and adds the metrics of the run.
+    #[allow(clippy::cast_precision_loss)]
+    fn score_answers(
+        &mut self,
+        def: &ScenarioDef,
+        answers: &[StreamTiming],
+        record: &mut RunRecord,
+    ) {
+        let mut flags: Vec<String> = Vec::new();
+        let (mut answer, mut reasoning) = ((0, 0, 0.0), (0, 0, Some(0.0)));
+        let mut code = 0.0;
+        for (index, timing) in answers.iter().enumerate() {
+            let scored = visible::score(
+                timing,
+                def.max_tokens,
+                def.min_answer_tokens,
+                &mut |text: &str| self.count_tokens(text),
+            );
+            let name = |metric: &str| format!("text_{}_{metric}", index + 1);
+            if let Some(at) = scored.answer_from_s {
+                record.metrics.insert(name("ttft_answer_ms"), at * 1000.0);
+            }
+            if let (Some(tokens), Some(thought)) = (scored.answer_tokens, scored.reasoning_tokens) {
+                record.metrics.insert(name("answer_tokens"), tokens as f64);
+                record
+                    .metrics
+                    .insert(name("reasoning_tokens"), thought as f64);
+                answer.0 += tokens;
+                answer.1 += tokens.saturating_sub(1);
+                reasoning.0 += thought;
+                reasoning.1 += thought.saturating_sub(1);
+                if scored.reason.is_none() {
+                    let rate = tokens.saturating_sub(1) as f64 / scored.answer_s;
+                    record.metrics.insert(name("answer_tok_s"), rate);
+                }
+            }
+            answer.2 += scored.answer_s;
+            reasoning.2 = reasoning
+                .2
+                .zip(scored.reasoning_s)
+                .map(|(sum, more)| sum + more);
+            code += scored.code_pct / answers.len() as f64;
+            flags.extend(scored.flags.iter().map(|flag| (*flag).to_owned()));
+            if let Some(reason) = scored.reason {
+                flags.push(format!("text-{}-not-scored", index + 1));
+                if record.ok {
+                    record.ok = false;
+                    reason.clone_into(&mut record.outcome);
+                }
+            }
+        }
+        record.metrics.insert("answer_code_pct".into(), code);
+        if record.ok {
+            for (name, value) in [
+                ("answer_tokens", answer.0 as f64),
+                ("answer_s", answer.2),
+                ("answer_tok_s", answer.1 as f64 / answer.2),
+                ("reasoning_tokens", reasoning.0 as f64),
+            ] {
+                record.metrics.insert(name.to_owned(), value);
+            }
+            if let Some(seconds) = reasoning.2.filter(|seconds| *seconds > 0.0) {
+                let rate = reasoning.1 as f64 / seconds;
+                record.metrics.insert("reasoning_tok_s".into(), rate);
+            }
+            if answer.2 < SHORT_WINDOW_S {
+                flags.push("short-window".into());
+            }
+            if def.task.as_deref() == Some("write_code") && code < 50.0 {
+                flags.push("little-code".into());
+            }
+        }
+        for flag in flags {
+            if !record.flags.contains(&flag) {
+                record.flags.push(flag);
+            }
+        }
+    }
+
+    /// Asks the endpoint how many tokens a text has: the prompt tokens of a message with this
+    /// text, without the ones that a message of a single letter has around it.
+    fn count_tokens(&mut self, text: &str) -> Option<u64> {
+        if self.one_token_prompt.is_none() {
+            self.one_token_prompt = self.prompt_tokens_of("x");
+        }
+        let around = self.one_token_prompt?.checked_sub(1)?;
+        self.prompt_tokens_of(text)?.checked_sub(around)
+    }
+
+    fn prompt_tokens_of(&mut self, text: &str) -> Option<u64> {
+        let (options, _) = self.next_request("count");
+        let messages = [json!({"role": "user", "content": text})];
+        let greedy = self.suite.sampling.get("greedy").cloned();
+        let body = chat_body(
+            &self.target,
+            &messages,
+            1,
+            &greedy.unwrap_or_default(),
+            self.suite.seed,
+        );
+        let timing = stream_chat(&self.target, &body, &options);
+        timing
+            .usage
+            .filter(|_| timing.is_complete())
+            .map(|usage| usage.prompt_tokens)
     }
 
     fn followup(&mut self, def: &ScenarioDef) -> RunRecord {
@@ -980,6 +1157,38 @@ pub fn record_of(timing: &StreamTiming, max_tokens: u64) -> RunRecord {
     }
 }
 
+/// The record of several answers before they are scored: the texts, and the tokens if every
+/// answer has a count.
+fn record_of_answers(answers: &[StreamTiming]) -> RunRecord {
+    let mut metrics = BTreeMap::new();
+    let usages: Option<Vec<_>> = answers.iter().map(|timing| timing.usage).collect();
+    if let Some(usages) = usages {
+        #[allow(clippy::cast_precision_loss)]
+        for (name, sum) in [
+            (
+                "completion_tokens",
+                usages
+                    .iter()
+                    .map(|usage| usage.completion_tokens)
+                    .sum::<u64>(),
+            ),
+            (
+                "prompt_tokens",
+                usages.iter().map(|usage| usage.prompt_tokens).sum(),
+            ),
+        ] {
+            metrics.insert(name.to_owned(), sum as f64);
+        }
+    }
+    RunRecord {
+        ok: !answers.is_empty(),
+        outcome: "complete".into(),
+        metrics,
+        flags: vec![],
+        written: answers.iter().map(written).collect(),
+    }
+}
+
 fn written(timing: &StreamTiming) -> Written {
     Written {
         reasoning: timing.reasoning_text.clone(),
@@ -1019,7 +1228,8 @@ pub fn run_languages<'a>(
 /// (A B A B ...), so that drift and disturbances hit all of them alike. With one session
 /// this is the ordinary sequence: warm-up, then the counted runs.
 ///
-/// Any failure is terminal, including warm-up.
+/// Any failure is terminal, including warm-up. A run that ended well but does not count (see
+/// [`RunRecord::not_scored`]) is no failure: it is kept in `failed`, and the session goes on.
 pub fn run_interleaved(
     sessions: &mut [Session<'_>],
     scenarios: &[ScenarioDef],
@@ -1040,7 +1250,7 @@ pub fn run_interleaved(
         for round in 0..config.warmup_runs {
             for (session, result) in sessions.iter_mut().zip(&mut results) {
                 let warm = session.run_once(def, round);
-                if !warm.ok {
+                if !warm.ok && !warm.not_scored() {
                     eprintln!("failed warmup");
                     std::process::exit(3);
                 }
@@ -1050,10 +1260,13 @@ pub fn run_interleaved(
         for round in 0..config.runs {
             for (session, result) in sessions.iter_mut().zip(&mut results) {
                 let measured = session.run_once(def, config.warmup_runs + round);
-                if !measured.ok {
+                if measured.ok {
+                    result.runs.push(measured);
+                } else if measured.not_scored() {
+                    result.failed.push(measured);
+                } else {
                     std::process::exit(3);
                 }
-                result.runs.push(measured);
             }
         }
         for (list, result) in all.iter_mut().zip(results) {

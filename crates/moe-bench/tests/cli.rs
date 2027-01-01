@@ -1030,3 +1030,91 @@ fn a_series_without_lookup_is_a_series_of_its_own() {
         0
     );
 }
+
+/// The report of a `write-*` scenario, and a session in which the answers do not count.
+#[test]
+fn visible_answers_land_in_the_report_and_short_ones_say_so() {
+    let _serial = serial();
+    let dir = scratch("writing");
+    let measured = || {
+        run(&[
+            "run",
+            "--toy",
+            "--toy-tok-per-s",
+            "2000",
+            "--scenarios",
+            "write-code",
+            "--runs",
+            "2",
+            "--remote",
+            "--no-determinism",
+            "--out-dir",
+            dir.to_str().expect("path"),
+        ])
+    };
+    let mut output = measured();
+    for _ in 0..4 {
+        // The machine stood still and got many tokens at once: such an answer does not count.
+        if output.status.success() || !text(&output).contains("answer-in-pieces") {
+            break;
+        }
+        output = measured();
+    }
+    assert!(output.status.success(), "{}", text(&output));
+    let report = |dir: &Path, name: &str| -> Value {
+        let raw = std::fs::read_to_string(dir.join(name)).expect("report");
+        serde_json::from_str(&raw).expect("json")
+    };
+    let document = report(&dir, "moe-bench-report-toy.json");
+    assert_eq!(document["tool"]["suite_version"], "0.3");
+    let scenario = &document["scenarios"][0];
+    assert_eq!(scenario["kind"], "write");
+    assert_eq!(scenario["key_metric"], "answer_tok_s");
+    assert_eq!(scenario["counted_runs"], 2);
+    // Two runs of three answers of 2100 tokens.
+    assert_eq!(scenario["writing"]["answer"]["tokens"], 12_600);
+    assert!(scenario["writing"]["answer"]["tok_s"].is_number());
+    assert_eq!(scenario["writing"]["reasoning"]["tokens"], 0);
+    let flags = scenario["flags"].as_array().expect("flags");
+    assert!(flags.contains(&"no-reasoning-seen".into()), "{flags:?}");
+    assert!(flags.contains(&"little-code".into()), "{flags:?}");
+
+    let server = ToyServer::start(
+        ToyConfig {
+            tok_per_s: 4000.0,
+            answer_tokens: Some(50),
+            ..ToyConfig::default()
+        },
+        0,
+    )
+    .expect("toy");
+    let output = run(&[
+        "run",
+        "--url",
+        &server.base_url(),
+        "--label",
+        "short",
+        "--scenarios",
+        "write-prose",
+        "--runs",
+        "1",
+        "--remote",
+        "--no-determinism",
+        "--out-dir",
+        dir.to_str().expect("path"),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let console = text(&output);
+    assert!(
+        console.contains("no counted run (answer-too-short)"),
+        "{console}"
+    );
+    let document = report(&dir, "moe-bench-report-short.json");
+    let scenario = &document["scenarios"][0];
+    assert_eq!(scenario["status"], "failed");
+    assert_eq!(scenario["failed"][0]["outcome"], "answer-too-short");
+    assert_eq!(
+        scenario["failed"][0]["metrics"]["text_1_answer_tokens"],
+        50.0
+    );
+}
