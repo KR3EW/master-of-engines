@@ -399,6 +399,12 @@ stop_server() {
         FORCED=1
         kill -KILL "$SERVER" 2>/dev/null || true
         say "The server did not end and had to be killed. Better restart the machine before the next start."
+        # One that hangs in the driver does not end even now, and waiting for it would never end either.
+        if ! gone_within "$SERVER" 10; then
+          say "It is still there. Only a restart of the machine ends it."
+          SERVER="" KEEP_LOG=1
+          return 0
+        fi
       fi
     fi
   fi
@@ -503,9 +509,16 @@ write_file() {
   fi
 }
 
+# Whoever read the output is gone, as with Ctrl-C and "| tee": the server has to be stopped all the same.
+# The empty line takes along what an old bash still holds back, or it would end up in the next file.
+unheard() {
+  exec >/dev/null
+  echo
+}
 finish() {
   local code=$?
   trap '' INT TERM HUP
+  trap unheard PIPE
   trap - EXIT
   set +e
   stop_bench
@@ -537,6 +550,7 @@ finish() {
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
+trap 'unheard; exit 141' PIPE
 
 # moe-bench refuses to write a file with the name of this machine or user in it. If that is a common
 # word, such as amd or moe, it refuses every file: better to know before an hour of work.

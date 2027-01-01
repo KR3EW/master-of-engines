@@ -479,6 +479,27 @@ interrupted "the sensor is gone" none 1 lost
 holds 'd["starts"][0]["result"] == "no-temperature" and d["starts"][0]["gpu_temp_c"] == {"before": 41, "highest": 41}'
 says "The temperature of the GPU can no longer be read: stopped."
 
+# Ctrl-C in a terminal with "| tee": tee ends first, and nobody reads what is said from then on.
+fresh
+echo slow >"$W/behave"
+(cd "$OUT" && exec perl -e '$SIG{INT} = "DEFAULT"; setpgrp(0, 0); exec @ARGV' \
+  bash -c '"$@" 2>&1 | tee said-by-tee >/dev/null' - "$S/measure.sh" --port "$PORT" --yes --out "$OUT/mine.json" "$M") >/dev/null 2>&1 </dev/null &
+running=$!
+until [ -e "$W/measuring" ]; do
+  kill -0 "$running" || fail "it ended by itself: $(cat "$OUT/said-by-tee")"
+  sleep 0.1
+done
+kill -INT -- "-$running"
+wait "$running" 2>/dev/null || true
+running=""
+for _ in $(seq $((LIMIT_S * 5))); do
+  [ -e "$W/alive" ] || [ -e "$OUT/mine.json.part" ] || break
+  sleep 0.2
+done
+[ ! -e "$W/alive" ] || fail "the server goes on after Ctrl-C with | tee"
+rm "$OUT/said-by-tee"
+holds 'd["starts"][0]["result"] == "stopped"'
+
 # The same with one task done, and a server that does not end when it is asked.
 #   ended_by WHY STATUS RESULT DEAF [options]      DEAF: once or always
 ended_by() {
