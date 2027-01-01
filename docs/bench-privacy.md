@@ -85,7 +85,8 @@ leaderboard. It holds:
 | `created_utc` | the time of the call in UTC, truncated to the hour |
 | `moe`, `mesa` | versions; Mesa is `unknown` if it was not found |
 | `weights` | `prepared`, or `plain` with `--plain` |
-| `system_warnings`, `time_limit_min`, `max_temp_c` | how many warnings the look at the system gave (not their text), and the limits |
+| `system_warnings`, `time_limit_min`, `max_temp_c` | how many warnings the look at the system gave (not their text), and the limits; no temperature (`null`) if it cannot be read |
+| `max_temp_from` | where the limit for the temperature comes from: `option`, `gpu`, `default` or `no-sensor` |
 | `machine` | what `moe-bench machine` records, see the table above; `null` if that could not be written without private data |
 | `starts` | one entry per start: |
 | `name`, `profile`, `options` | `defaults` or `switches`, the file name of the device profile, and the options of the server without paths and port |

@@ -18,13 +18,16 @@ It looks at the system, starts the server as the program is made (serve.sh --swi
 four short tasks, stops it, and does the same with nearly all switches on (serve.sh). One server at a
 time, on 127.0.0.1 only. Do not use that server for anything else meanwhile.
 
+This script has never run on a real device, only with stand-ins for the server and the GPU.
+
   MODEL_DIR    the directory of the model (default: the one of scripts/get-model.sh)
   --dry-run    look at the system and say what would be done; start, load and write nothing
   --yes        do not ask before the first start
   --only NAME  only one of the two starts: defaults or switches
   --plain      measure without the files of "serve.sh --prepare", with --accuracy plain in both starts
   --minutes N  stop after so many minutes, 5 to 120 (default 45). What is measured by then is kept
-  --max-temp C stop when the GPU reports this temperature, 60 to 100 degrees (default 95)
+  --max-temp C stop when the GPU reports this temperature, 60 to 100 degrees (default: 10
+               below the critical limit Linux names for the GPU, and 95 if it names none)
   --port N     the port of the server (default 18080)
   --out FILE   the file to write (default: moe-measure-VERSION-HOUR.json in this directory)
   --no-board   leave out the model name of the computer or its board
@@ -39,7 +42,8 @@ WHAT IT GUARDS
   - The second start comes only if the first went well, its server has ended and the GPU has its
     memory back. A server that failed is never started again.
   - Ctrl-C, the end of the time and the temperature stop the server and keep what was measured. The
-    temperature is read once a second where Linux shows it; that does not replace good cooling.
+    temperature is read once a second where Linux shows it; that does not replace good cooling. A server
+    that does not end when it is asked twice is killed after a minute.
 
 WHAT IS IN THE FILE
   - the versions of MoE and Mesa, the number of warnings about the system, the options of this call
@@ -84,7 +88,7 @@ STOP_S=45  # until a server that was asked to stop has ended; serve.sh gives a s
 TASKS="decode-short agent-prose agent-code prefill-8k"
 MODEL_ID=mistral5-nano
 
-DRY=0 YES=0 ONLY="" PLAIN=0 MINUTES=45 MAX_TEMP=95 PORT=18080 OUT="" BOARD=1 ANYWAY=0 model=""
+DRY=0 YES=0 ONLY="" PLAIN=0 MINUTES=45 MAX_TEMP="" PORT=18080 OUT="" BOARD=1 ANYWAY=0 model=""
 # A whole number from $2 to $3.
 number() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
 while [ "$#" -gt 0 ]; do
@@ -120,7 +124,7 @@ while [ "$#" -gt 0 ]; do
 done
 case "$ONLY" in "" | defaults | switches) ;; *) wrong_call "--only takes defaults or switches, not $ONLY" ;; esac
 number "$MINUTES" 5 120 || wrong_call "--minutes takes a number from 5 to 120"
-number "$MAX_TEMP" 60 100 || wrong_call "--max-temp takes a number from 60 to 100"
+[ -z "$MAX_TEMP" ] || number "$MAX_TEMP" 60 100 || wrong_call "--max-temp takes a number from 60 to 100"
 number "$PORT" 1024 65535 || wrong_call "--port takes a number from 1024 to 65535"
 
 [ -n "${HOME:-}" ] || die "HOME is not set"
@@ -214,9 +218,39 @@ gpu_memory() {
   USED=$((own + READ))
 }
 gpu_temperature() {
+  local sensor
   TEMP=""
-  number_in "$GPU"/hwmon/hwmon*/temp1_input || return 1
-  TEMP=$((READ / 1000))
+  for sensor in "$GPU"/hwmon/hwmon*/temp1_input; do
+    number_in "$sensor" || continue
+    TEMP=$((READ / 1000))
+    SENSOR="${sensor%_input}"
+    return 0
+  done
+  return 1
+}
+# Where this script stops: what the call says, or 10 degrees below the critical limit of the same sensor,
+# or 95. The kernel driver names no such limit for every GPU, and 95 is a guess.
+temperature_limit() {
+  local critical=""
+  if number_in "${SENSOR}_crit" && [ "$READ" -ge 80000 ] && [ "$READ" -le 125000 ]; then critical=$((READ / 1000)); fi
+  if [ -n "$MAX_TEMP" ]; then
+    LIMIT_FROM=option
+    LIMIT_TEXT=", as you said"
+    [ -z "$critical" ] || [ "$MAX_TEMP" -lt "$critical" ] ||
+      bad "--max-temp $MAX_TEMP is not below the limit of the GPU, $critical"
+  elif [ -n "$critical" ]; then
+    LIMIT_FROM=gpu
+    MAX_TEMP=$((critical - 10))
+    LIMIT_TEXT=", 10 below the limit of the GPU"
+    if [ "$MAX_TEMP" -gt 100 ]; then
+      MAX_TEMP=100
+      LIMIT_TEXT="; the limit of the GPU is $critical"
+    fi
+  else
+    LIMIT_FROM=default
+    MAX_TEMP=95
+    LIMIT_TEXT=". Linux names no limit for this GPU, so 95 is a guess"
+  fi
 }
 port_in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
 
@@ -242,8 +276,10 @@ look() {
     warn "$((USED / 1000000000)) GB of memory of the GPU are in use. Close what uses it"
   fi
   if gpu_temperature; then
-    say "ok       the GPU has $TEMP degrees; at $MAX_TEMP this script stops"
+    temperature_limit
+    say "ok       the GPU has $TEMP degrees; at $MAX_TEMP this script stops$LIMIT_TEXT"
   else
+    MAX_TEMP=95
     warn "the temperature of the GPU cannot be read, so this script cannot stop when it gets too hot"
   fi
   if port_in_use; then bad "port $PORT is in use. Choose another one with --port"; fi
@@ -253,7 +289,7 @@ look() {
       "measure with --plain"
   fi
 }
-MESA=""
+MESA="" SENSOR="" LIMIT_FROM=no-sensor LIMIT_TEXT=""
 look
 
 # ---------------------------------------------------------------- the file
@@ -285,6 +321,11 @@ plan() {
     say "  $name: $PROFILE $OPTIONS"
   done
   say "The result goes to $OUT. Nothing is sent."
+  say ""
+  # This sentence goes, here, in usage() and in docs/help-us-test.md, after the first run on a device.
+  say "This script has never run on a real device, only with stand-ins for the server and the GPU."
+  [ "$LIMIT_FROM" != no-sensor ] ||
+    say "It cannot read the temperature, so it will NOT stop when the GPU gets too hot. Watch it yourself."
 }
 plan
 
@@ -357,6 +398,7 @@ stop_server() {
       if ! gone_within "$SERVER" "$(((STOP_S + 2) / 3))"; then
         FORCED=1
         kill -KILL "$SERVER" 2>/dev/null || true
+        say "The server did not end and had to be killed. Better restart the machine before the next start."
       fi
     fi
   fi
@@ -423,14 +465,16 @@ end_of_start() {
 }
 
 write_file() {
-  local machine=null name comma=""
+  local machine=null name comma="" limit="$MAX_TEMP"
+  [ "$LIMIT_FROM" != no-sensor ] || limit=null
   [ "$BEGUN" = 1 ] && [ "$WRITTEN" = 0 ] || return 0
   WRITTEN=1
   [ ! -s "$WORK/machine.json" ] || machine="$(one_line "$WORK/machine.json")"
   {
     printf '{"format":"moe-measure","format_version":"0.1","created_utc":"%s:00:00Z",\n' "$hour"
     printf '"moe":"%s","mesa":"%s","weights":"%s",' "$version" "${MESA:-unknown}" "$([ "$PLAIN" = 1 ] && echo plain || echo prepared)"
-    printf '"system_warnings":%s,"time_limit_min":%s,"max_temp_c":%s,\n' "$WARNINGS" "$MINUTES" "$MAX_TEMP"
+    printf '"system_warnings":%s,"time_limit_min":%s,' "$WARNINGS" "$MINUTES"
+    printf '"max_temp_c":%s,"max_temp_from":"%s",\n' "$limit" "$LIMIT_FROM"
     printf '"machine":%s,\n"starts":[\n' "$machine"
     for name in $STARTS; do
       [ -f "$WORK/start-$name" ] || continue
@@ -622,7 +666,7 @@ for name in $STARTS; do
   measure "$name" || break
   [ -n "$left" ] || break
   if [ "$FORCED" = 1 ]; then
-    say "The server had to be killed, so there is no second start. Better restart the machine first."
+    say "So there is no second start. Later: --only $left"
     break
   fi
   if [ -z "$USED_BEFORE" ] || ! memory_is_back; then

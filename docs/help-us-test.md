@@ -61,6 +61,9 @@ If you have more time:
 
 ## What measure.sh does
 
+> [!IMPORTANT]
+> **This script has never run on a real device,** only with stand-ins for the server and the GPU. You would be among the first.
+
 - **It looks first and asks.** It does not start on another GPU or Mesa, on a version of Linux that can hang this GPU, with too
   little free memory, beside another server of MoE, or while other programs keep the machine busy. `--anyway` overrules such
   warnings.
@@ -68,14 +71,16 @@ If you have more time:
   comes only if the first went well and the GPU has its memory back. A server that failed is not started again.
 - **Four short tasks for each start:** a short answer, prose and code behind a long system text, and reading 8,000 tokens, six times
   each. Most of the time goes into loading.
-- **It stops by itself** when the time is over or the GPU reports 95 degrees (`--max-temp`). Ctrl-C stops it too. What was
+- **It stops by itself** when the time is over or the GPU gets too hot: 10 degrees below the critical limit Linux names
+  for it, or 95, a guess, if it names none (`--max-temp` sets another). If the temperature cannot be read, it says so before it asks.
+  Ctrl-C stops it too. A server that does not end when asked is killed after a minute. What was
   measured until then is in the file. If the machine hangs or switches off, look for a directory with `.part` at the end of its
   name: the finished tasks are in there.
 - **It needs the files of `serve.sh --prepare`.** Without them both starts would use different weights. `--plain` measures without them.
 - **It sends nothing.** [What is in the file, and what is not](bench-privacy.md#the-file-of-scriptsmeasuresh).
 - The start with the switches always comes second, when files are in memory already and the machine is warm. So do not compare the
   two loading times, and take small differences in speed with care. `--only switches` measures it alone.
-- It has been tested with a stand-in for the server, never on the device. It does not work with the container; there, measure a running
+- It does not work with the container; there, measure a running
   server with `moe-bench run --url http://127.0.0.1:8080 --model mistral5-nano --scenarios decode-short,agent-prose,agent-code,prefill-8k`.
 
 ## How to send it

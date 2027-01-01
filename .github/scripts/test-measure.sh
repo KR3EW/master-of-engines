@@ -20,7 +20,22 @@ packed="$HOME/.cache/moe/fast-v1-0.p00.moepack"
 : >"$packed"
 n=0
 running=""
-trap '[ -z "$running" ] || kill "$running" 2>/dev/null || true' EXIT
+over=""
+PORT=$((20000 + RANDOM % 20000))
+LIMIT_S=60 # how long measure.sh may take to end after something that has to end it
+CALL_S=180 # and how long a whole call may take
+
+# Everything that belongs to this test and runs, whoever started it.
+processes() {
+  local all
+  all="$(ps -axo pid=,command=)"
+  grep -F -e "$W/" -e "--port $PORT" -e "127.0.0.1:$PORT" -e "sleep 9$PORT" <<<"$all" || true
+}
+clean_up() {
+  local pid rest
+  processes | while read -r pid rest; do kill -KILL "$pid" 2>/dev/null || true; done
+}
+trap clean_up EXIT
 
 fail() {
   echo "FAILED: $*" >&2
@@ -91,7 +106,11 @@ end() {
   exit "$1"
 }
 toy=""
-if [ "$mode" = stubborn ]; then trap 'echo asked >>"$W/calls"' TERM; else trap 'end 0' TERM; fi
+case "$mode:$(cat "$W/deaf")" in
+stubborn:*) trap 'echo asked >>"$W/calls"' TERM ;;
+*:once) trap 'echo asked >>"$W/calls"; trap "end 0" TERM' TERM ;;
+*) trap 'end 0' TERM ;;
+esac
 echo "{\"event\":\"model\",\"directory\":\"$HOME/my model\"}" >&2
 if [ "$mode" = packs ]; then
   echo '{"event":"accuracy","state":"waiting","weights":"fast-v0"}' >&2
@@ -102,6 +121,11 @@ fi
 if [ "$mode" = no-start ]; then
   echo "error: safety stop: a submission took 0.412 s (abort limit 0.300 s)" >&2
   end 1
+fi
+if [ "$(cat "$W/deaf")" = always ]; then
+  # One process that answers and ignores the signal, as a server that hangs in the driver would.
+  trap '' TERM
+  exec "$BENCH" toy-server --port "$port" --tok-per-s 4000 --first-token-ms 20 >/dev/null 2>&1
 fi
 if [ "$mode" != never-ready ]; then
   speed=4000
@@ -123,7 +147,14 @@ machine*)
   for file in "\$@"; do :; done
   [ ! -f "\$file" ] || sed -i.before -E "s/\"idle_cpu_pct\": [0-9.]+/\"idle_cpu_pct\": \$(cat "$W/idle")/" "\$file"
   exit ;;
-*--url*--scenarios*) : >"$W/measuring" ;;
+*--url*--scenarios*)
+  : >"$W/measuring"
+  # The second task takes as long as it likes.
+  if [ "\$(cat "$W/behave")" = one-task ] && [[ "\$*" = *agent-prose* ]]; then
+    : >"$W/second-task"
+    exec sleep 9$PORT
+  fi
+  ;;
 esac
 exec "$BENCH" "\$@"
 EOF
@@ -131,7 +162,9 @@ chmod +x "$V/moe" "$V/moe-bench"
 
 # Everything as it should be.
 fresh() {
-  rm -f "$W/calls" "$W/variables" "$W/measuring" "$W/two-at-once" "$W/alive" "$W/checked"
+  rm -f "$W/calls" "$W/variables" "$W/measuring" "$W/two-at-once" "$W/alive" "$W/checked" "$W/second-task"
+  rm -f "$GPU/hwmon/hwmon3/temp1_crit"
+  echo no >"$W/deaf"
   : >"$W/calls"
   echo works >"$W/behave"
   echo 0.3.1 >"$W/version"
@@ -142,12 +175,12 @@ fresh() {
   OUT="$W/out/$((n + 1))-$RANDOM"
   mkdir "$OUT"
 }
-PORT=$((20000 + RANDOM % 20000))
 # Calls measure.sh, which has to end with this status: $out is all it says.
 call() {
   local want="$1" got=0
   shift
-  out="$(cd "$OUT" && "$S/measure.sh" --port "$PORT" "$@" 2>&1 </dev/null)" || got=$?
+  out="$(cd "$OUT" && perl -e 'alarm shift; exec @ARGV' "$CALL_S" "$S/measure.sh" --port "$PORT" "$@" 2>&1 </dev/null)" || got=$?
+  [ "$got" != 142 ] || fail "measure.sh did not end within $CALL_S s${over:+, although $over}: $* $out"
   [ "$got" = "$want" ] || fail "status $got, expected $want: measure.sh $* $out"
 }
 says() { grep -qF -- "$1" <<<"$out" || fail "the output does not have: $1: $out"; }
@@ -293,6 +326,53 @@ starts 1
 says "no switches for moe 0.9.0"
 passed "--only, --plain, --anyway and --out do what they say, and a version without switches has one start"
 
+# The limit for the temperature.
+CRIT="$GPU/hwmon/hwmon3/temp1_crit"
+limit() {
+  fresh
+  [ "$1" = none ] || echo "$1" >"$CRIT"
+  local text="$2"
+  shift 2
+  call 0 --dry-run "$@" "$M"
+  says "$text"
+}
+limit none "at 95 this script stops. Linux names no limit for this GPU, so 95 is a guess"
+limit 100000 "at 90 this script stops, 10 below the limit of the GPU"
+limit 105000 "at 95 this script stops, 10 below the limit of the GPU"
+limit 125000 "at 100 this script stops"
+for nonsense in 0 50000 200000 none-at-all; do limit "$nonsense" "so 95 is a guess"; done
+limit 100000 "at 85 this script stops, as you said" --max-temp 85
+fresh
+echo 90000 >"$CRIT"
+refused 1 "--max-temp 90 is not below the limit of the GPU, 90" --yes --anyway --max-temp 90 "$M"
+fresh
+echo 100000 >"$CRIT"
+call 0 --yes --only defaults "$M"
+holds 'd["max_temp_c"] == 90 and d["max_temp_from"] == "gpu"'
+fresh
+mv "$GPU/hwmon" "$GPU/away"
+blind="it will NOT stop when the GPU gets too hot"
+refused 1 "$blind" --anyway "$M"
+says "nobody is here to answer"
+[[ "$out" = *"$blind"*"nobody is here to answer"* ]] || fail "said after the question: $out"
+call 0 --yes --anyway --only defaults "$M"
+says "$blind"
+holds 'd["max_temp_c"] is None and d["max_temp_from"] == "no-sensor"'
+mv "$GPU/away" "$GPU/hwmon"
+passed "the limit for the temperature comes from the GPU, and a missing sensor is named before the question"
+
+# This goes, here and there, after the first run on a real device.
+never="This script has never run on a real device"
+fresh
+call 0 --help
+says "$never"
+call 0 --dry-run "$M"
+says "$never"
+refused 1 "$never" "$M"
+[[ "$out" = *"$never"*"nobody is here to answer"* ]] || fail "said after the question: $out"
+grep -qF "$never" "$ROOT/docs/help-us-test.md" || fail "docs/help-us-test.md does not say: $never"
+passed "the script and its page say that it has never run on a real device"
+
 # After a start that failed there is no second one.
 fresh
 echo no-start >"$W/behave"
@@ -354,8 +434,8 @@ passed "if everything ends at once, the tasks that were done are still there"
 
 # An end from outside, while a task is measured.
 interrupted() {
-  local signal="$1" want="$2" got=0
-  shift 2
+  local why="$1" signal="$2" want="$3" got=0
+  shift 3
   fresh
   echo slow >"$W/behave"
   # A shell starts what runs in the background deaf to Ctrl-C.
@@ -367,11 +447,11 @@ interrupted() {
   done
   "$@"
   [ "$signal" = none ] || kill -"$signal" "$running"
-  for _ in $(seq 300); do
+  for _ in $(seq $((LIMIT_S * 5))); do
     kill -0 "$running" 2>/dev/null || break
     sleep 0.2
   done
-  ! kill -0 "$running" 2>/dev/null || fail "it goes on: $(cat "$W/said")"
+  ! kill -0 "$running" 2>/dev/null || fail "measure.sh goes on $LIMIT_S s after: $why. It said: $(cat "$W/said")"
   wait "$running" || got=$?
   running=""
   out="$(cat "$W/said")"
@@ -380,19 +460,74 @@ interrupted() {
   nothing_left
   grep -q '^stopped$' "$W/calls" || fail "the server did not end by itself"
   }
-interrupted INT 130 true
+interrupted "Ctrl-C" INT 130 true
 holds 'd["starts"][0]["result"] == "stopped" and d["starts"][0]["tasks"] == []'
-interrupted TERM 143 true
+interrupted "SIGTERM" TERM 143 true
 holds 'd["starts"][0]["result"] == "stopped"'
 hot() { echo 96000 >"$GPU/hwmon/hwmon3/temp1_input"; }
-interrupted none 1 hot
+interrupted "the GPU has 96 degrees" none 1 hot
 holds 'd["starts"][0]["result"] == "too-hot" and d["starts"][0]["gpu_temp_c"] == {"before": 41, "highest": 96}'
 says "The GPU has 96 degrees: stopped."
+
+# The same with one task done, and a server that does not end when it is asked.
+#   ended_by WHY STATUS RESULT DEAF [options]      DEAF: once or always
+ended_by() {
+  local why="$1" want="$2" result="$3" deaf="$4" got=0
+  shift 4
+  fresh
+  echo one-task >"$W/behave"
+  echo "$deaf" >"$W/deaf"
+  [ "$why" != "the GPU is at 91 of 100 degrees" ] || echo 100000 >"$GPU/hwmon/hwmon3/temp1_crit"
+  # A process group of its own, because Ctrl-C reaches everything in the terminal.
+  (cd "$OUT" && exec perl -e '$SIG{INT} = "DEFAULT"; setpgrp(0, 0); exec @ARGV' "$S/measure.sh" --port "$PORT" --yes "$@" "$M") \
+    >"$W/said" 2>&1 </dev/null &
+  running=$!
+  for _ in $(seq $((LIMIT_S * 10))); do
+    [ ! -e "$W/second-task" ] || break
+    kill -0 "$running" 2>/dev/null || fail "it ended before the second task: $(cat "$W/said")"
+    sleep 0.1
+  done
+  [ -e "$W/second-task" ] || fail "no second task after $LIMIT_S s: $(cat "$W/said")"
+  case "$why" in
+  "the GPU is at 91 of 100 degrees") echo 91000 >"$GPU/hwmon/hwmon3/temp1_input" ;;
+  Ctrl-C) kill -INT -- "-$running" ;;
+  esac
+  for _ in $(seq $((LIMIT_S * 5))); do
+    kill -0 "$running" 2>/dev/null || break
+    sleep 0.2
+  done
+  ! kill -0 "$running" 2>/dev/null || fail "measure.sh goes on $LIMIT_S s after: $why (server deaf: $deaf). It said: $(cat "$W/said")"
+  wait "$running" || got=$?
+  running=""
+  out="$(cat "$W/said")"
+  [ "$got" = "$want" ] || fail "status $got, expected $want, after: $why: $out"
+  starts 1
+  if [ "$deaf" = always ]; then
+    says "had to be killed"
+  else
+    [ "$(grep -cE '^(asked|stopped)$' "$W/calls")" = 2 ] || fail "not ended by the second signal after: $why: $(cat "$W/calls")"
+    nothing_left
+  fi
+  sleep 0.5
+  [ -z "$(processes)" ] || fail "still running after: $why (server deaf: $deaf): $(processes)"
+  holds 'len(d["starts"]) == 1 and d["starts"][0]["result"] == "'"$result"'"'
+  holds '[(t["task"], t["result"], t["report"]["scenarios"][0]["counted_runs"]) for t in d["starts"][0]["tasks"]] == [("decode-short", "complete", 5)]'
+}
+for deaf in once always; do
+  ended_by "the GPU is at 91 of 100 degrees" 1 too-hot "$deaf"
+  ended_by Ctrl-C 130 stopped "$deaf"
+done
 # The end of the time, in seconds instead of minutes.
 sed -i.before 's/SECONDS + MINUTES \* 60/SECONDS + MINUTES/' "$S/measure.sh"
+for deaf in once always; do
+  ended_by "the time is over" 1 time-limit "$deaf" --minutes 20
+done
+passed "a server that does not listen is ended too, no process is left, and the task that was done is in the file"
 fresh
 echo never-ready >"$W/behave"
+over="the time was over after 5 s"
 call 1 --yes --minutes 5 "$M"
+over=""
 starts 1
 nothing_left
 kept
