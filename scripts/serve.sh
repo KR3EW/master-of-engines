@@ -53,6 +53,9 @@ It adds --grow-context, --max-context 262144 and these options:
     makes room. With less than 20 GB free --disk is refused.
   - --disk-bytes-per-day 200G, to spare an SSD. Above it nothing is written until the next day (UTC).
   - --disk-keep-free, if this version of moe has it: up to 20 GB stay free, whoever fills the disk.
+It also sets MOE_QUEUE_TIMEOUT_S=3600, unless you have set it: a request waits up to an hour for its turn
+and not 60 seconds, after which it gets 503. Your client needs as much patience: nothing comes before
+its turn. At most MOE_MAX_QUEUE requests (16) wait; further ones get 429 at once.
 The key is only in memory: after a stop nobody can read the files, and the next start removes them.
 With --disk-keep restarts, which you add yourself, conversations outlive a restart. The key then lies
 beside them, and whoever can read your files, or a backup of them, can read the conversations. Up to
@@ -72,8 +75,9 @@ As a service that runs in the background:
   systemctl --user start moe               # its log: journalctl --user -u moe -f
 
 Variables: MOE_INSTALL_DIR, if scripts/install.sh was called with --dir. Those of the server
-(MOE_API_KEY, MOE_QUEUE_TIMEOUT_S and others) reach it as they are, but not a service: set them
-there with "systemctl --user edit moe". MOE_HOST can only be 127.0.0.1 here.
+(MOE_API_KEY, MOE_MAX_QUEUE and others) reach it as they are, but not a service: set them there with
+"systemctl --user edit moe". Only MOE_QUEUE_TIMEOUT_S is written into it, with --disk. MOE_HOST can
+only be 127.0.0.1 here.
 EOF
 }
 die() {
@@ -218,6 +222,7 @@ value_of() {
 # moe itself opens the directory only after minutes of loading (0.3.1 and older).
 disk_dir=""
 disk_says=""
+queue=""
 if [ "$DISK" = 1 ]; then
   case "$version" in
   "" | "moe 0.1."* | "moe 0.2."[0-3] | "moe 0.2."[0-3]-*)
@@ -300,6 +305,13 @@ if [ "$DISK" = 1 ]; then
   else
     disk_says="$disk_says The key is only in memory: after a stop nobody can read them, and the next start removes them."
   fi
+  # A request waits until those before it are done, and the server gives it up after 60 seconds. With long
+  # conversations that is too short: replayed with about ten at a time, 95 of 100 requests waited at most 43 minutes.
+  queue="${MOE_QUEUE_TIMEOUT_S:-3600}"
+  if [ "$MODE" = unit ] && ! { [[ "$queue" =~ ^([0-9]{1,5})([.][0-9]+)?$ ]] && [ $((10#${BASH_REMATCH[1]})) -le 86400 ]; }; then
+    wrong_call "MOE_QUEUE_TIMEOUT_S: not a number of seconds from 0 to 86400"
+  fi
+  disk_says="$disk_says A request waits up to $queue seconds for its turn (MOE_QUEUE_TIMEOUT_S); your client may give up sooner."
   disk_says="$disk_says This has never run on a device."
   set -- "$@" ${more[@]+"${more[@]}"}
 fi
@@ -429,6 +441,7 @@ unit_word() {
 case "$MODE" in
 print)
   printf 'MOE_HOST=127.0.0.1'
+  [ -z "$queue" ] || printf ' MOE_QUEUE_TIMEOUT_S=%q' "$queue"
   printf ' %q' "${command[@]}"
   echo
   ;;
@@ -447,6 +460,8 @@ unit)
     needs=$'\n'"# Without it the disk is not mounted. The conversations would fill the one below."
     needs="$needs"$'\n'"AssertPathIsDirectory=${disk_dir//%/%%}"
   fi
+  waits=""
+  if [ -n "$queue" ]; then waits=$'\n'"Environment=MOE_QUEUE_TIMEOUT_S=$queue"; fi
   cat <<EOF
 # Written by scripts/serve.sh --unit. For ~/.config/systemd/user/moe.service
 [Unit]
@@ -454,7 +469,7 @@ Description=MoE, server for Mistral 5 Nano on 127.0.0.1$needs
 
 [Service]
 Type=exec
-Environment=MOE_HOST=127.0.0.1
+Environment=MOE_HOST=127.0.0.1$waits
 ExecStart=${line# }
 # Running answers may finish for 30 seconds, and conversations are written for --save-on-stop.
 KillSignal=SIGTERM
@@ -530,6 +545,7 @@ start)
     ;;
   esac
   export MOE_HOST=127.0.0.1
+  [ -z "$queue" ] || export MOE_QUEUE_TIMEOUT_S="$queue"
   exec "${command[@]}"
   ;;
 esac

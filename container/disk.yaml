@@ -32,6 +32,10 @@ services:
       # DISK_DIR, or a backup of it, can read the conversations. Up to 0.3.1, delete DISK_DIR/moe before you
       # exchange the files of the model: the server does not notice, and the answers would be wrong.
       # - --disk-keep=restarts
+    environment:
+      # Seconds a request waits for its turn before it gets 503; the server alone has 60. With long
+      # conversations those before it can take many minutes. Your client has to wait as long.
+      MOE_QUEUE_TIMEOUT_S: "${MOE_QUEUE_TIMEOUT_S:-3600}"
     volumes:
       - type: bind
         source: "${DISK_DIR:?is not set. DISK_DIR is a directory of yours on the disk for conversations}"

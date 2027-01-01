@@ -12,7 +12,7 @@ W="$(mktemp -d)"
 S="$W/scripts"
 cp -R "$ROOT/scripts" "$S"
 export HOME="$W/home"
-unset XDG_DATA_HOME XDG_CACHE_HOME MOE_HOST
+unset XDG_DATA_HOME XDG_CACHE_HOME MOE_HOST MOE_QUEUE_TIMEOUT_S
 M="$HOME/model"
 mkdir -p "$M"
 echo '{}' >"$M/params.json"
@@ -34,6 +34,7 @@ for version in 0.2.0 0.2.3 0.2.5 0.2.6 0.3.0 0.3.1 0.3.10; do
   cat >"$at/moe" <<EOF
 #!/bin/sh
 if [ "\$1" = --version ]; then echo "moe $version"; else echo "CALLED \$*"; fi
+[ -z "\$SEEN" ] || echo "\${MOE_QUEUE_TIMEOUT_S-none}" >"\$SEEN"
 case "\$* $version" in "serve --help "0.[12].* | "serve --help 0.3."[01]) ;; "serve --help "*) echo "      --disk-keep-free <BYTES>" ;; esac
 EOF
   chmod +x "$at/moe"
@@ -51,7 +52,7 @@ call() {
   [ "$got" = "$want" ] || fail "status $got, expected $want: serve.sh $* $out $err"
 }
 # The options from the profile on, which is all that serve.sh decides.
-options() { [ "$out" = "MOE_HOST=127.0.0.1 $MOE_INSTALL_DIR/current/moe serve --model $M --device-profile $1" ] || fail "not $1: $out"; }
+options() { [ "$out" = "MOE_HOST=127.0.0.1 ${2:-}$MOE_INSTALL_DIR/current/moe serve --model $M --device-profile $1" ] || fail "not ${2:-}$1: $out"; }
 
 # What was there before must stay as it is, for every version: services name these files and options.
 file_of() { if [ "$1" = 0.2.5 ]; then echo radeon-8060s-all.json; else echo "radeon-8060s-all-$1.json"; fi; }
@@ -425,8 +426,9 @@ export FREE_KB=$((1000 * gb))
 use 0.3.1
 all="$S/$(file_of 0.3.1) $kernels"
 grown="--grow-context --max-context 262144"
+longer="MOE_QUEUE_TIMEOUT_S=3600 "
 call 0 --disk --print "$M"
-options "$all --pass-rule cost --join-prompts 8 $grown --disk-dir $kept --disk-bytes 100G --disk-bytes-per-day 200G"
+options "$all --pass-rule cost --join-prompts 8 $grown --disk-dir $kept --disk-bytes 100G --disk-bytes-per-day 200G" "$longer"
 [ -z "$err" ] || fail "--print says: $err"
 [ ! -e "$kept" ] || fail "--print made a directory"
 call 0 --disk "$M" --plan-only
@@ -451,20 +453,57 @@ own="--users 2 --grow-context --max-context=524288 --disk-dir $W/my/disk --disk-
 mkdir "$W/my"
 # shellcheck disable=SC2086 # several words on purpose
 call 0 --disk --print "$M" $own
-options "$all --pass-rule cost --join-prompts 8 $own"
+options "$all --pass-rule cost --join-prompts 8 $own" "$longer"
 for more in "--accuracy close" "--tuned"; do
   # shellcheck disable=SC2086 # several words on purpose
   call 0 --disk --print "$M" $more
   [[ "$out" = *" $more $grown --disk-dir $kept --disk-bytes 100G --disk-bytes-per-day 200G" ]] || fail "another call with $more: $out"
 done
 call 0 --switches-off --disk --print "$M"
-options "radeon-8060s $kernels $grown --disk-dir $kept --disk-bytes 100G --disk-bytes-per-day 200G"
+options "radeon-8060s $kernels $grown --disk-dir $kept --disk-bytes 100G --disk-bytes-per-day 200G" "$longer"
 # Without --disk nothing of it is there, and whoever wrote the options by hand gets what was there before.
 call 0 --print "$M" --grow-context --disk-dir "$W/my/disk"
 options "$all --pass-rule cost --join-prompts 8 --grow-context --disk-dir $W/my/disk"
 call 0 "$M"
 if grep -q -e --disk <<<"$out$err"; then fail "a disk nobody asked for: $out $err"; fi
 passed "an option for the disk that is named wins, and without --disk nothing changes"
+
+# With long conversations a request can wait for many minutes, and the server gives it up after 60 seconds.
+# So --disk sets a longer time, unless there is one.
+export SEEN="$W/seen"
+waits() {
+  call 0 --disk --print "$M"
+  [[ "$out" = "MOE_HOST=127.0.0.1 MOE_QUEUE_TIMEOUT_S=$1 $MOE_INSTALL_DIR/"* ]] || fail "--print does not say $1 s: $out"
+  call 0 --disk --unit "$M"
+  [ "$(grep -e QUEUE_TIMEOUT <<<"$out")" = "Environment=MOE_QUEUE_TIMEOUT_S=$1" ] || fail "the service does not wait $1 s: $out"
+  call 0 --disk "$M"
+  [ "$(cat "$SEEN")" = "$1" ] || fail "the server waits $(cat "$SEEN") and not $1 s"
+  grep -qF "waits up to $1 seconds" <<<"$err" || fail "not said that it waits $1 s: $err"
+}
+waits 3600
+MOE_QUEUE_TIMEOUT_S="" waits 3600
+for own in 60 0 7200.5; do MOE_QUEUE_TIMEOUT_S=$own waits "$own"; done
+# What a service could not start with is said before it is written.
+for wrong in 1h "60 60" 86401 $'60\nExecStart=x'; do
+  MOE_QUEUE_TIMEOUT_S=$wrong call 2 --disk --unit "$M"
+  [ -z "$out" ] || fail "a service was written: $out"
+  grep -qF "MOE_QUEUE_TIMEOUT_S" <<<"$err" || fail "not the reason: $err"
+done
+# Without --disk all is as it was, also for who wrote the options by hand.
+for own in none 90; do
+  for more in "" "--grow-context --disk-dir $W/my/disk"; do
+    if [ "$own" = none ]; then unset MOE_QUEUE_TIMEOUT_S; else export MOE_QUEUE_TIMEOUT_S=$own; fi
+    for mode in --print --unit start; do
+      # shellcheck disable=SC2086 # several words on purpose
+      if [ "$mode" = start ]; then call 0 "$M" $more; else call 0 "$mode" "$M" $more; fi
+      if grep -q QUEUE_TIMEOUT <<<"$out$err"; then fail "$mode without --disk names the queue: $out $err"; fi
+    done
+    [ "$(cat "$SEEN")" = "$own" ] || fail "without --disk the server waits $(cat "$SEEN") and not $own"
+  done
+done
+unset MOE_QUEUE_TIMEOUT_S SEEN
+rmdir "$kept" # of the services
+passed "with --disk a request waits up to an hour for its turn, or as long as was set"
 
 # A start says where the conversations go, how many, and who can read them.
 call 0 --disk "$M"
@@ -604,6 +643,11 @@ same compose.yaml "$(of_yaml <"$ROOT/container/compose.yaml")" "$(of_serve "")"
 # The limits can be set from outside there, and the directory is a mount.
 same disk.yaml "$(of_yaml <"$ROOT/container/disk.yaml" | sed -E 's/[$][{][A-Z_]+:-([^}]+)[}]/\1/')" \
   "$(of_serve --disk | sed "s#^--disk-dir=.*#--disk-dir=/conversations/moe#")"
+call 0 --disk --print "$M"
+longer="$(sed -n 's/^.* MOE_QUEUE_TIMEOUT_S=\([0-9]*\) .*$/\1/p' <<<"$out")"
+# shellcheck disable=SC2016 # for compose
+grep -qxF "      MOE_QUEUE_TIMEOUT_S: \"\${MOE_QUEUE_TIMEOUT_S:-$longer}\"" "$ROOT/container/disk.yaml" ||
+  fail "a request waits another time in the container than the $longer s of serve.sh"
 examples=0
 while IFS= read -r like; do
   example="$(awk -v head="# like scripts/serve.sh $like" '$0 == head { on = 1; next } /^(#|```|$)/ { on = 0 } on' "$ROOT/container/README.md")"

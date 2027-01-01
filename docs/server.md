@@ -848,6 +848,18 @@ At most `MOE_MAX_CONCURRENT` generations run at the same time. Further requests 
 before it waits, so a bad request is refused immediately. `/health` shows `requests.active` and
 `requests.queued`.
 
+**With long conversations 60 seconds are too short.** One user, about ten agents at a time and a hard disk with 0.3 GB/s, replayed
+with a cost model and not measured: a request waited 20 minutes for its turn on average and 95 of 100 at most 34 minutes, with
+0.2 GB/s 43. `scripts/serve.sh --disk` and `container/disk.yaml` therefore set `MOE_QUEUE_TIMEOUT_S` to 3600, unless you have set it.
+What that means:
+
+- **Your client has to wait as long.** Until its turn a request gets nothing, no header and no sign of life, also with `stream`. Clients
+  and proxies often have a limit of their own, of minutes: raise it too. Who hangs up leaves the queue at once, but a client
+  that then asks again starts at its end.
+- **`MOE_MAX_QUEUE` stays at 16.** With more agents than that and `--users` together, raise it, or the others get 429 at once.
+- **Each waiting request keeps its connection open and its text in memory.**
+- **An overloaded server says so later.** Whoever prefers a quick 503 sets a smaller value; it wins.
+
 A client has `MOE_READ_TIMEOUT_S` to send the head of a request (the connection is closed
 otherwise, also an idle kept-alive connection) and again as long to send the body (408
 `request_timeout` otherwise).
@@ -894,7 +906,7 @@ request. Values in a request always win over defaults.
 | `MOE_MAX_BODY_BYTES` | `16777216` | no | Largest request body |
 | `MOE_MAX_CONCURRENT` | `1` | no | Generations running at the same time (1 to 1024). `moe serve` takes the number the engine shares its passes between if this is unset: 4, or `--users` (default 1) with a device profile. Leave it unset there: the memory is planned for `--users` |
 | `MOE_MAX_QUEUE` | `16` | no | Requests that may wait for a slot |
-| `MOE_QUEUE_TIMEOUT_S` | `60` | no | Longest wait for a slot, in seconds |
+| `MOE_QUEUE_TIMEOUT_S` | `60` | no | Longest wait for a slot, in seconds (0 to 86400). `scripts/serve.sh --disk` sets 3600 if it is unset, see "Limits and the queue" |
 | `MOE_IDLE_TIMEOUT_S` | `0` | no | Longest silence of the engine between two events; `0` = no limit |
 | `MOE_READ_TIMEOUT_S` | `30` | no | Longest time a client may take to send the head of a request, and again its body; `0` = no limit |
 | `MOE_WRITE_TIMEOUT_S` | `120` | no | Longest time a client may take nothing of what is to be sent to it, then its connection is closed; `0` = no limit |

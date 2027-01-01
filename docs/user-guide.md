@@ -140,6 +140,9 @@ Conversations can then have up to 262,144 tokens, and those that do not fit into
 - **It does not grow without end:** at most 100 GB, and at most half of what is free when you start. What was used longest
   ago makes room. At most 200 GB are written per day, to spare an SSD.
 - **Another disk:** add `--disk-dir /path/of/your/own`. A hard disk is enough.
+- **A request waits up to an hour for its turn** and not one minute, because those before it can take long. Your client has to wait
+  as long: until then it gets nothing. `MOE_QUEUE_TIMEOUT_S=600 scripts/serve.sh --disk …` sets another time, also for the service that
+  `--disk --unit` writes. [More](server.md#limits-and-the-queue).
 - **To go on after a restart,** add `--disk-keep restarts`. The key then lies beside the files: whoever can read your files, or a
   backup of them, can read the conversations. After an update they are read again once. **Up to 0.3.1, remove everything (next
   point) before you exchange the files of the model:** the server does not notice, and the answers would be wrong.
@@ -249,8 +252,8 @@ system prompt. Then everything behind it is read again. `cached_tokens` in the a
 and strict tool arguments. It is off by default because it has not run on a device yet. Without it such a request is refused, so
 that you do not rely on something that is not checked. See [structured output](server.md#structured-output).
 
-**I get 503 or 429.** All places are busy. 503 means that a request waited longer than 60 seconds, 429 that the queue is full. Start
-with more `--users`, or raise `MOE_QUEUE_TIMEOUT_S`.
+**I get 503 or 429.** All places are busy. 503 means that a request waited longer than 60 seconds (an hour with
+`scripts/serve.sh --disk`), 429 that the queue is full. Start with more `--users`, or raise `MOE_QUEUE_TIMEOUT_S` or `MOE_MAX_QUEUE`.
 
 **My answer ended when the laptop went to sleep.** If a client takes nothing for two minutes, its connection is closed
 (`MOE_WRITE_TIMEOUT_S`). Ask again; what was read before is reused.

@@ -6,6 +6,9 @@
   100 GB and at most half of what is free, at most 200 GB written per day. It is off unless you name it, because the text of
   conversations is then written, encrypted. `--clear-disk` removes it all. For the container there is `container/disk.yaml`.
   None of this has run on a device.
+- With `--disk` a request waits up to an hour for its turn and not 60 seconds (`MOE_QUEUE_TIMEOUT_S`), because with long conversations
+  those before it can take many minutes. A value you have set wins, and `--unit` now writes it into the service. Your client
+  [has to wait as long](docs/server.md#limits-and-the-queue). Without `--disk` nothing changes.
 - `moe serve --disk-keep-free SIZE` leaves so much of the disk free, whoever fills it. Off by default.
 - A directory for `--disk-dir` that others can open or that cannot be written to is refused before the model is loaded. Until now
   that was said after minutes of loading.
