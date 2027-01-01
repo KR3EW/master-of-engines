@@ -36,7 +36,7 @@ for version in 0.2.0 0.2.3 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2 0.3.10; do
 if [ "\$1" = --version ]; then echo "moe $version"; else echo "CALLED \$*"; fi
 [ -z "\$SEEN" ] || echo "\${MOE_QUEUE_TIMEOUT_S-none}" >"\$SEEN"
 case "\$* $version" in "serve --help "0.[12].* | "serve --help 0.3."[01]) ;; "serve --help "*) echo "      --disk-keep-free <BYTES>" ;; esac
-case "\$* $version" in "serve --help "0.[12].* | "serve --help 0.3."[012]) ;; "serve --help "*) echo "      --ready-switches <READY_SWITCHES>" ;; esac
+case "\$* $version" in "serve --help "0.[12].* | "serve --help 0.3."[012]) ;; "serve --help "*) printf '      %s\n' "--ready-switches <READY_SWITCHES>" --probe-drafts ;; esac
 EOF
   chmod +x "$at/moe"
 done
@@ -450,11 +450,21 @@ call 0 --help
 grep -qF -- "--probe-widths" <<<"$out" || fail "the help does not name --probe-widths"
 passed "--probe-widths is off, goes with --pass-rule cost only, and older versions are named"
 
-# --probe-drafts the same, but 0.3.1 does not have it either.
-since="--probe-drafts is newer than moe 0.3.1"
-call 0 --print "$M" --users 4 --probe-drafts
-options "$all --pass-rule cost --join-prompts 8 --copy-blocks --users 4 --probe-drafts"
-grep -qF -- "$since" <<<"$err" || fail "nobody says that 0.3.1 does not know --probe-drafts: $err"
+# --probe-drafts the same. Which version has it, the version says itself.
+lacks="does not have --probe-drafts and does not start with it"
+for version in 0.3.1 0.3.2; do
+  use "$version"
+  call 0 --print "$M" --users 4 --probe-drafts
+  options "$S/$(file_of "$version") $kernels --pass-rule cost --join-prompts 8 --copy-blocks --users 4 --probe-drafts"
+  [ "$(grep -cF -- "moe $version $lacks" <<<"$err")" = 1 ] || fail "nobody says that $version does not know --probe-drafts: $err"
+  call 0 --print "$M" --users 4
+  if grep -qF -- "$lacks" <<<"$err"; then fail "a word about an option nobody named: $err"; fi
+done
+use 0.3.10
+call 0 --print "$M" --users 4 --pass-rule cost --probe-drafts
+options "radeon-8060s $kernels --users 4 --pass-rule cost --probe-drafts"
+if grep -qF -- "$lacks" <<<"$err"; then fail "0.3.10 is said not to know --probe-drafts: $err"; fi
+use 0.3.1
 call 2 --switches-off --print "$M" --probe-drafts
 grep -qF -- "--probe-drafts belongs to --pass-rule cost" <<<"$err" || fail "not the reason: $err"
 refused "--probe-drafts belongs to --pass-rule cost" "$M" --users 4 --probe-drafts --pass-rule count

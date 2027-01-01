@@ -43,6 +43,7 @@ Some of them round differently, so single words of an answer can differ from tho
     --pass-rule cost. compact_experts and direct_kv are settings of a device profile and in none of
     the files here: docs/device-profile.md.
   - What is new in 0.3.2 is off too, except prefill.even_rows with --accuracy close, see above.
+  - --probe-drafts, newer than 0.3.2, is on if you name it; it needs --pass-rule cost.
   - An option you name yourself wins.
 
 The server writes one answer at a time, and further requests wait. For more people add --users 2, 4
@@ -393,12 +394,9 @@ case "$version" in
     echo "note     --probe-widths is there from moe 0.3.1 on, and $version does not start with it" >&2
   ;;
 esac
-case "$version" in
-"moe 0.1."* | "moe 0.2."* | "moe 0.3.0" | "moe 0.3.1")
-  ! has --probe-drafts ||
-    echo "note     --probe-drafts is newer than moe 0.3.1, and $version may not start with it" >&2
-  ;;
-esac
+if has --probe-drafts && ! "$moe" serve --help 2>/dev/null | grep -e --probe-drafts >/dev/null; then
+  echo "note     ${version:-this version} does not have --probe-drafts and does not start with it" >&2
+fi
 EVEN=0
 if [ "$SWITCHES" = 1 ]; then
   # --accuracy close is refused with other kernels than those of the built-in profile. From 0.3.2 on one
