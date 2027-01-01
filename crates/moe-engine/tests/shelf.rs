@@ -719,6 +719,34 @@ fn a_key_that_was_never_written_is_made_again() {
     assert!(Shelf::open(config(&dir.0, Keep::Restarts)).is_err());
 }
 
+/// What the documentation says about a directory that is used with the other setting: whichever
+/// way, what was there is gone, and no key opens it later.
+#[test]
+fn the_other_setting_removes_what_was_there_either_way() {
+    for (before, after) in [(Keep::Restarts, Keep::Run), (Keep::Run, Keep::Restarts)] {
+        let dir = Dir::new(&format!("other-{before:?}"));
+        let key = dir.0.join("shelf.key");
+        let long = text(1, 200);
+        let mut s = Shelf::open(config(&dir.0, before)).unwrap();
+        put(&mut s, &long).unwrap();
+        drop(s);
+        assert!(!records(&dir.0).is_empty(), "{before:?} left nothing");
+        let old = fs::read(&key).ok();
+        assert_eq!(old.is_some(), before == Keep::Restarts);
+
+        let s = Shelf::open(config(&dir.0, after)).unwrap();
+        assert!(s.is_empty() && s.bytes() == 0 && s.best(&long, 200).is_none());
+        assert!(records(&dir.0).is_empty(), "{before:?} to {after:?}");
+        assert_eq!(key.exists(), after == Keep::Restarts);
+        drop(s);
+
+        // Going back does not bring it back.
+        let s = Shelf::open(config(&dir.0, before)).unwrap();
+        assert!(s.is_empty() && s.best(&long, 200).is_none());
+        assert!(old.is_none() || fs::read(&key).ok() != old);
+    }
+}
+
 /// In a container the server has the same number at every start.
 #[test]
 fn a_probe_left_behind_does_not_stop_the_next_start() {

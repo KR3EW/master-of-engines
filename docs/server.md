@@ -379,6 +379,9 @@ on with limits that fit the disk ([user guide](user-guide.md#long-conversations)
 | `--save-on-stop SECONDS` | `7` | With `--disk-keep restarts`: so long after the signal to stop conversations are still written. `0`: none. |
 | `--fetch-ahead on` | `off` | The conversation of the next request comes back while the others are still computed, see below. |
 
+- **One directory, now `run` and now `restarts`:** a start with the other setting removes the conversations that are there, in both
+  directions, and going back does not bring them back. `run` is the default, so a single start without `--disk-keep restarts` deletes
+  what was kept, with its key. The conversations are then read again from their text. For a trial take another `--disk-dir`.
 - **What is written:** the keys, values and recurrent states of the conversation, encrypted with
   AES-256-GCM. File names show nothing of the content; sizes and times can be seen. A file that
   was changed or damaged is noticed and not used.
