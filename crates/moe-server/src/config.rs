@@ -59,7 +59,8 @@ pub struct Config {
     /// write. Off: the field is accepted and ignored.
     pub priority: bool,
     /// Give the engine the numbered files of a request without their line numbers to copy from
-    /// ([`crate::GenerateRequest::copy_texts`]). It changes neither the prompt nor the answer.
+    /// ([`crate::GenerateRequest::copy_texts`]). It does not change the prompt, nor the answer of
+    /// an engine that computes every row with the same bits.
     pub copy_numbered: bool,
     /// Tell the engine that an answer with reasoning begins with the marker that opens it
     /// ([`crate::GenerateRequest::opening`]), so that the first visible text comes a pass sooner.

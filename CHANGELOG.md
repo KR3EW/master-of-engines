@@ -24,7 +24,18 @@
   by default, not measured on a device. `/v1/moe/stats` counts the tries under `draft_probes`. See
   [several users](docs/several-users.md#finding-out-whether-drafts-pay).
 
+- `--copy-numbered` and `--copy-blocks` go together: long passages of a file that was shown with line numbers are checked in blocks as
+  well. `moe serve` no longer refuses the two, and `scripts/serve.sh --copy-numbered` keeps the `--copy-blocks` it adds where the
+  installed version takes both. In replays without the model, answers that wrote a whole numbered file again took 42 % less modelled time
+  than with `--copy-numbered` alone; everyday work of agents hardly changed. Single tokens can differ from those with `--copy-blocks`
+  alone. `--copy-numbered` stays off by default and is not measured on a device. See
+  [expected speed](docs/expected-speed.md#--copy-numbered).
+- `--copy-numbered` also finds listings of the forms `12→text` and `12: text`.
+
 ### Fixed
+
+- `--copy-numbered` no longer takes a space from every line of an excerpt whose lines are all indented. Such an excerpt was hardly
+  copied before; the answers were right.
 
 Both known problems of 0.3.2 are repaired:
 

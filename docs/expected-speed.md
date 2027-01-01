@@ -45,7 +45,8 @@ range of measurements.
   was given, not code it made up, so your own can be slower or faster.
 - **Other accuracy modes, also calculated:** `plain`, which a server uses until the weights are packed, writes about 1 % faster. `near` is
   5 to 6 % slower than `plain` for one user and 3 to 4 % for eight.
-- **191 for editing a file needs `--copy-blocks`.** It does not go together with `--copy-numbered`.
+- **191 for editing a file needs `--copy-blocks`.** For a file shown with line numbers it needs `--copy-numbered` too; up to 0.3.2
+  the two do not go together.
 - **Four and eight users gain mostly because all of them begin to write sooner,** not because each one writes faster.
 
 ### Reading 8k tokens: three uncertain scenarios
@@ -121,8 +122,8 @@ number of rows. It is not a time.
 | only a patch | 36 | 13,640 → 12,610 | −4.2 % | 8 |
 | something else, unrelated to the file | 84 | 29,588 → 29,588 | 0.0 % | 0 |
 
-- **It is not a comparison with the usual start.** `scripts/serve.sh` turns `--copy-blocks` on and leaves it out when you ask for
-  `--copy-numbered`. Which of the two is faster for numbered files, we have not calculated.
+- **It is not a comparison with the usual start.** `scripts/serve.sh` turns `--copy-blocks` on. Up to 0.3.2 it leaves it out when you ask
+  for `--copy-numbered`; newer versions take both, see below.
 - **How well the draft head of the model guesses is assumed.** With two other assumptions the whole files
   cost 14.1 and 19.6 % less instead of 14.8.
 - **It can cost more:** up to 5.8 % for a whole file and 4.3 % for a patch under the main assumption.
@@ -130,6 +131,26 @@ number of rows. It is not a time.
 - The edits follow fixed rules and are not answers of the model. Passes are the sum of two random seeds.
 - JSON in the middle of other text is not recognized, and then nothing is gained. We do not expect a gain in everyday use, where few
   answers give back a whole numbered file.
+
+**Together with `--copy-blocks`** (newer than 0.3.2), replayed on January 1, 2027, without the model and without a GPU. 145 edits, 61 of
+them real changes from the history of this repository and 84 made by rule, each shown as two forms of a listing. The price of a block
+has never been measured on a device, so these are modelled times, not tokens per second:
+
+| The answer gives back | Cases | Modelled time with both, against `--copy-numbered` alone | against `--copy-blocks` alone |
+|---|---:|---:|---:|
+| the whole file as JSON | 290 | −42 % | −59 % |
+| the changed passages, old and new | 290 | −5 % | −16 % |
+| prose that quotes the file | 290 | −6 % | −17 % |
+| a unified diff | 290 | 0 % | −3 % |
+| prose that has nothing of the file | 290 | 0 % | 0 % |
+| a file that came without numbers | 145 | −43 % | 0 % |
+
+- **Most of it comes from files with few changes.** Of the 290 whole files 165 gain 8 % or more against the better of the two, and 37
+  take over 1 % longer. Where every few words change, blocks bring nothing.
+- **In recorded work of coding agents it hardly shows:** 0.4 % for 400 calls that write a file, 1 % for 400 patches, nothing for 300 other
+  calls. Other models wrote them, and they seldom give back a whole file they have read.
+- With a block priced a fifth higher, both together still take 37 % less time for whole files than `--copy-numbered` alone.
+- Blocks round differently, so this belongs to the column of switches that can change single tokens.
 
 ### `--first-token-first on`
 

@@ -37,6 +37,7 @@ if [ "\$1" = --version ]; then echo "moe $version"; else echo "CALLED \$*"; fi
 [ -z "\$SEEN" ] || echo "\${MOE_QUEUE_TIMEOUT_S-none}" >"\$SEEN"
 case "\$* $version" in "serve --help "0.[12].* | "serve --help 0.3."[01]) ;; "serve --help "*) echo "      --disk-keep-free <BYTES>" ;; esac
 case "\$* $version" in "serve --help "0.[12].* | "serve --help 0.3."[012]) ;; "serve --help "*) printf '      %s\n' "--ready-switches <READY_SWITCHES>" --probe-drafts ;; esac
+case "\$* \${BOTH-}" in "serve --help 1") printf '          %s\n' "are the same. Goes together with" "\\\`--copy-blocks\\\`: then more" ;; esac
 EOF
   chmod +x "$at/moe"
 done
@@ -370,7 +371,7 @@ for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2; do
 done
 passed "calls that contradict themselves are refused, also for a command and a service"
 
-# --copy-numbered and --copy-blocks do not go together, so the script leaves out the one it adds.
+# Up to 0.3.2 --copy-numbered and --copy-blocks do not go together, so the script leaves out the one it adds.
 for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2; do
   use "$version"
   all="$S/$(file_of "$version") $kernels"
@@ -392,6 +393,31 @@ for version in 0.2.5 0.2.6 0.3.0 0.3.1 0.3.2; do
   call 2 --switches-off --print "$M" --copy-numbered --copy-blocks
 done
 passed "--copy-numbered goes without --copy-blocks, and both by name are refused"
+
+# A program that takes both says so in its help, whatever its version. Then the script adds what it always adds.
+export BOTH=1
+use 0.3.2
+all="$S/$(file_of 0.3.2) $kernels"
+for more in "--copy-numbered" "--users 4 --copy-numbered"; do
+  # shellcheck disable=SC2086 # several words on purpose
+  call 0 --print "$M" $more
+  options "$all --pass-rule cost --join-prompts 8 --copy-blocks $more"
+done
+call 0 --unit "$M" --copy-numbered
+grep -q -- '^ExecStart=.* "--join-prompts" "8" "--copy-blocks" "--copy-numbered"$' <<<"$out" || fail "another service with both: $out"
+# Where it adds no blocks otherwise, it adds none here.
+call 0 --print "$M" --copy-numbered --copy-rows=4
+options "$all --pass-rule cost --join-prompts 8 --copy-numbered --copy-rows=4"
+call 0 --print "$M" --grow-context --copy-numbered
+options "$all --pass-rule cost --join-prompts 8 --grow-context --copy-numbered"
+call 0 --print "$M" --accuracy close --copy-numbered
+options "$S/radeon-8060s-close-0.3.2.json $kernels --pass-rule cost --join-prompts 8 --accuracy close --copy-numbered"
+call 0 --print "$M" --copy-numbered --copy-blocks
+options "$all --pass-rule cost --join-prompts 8 --copy-numbered --copy-blocks"
+call 0 --switches-off --print "$M" --copy-numbered --copy-blocks
+refused "--copy-blocks does not go with --grow-context" "$M" --copy-numbered --copy-blocks --users 4 --grow-context
+unset BOTH
+passed "a program that takes --copy-numbered and --copy-blocks together gets both"
 
 # The versions released so far do not know --copy-numbered. The script says so and changes nothing else.
 since="--copy-numbered is there from moe 0.3.0 on"

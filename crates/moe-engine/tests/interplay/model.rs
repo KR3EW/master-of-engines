@@ -496,6 +496,10 @@ impl Backend for Model {
         if rows.len() >= 32 {
             self.machine.blocks.fetch_add(1, Relaxed);
         }
+        // Written rows wider than the write path and no block: no backend has a way for that. The
+        // rows of a prompt ask for no logits, but the last.
+        let written = rows.iter().filter(|r| r.logits).count();
+        assert!(written <= 8 || written >= 32, "{written} rows");
         // The tokens of this pass up to a row.
         let mut path: Vec<Vec<u32>> = Vec::new();
         for r in rows {

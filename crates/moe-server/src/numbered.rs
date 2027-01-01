@@ -96,22 +96,28 @@ fn listings(text: &str, found: &mut Vec<String>) {
     take(&mut run, found);
 }
 
-/// Number, bar and the rest of a line of a listing: `12| text`, `12|text` or `12<tab>text`.
+/// What stands behind the number of a line.
+const BARS: [char; 4] = ['|', '\t', '\u{2192}', ':'];
+
+/// Number, bar and the rest of a line of a listing: `12| text`, `12|text`, `12: text`,
+/// `12<tab>text` or `12\u{2192}text`.
 fn numbered(line: &str) -> Option<(u32, char, &str)> {
     let line = line.trim_start_matches(' ');
-    let (number, body) = line.split_at(line.find(['|', '\t'])?);
-    if number.len() > 9 || !number.bytes().all(|b| b.is_ascii_digit()) {
+    let (number, body) = line.split_at(line.find(|c: char| !c.is_ascii_digit())?);
+    let bar = body.chars().next().filter(|c| BARS.contains(c))?;
+    if number.len() > 9 {
         return None;
     }
-    let bar = body.chars().next()?;
-    Some((number.parse().ok()?, bar, &body[1..]))
+    Some((number.parse().ok()?, bar, &body[bar.len_utf8()..]))
 }
 
-/// Ends a run of lines. A space behind the bar belongs to the listing if every line has it.
+/// Ends a run of lines. A space behind the bar belongs to the listing if every line has one more
+/// than an even number: of an excerpt every line can be indented, and hardly ever by one space.
 fn take(run: &mut Vec<&str>, found: &mut Vec<String>) {
     if run.len() >= MIN_LINES {
-        let empty = |line: &str| line.trim_end_matches(['\r', '\n']).is_empty();
-        let spaced = run.iter().all(|l| l.starts_with(' ') || empty(l));
+        let text = run.iter().filter(|l| !l.trim().is_empty());
+        let indented = text.map(|l| l.len() - l.trim_start_matches(' ').len());
+        let spaced = indented.min().is_none_or(|least| least % 2 == 1);
         let cut = |line: &&str| match line.strip_prefix(' ') {
             Some(rest) if spaced => rest.to_owned(),
             _ => (*line).to_owned(),
@@ -159,7 +165,7 @@ mod tests {
 
     #[test]
     fn numbers_go_and_everything_else_stays() {
-        for bar in ["| ", "|", "\t"] {
+        for bar in ["| ", "|", "\t", "\u{2192}", ": ", ":"] {
             for first in [1, 98, 99_997] {
                 assert_eq!(files(&user(&number(CODE, first, bar))), [CODE], "{bar:?}");
             }
@@ -168,6 +174,48 @@ mod tests {
         assert_eq!(files(&user(zeros)), ["a\r\n  b\r\n\r\nc"]);
         // Editors cut the space behind the bar of an empty line.
         assert_eq!(files(&user("1| a\n2|\n3|  b\n4| c")), ["a\n\n b\nc"]);
+    }
+
+    /// Every line of an excerpt can be indented: its indentation stays, whatever stands behind the
+    /// number, and what the listing adds goes.
+    #[test]
+    fn an_indented_excerpt_keeps_its_indentation() {
+        for excerpt in [
+            "    let a = 1;\n    if a > 0 {\n        drop(a);\n\n    }\n",
+            "  a\n    b\n  c\n  d\n",
+            "\ta();\n\t\tb();\n\n\tc();\n",
+        ] {
+            for bar in ["| ", "|", "\t", "\u{2192}", ": ", ":"] {
+                let listing = number(excerpt, 120, bar);
+                assert_eq!(files(&user(&listing)), [excerpt], "{bar:?}");
+            }
+        }
+    }
+
+    /// Blank lines of a listing, a line that was cut, and lines that were left out.
+    #[test]
+    fn what_a_tool_cut_or_left_out_ends_no_more_than_it_has_to() {
+        let blank = "1: a\r\n2:\r\n3: \r\n4:   b\r\n";
+        assert_eq!(files(&user(blank)), ["a\r\n\r\n\r\n  b\r\n"]);
+        let cut = "1\u{2192}a\n2\u{2192}bbbb... [truncated]\n3\u{2192}c\n4\u{2192}d\n";
+        assert_eq!(files(&user(cut)), ["a\nbbbb... [truncated]\nc\nd\n"]);
+        let gap = "1: a\n2: b\n3: c\n4: d\n...\n8: e\n9: f\n10: g\n11: h\n";
+        assert_eq!(files(&user(gap)), ["a\nb\nc\nd\n", "e\nf\ng\nh\n"]);
+    }
+
+    /// Of two versions of a file the newer one comes last: among equal places the last one wins.
+    #[test]
+    fn the_newest_version_of_a_file_comes_last() {
+        let [old, new] = ["a\nb\nc\nd\n", "a\nb\nx\nd\n"];
+        let show = |text: &str| Message::user(number(text, 1, "| "));
+        let of = |texts: &[&str]| {
+            files(&ChatRequest {
+                messages: texts.iter().map(|t| show(t)).collect(),
+                ..ChatRequest::default()
+            })
+        };
+        assert_eq!(of(&[old, new]), [old, new]);
+        assert_eq!(of(&[old, new, old]), [new, old], "it was changed back");
     }
 
     #[test]
@@ -198,6 +246,9 @@ mod tests {
             "1| a\n3| b\n5| c\n7| d\n9| e\n",
             "| 1 | a |\n| 2 | b |\n| 3 | c |\n| 4 | d |\n",
             "1| a\n2\tb\n3| c\n4\td\n",
+            "1| a\n2: b\n3\u{2192}c\n4| d\n",
+            "12:30 a\n12:31 b\n12:32 c\n12:33 d\n",
+            "1, a\n2, b\n3, c\n4, d\n",
             "9999999999| a\n10000000000| b\n10000000001| c\n10000000002| d\n",
             "{\"a\": [1, 2",
         ] {

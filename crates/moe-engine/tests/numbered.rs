@@ -144,6 +144,18 @@ struct There {
 
 /// A server for `users`, with the option or without. `pass`: how long a pass takes.
 async fn serve(answers: &Answers, on: bool, users: usize, pass: Duration) -> There {
+    serve_with(answers, on, users, pass, 0, None).await
+}
+
+/// The same with blocks of up to `blocks` rows, and somebody who hears of every pass.
+async fn serve_with(
+    answers: &Answers,
+    on: bool,
+    users: usize,
+    pass: Duration,
+    blocks: usize,
+    watch: Option<Watch>,
+) -> There {
     let read = Arc::default();
     // Given costs: how wide a chain is depends on them, and so does the number of passes.
     let clock = Arc::new(ManualClock::default());
@@ -156,13 +168,14 @@ async fn serve(answers: &Answers, on: bool, users: usize, pass: Duration) -> The
         committed: HashMap::new(),
         pass: Vec::new(),
         read: Arc::clone(&read),
-        watch: None,
+        watch,
     };
     let config = EngineConfig {
         model_id: "toy".into(),
         draft: Policy::FixedDepth(1),
         copy: CopyConfig {
             edits: true,
+            blocks,
             ..CopyConfig::up_to(8)
         },
         max_rows_per_pass: 8,
@@ -336,6 +349,74 @@ async fn numbered_files_are_written_with_fewer_passes() {
             );
             assert!(20 * on.passes < 17 * off.passes, "{what}");
             assert!(on.copied.text_accepted > 500, "{what}: {:?}", on.copied);
+        }
+    }
+}
+
+/// With copy blocks as well, long passages of the file are checked many rows at once: fewer passes
+/// than with either of the two, the same answer from a backend whose rows do not depend on the
+/// pass, and the same passes when the request comes again. Without a listing the option moves no
+/// block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn numbered_files_are_checked_in_blocks_too() {
+    let (plain, listing) = source("lamp", 160);
+    // A word here and there, and long passages as they were.
+    let new: String = (plain.split_inclusive('\n').enumerate())
+        .map(|(i, l)| match i % 40 {
+            39 => format!("// changed {i}\n"),
+            _ => l.to_owned(),
+        })
+        .collect();
+    let tools: Value = serde_json::from_str(TOOLS).unwrap();
+    let wrapped = json!({"content": listing, "total_lines": 160}).to_string();
+    for (shown, answer, numbers) in [
+        (format!("<file>\n{listing}</file> A"), call(&new), true),
+        (format!("{listing}A"), ToyCodec::text(&new), true),
+        (format!("{wrapped}\nA"), ToyCodec::text(&new), false),
+        (format!("{plain}A"), ToyCodec::text(&new), false),
+    ] {
+        let messages = json!([{"role": "user", "content": shown}]);
+        let answers = Answers::from([(b'A', answer.clone())]);
+        let mut seen = Vec::new();
+        for (on, blocks) in [
+            (false, 0),
+            (true, 0),
+            (false, 128),
+            (true, 128),
+            (true, 128),
+        ] {
+            let widths: Arc<Mutex<Vec<(u64, usize)>>> = Arc::default();
+            let heard = Arc::clone(&widths);
+            let watch: Watch = Box::new(move |rows, _| {
+                if rows[0].logits {
+                    let at = rows[0].row.position.into();
+                    heard.lock().unwrap().push((at, rows.len()));
+                }
+            });
+            let there = serve_with(&answers, on, 1, Duration::ZERO, blocks, Some(watch)).await;
+            let more = json!({"tools": tools, "temperature": 0});
+            let (said, usage) = there.ask(&messages, more).await;
+            assert_eq!(usage["completion_tokens"], answer.len() + 1);
+            let stats = there.stats().await;
+            let passes = widths.lock().unwrap().clone();
+            seen.push((said, passes, stats.copied.text_accepted));
+        }
+        assert!(seen.iter().all(|s| s.0 == seen[0].0), "the answer");
+        assert_eq!(seen[3], seen[4], "the same request again");
+        let wide = |i: usize| seen[i].1.iter().filter(|p| p.1 >= 32).count();
+        let passes = |i: usize| seen[i].1.len();
+        println!(
+            "{:?} passes, {:?} blocks",
+            [0, 1, 2, 3].map(passes),
+            [0, 1, 2, 3].map(wide)
+        );
+        assert_eq!((wide(0), wide(1)), (0, 0));
+        if numbers {
+            assert!(wide(3) > 5 && wide(3) > wide(2), "{} {}", wide(3), wide(2));
+            assert!(2 * passes(3) < passes(1).min(passes(2)));
+            assert!(seen[3].2 > 1000, "{} from the file", seen[3].2);
+        } else {
+            assert_eq!((&seen[0].1, &seen[2].1), (&seen[1].1, &seen[3].1));
         }
     }
 }

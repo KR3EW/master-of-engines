@@ -50,7 +50,7 @@ const FOUND: [u64; 12] = [
 const WIDER_RUNS: u64 = 120;
 const WIDER_FOUND: [u64; 1] = [603915];
 /// So many counters at the end of [`used`] are of the wider scenes alone.
-const WIDER_USED: usize = 5;
+const WIDER_USED: usize = 7;
 /// How long a request may wait without an event, on the clock of the stage. All others together
 /// are done sooner.
 const PATIENCE: Duration = Duration::from_secs(600);
@@ -180,6 +180,9 @@ struct Scene {
     /// The disk has less free than it has to keep.
     keep_free: bool,
     rule: PassRule,
+    /// Some requests bring texts to copy from beside the prompt: their answer with a few other
+    /// tokens, and texts that have nothing to do with it.
+    texts: bool,
 }
 
 impl Scene {
@@ -245,6 +248,7 @@ impl Scene {
             park: 0,
             keep_free: false,
             rule: PassRule::Limits,
+            texts: false,
         };
         if wider {
             scene.widen(seed);
@@ -285,6 +289,8 @@ impl Scene {
             self.room *= 8;
             self.clients = self.clients.max(self.users + 3);
         }
+        // Drawn last: everything above is what it was before there were texts.
+        self.texts = q.one_in(2);
     }
 
     /// Tokens there is room for whatever other programs take.
@@ -366,6 +372,7 @@ impl Scene {
                     max_rows: 4,
                     wide_rows: 8,
                     blocks: self.copy_blocks,
+                    edits: self.texts,
                     ..CopyConfig::default()
                 }
             } else {
@@ -898,11 +905,48 @@ impl Play {
                 .then(|| hash_mask(drawn, drawn >> 9 & 1 == 1));
             let masked = u64::from(mask.is_some());
             self.machine.masked.fetch_add(masked, Relaxed);
+            let drawn = mix(self.seed ^ 0x7E47, self.requests);
+            let copy_texts = match self.scene.echo && self.scene.texts && drawn % 3 > 0 {
+                true => {
+                    let how = (&sampler, seed.unwrap_or(5));
+                    let ends = self.scene.masks;
+                    let mut like = by_hand(
+                        &c.prompt,
+                        max as usize,
+                        how,
+                        (self.scene.echo, ends),
+                        mask.as_ref(),
+                    );
+                    // An older version in front of it, and something else behind it.
+                    let mut old = like.clone();
+                    for (text, every) in [(&mut old, 40), (&mut like, 300)] {
+                        for (i, t) in text.iter_mut().enumerate() {
+                            if mix(drawn ^ every, i as u64).is_multiple_of(every) {
+                                *t = (*t + 1) % VOCAB as u32;
+                            }
+                        }
+                    }
+                    // And one where the same words are longer every time, which an edit makes short.
+                    let word = (drawn % 97) as u32;
+                    let more = |t: &u32| vec![*t; if t % 97 == word { 9 } else { 1 }];
+                    let long = like.iter().flat_map(more).collect();
+                    match drawn.is_multiple_of(2) {
+                        true => vec![old, like, self::text(drawn, 200)],
+                        false => vec![self::text(drawn, 200), long],
+                    }
+                }
+                false => Vec::new(),
+            };
+            let what = format!(
+                "{what}, mask {}, {} texts",
+                mask.is_some(),
+                copy_texts.len()
+            );
             let request = Request {
                 mask: mask.clone(),
+                copy_texts,
                 ..request
             };
-            let what = format!("{what}, mask {}", mask.is_some());
             match engine.generate(request) {
                 Ok(answer) => {
                     c.open = Some(Open {
@@ -1066,6 +1110,11 @@ fn used(t: &moe_engine::EngineStats, machine: &Machine) -> Used {
         ("copied rows right", t.copied.accepted),
         ("put in host memory", machine.parked.load(Relaxed)),
         ("back from host memory", machine.unparked.load(Relaxed)),
+        ("copied from a text right", t.copied.text_accepted),
+        (
+            "copied from a text wrong",
+            t.copied.text_rows - t.copied.text_accepted,
+        ),
     ]
 }
 

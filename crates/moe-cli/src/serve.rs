@@ -405,12 +405,13 @@ pub struct Args {
     #[arg(long, default_value = "off", value_parser = ["off", "asked", "auto"])]
     priority: String,
     /// Copy files with line numbers also without them: where a message of the user or the result
-    /// of a tool has at least four lines `12| text`, `12|text` or `12<tab>text` that count up,
-    /// an answer that writes the file again finds it as plain text and within JSON. A message that
-    /// is JSON as a whole is looked through, JSON in the middle of other text is not. The answers
-    /// are the same as without the switch and with otherwise the same settings. Needs copied rows
-    /// and drafts (not `--draft off`), and is refused with `--copy-blocks`, also where `--tuned` or
-    /// a profile switches them on: blocks can change tokens.
+    /// of a tool has at least four lines `12| text`, `12|text`, `12: text`, `12<tab>text` or
+    /// `12→text` that count up, an answer that writes the file again finds it as plain text and
+    /// within JSON. A message that is JSON as a whole is looked through, JSON in the middle of other
+    /// text is not. Without `--copy-blocks` the answers are the same as without the switch and with
+    /// otherwise the same settings. Goes together with `--copy-blocks`: then long passages of such a
+    /// file are checked in blocks too, and since blocks round differently, single tokens can differ
+    /// from those with `--copy-blocks` alone. Needs copied rows and drafts (not `--draft off`).
     #[arg(long)]
     copy_numbered: bool,
     /// `on`: a chat model opens its reasoning with a marker nobody sees. Expect it, and check it in
@@ -614,8 +615,8 @@ fn draft_policy(
     })
 }
 
-/// `--copy-numbered`, which is of use only where chains are copied at all, and keeps the tokens
-/// only without blocks: with more to copy from, more of an answer would be rounded their way.
+/// `--copy-numbered`, which is of use only where chains are copied at all. It goes with blocks: with
+/// more to copy from, more of an answer is rounded their way, which whoever asks for them accepts.
 fn copies_numbered(
     args: &Args,
     backend: &model::BackendArgs,
@@ -626,18 +627,6 @@ fn copies_numbered(
     }
     if model::copy_rows(backend) == 0 {
         return Err("--copy-numbered needs --copy-rows or --device-profile".into());
-    }
-    if model::copy_blocks(backend) {
-        let instead = if backend.copy_blocks {
-            "leave out --copy-blocks"
-        } else if backend.tuned.is_some() {
-            "--tuned switched them on, leave it out"
-        } else {
-            "the device profile has them on, set \"copy_blocks\" to false there"
-        };
-        return Err(format!(
-            "--copy-numbered does not go with --copy-blocks, which can change tokens: {instead}"
-        ));
     }
     if draft_policy(args, backend, variable)? == moe_engine::Policy::Off {
         return Err(
@@ -1547,11 +1536,18 @@ mod tests {
             .args
     }
 
-    /// Blocks round differently, whoever switched them on.
+    /// Blocks check what is copied without the numbers as well, whoever switched them on.
     #[test]
-    fn numbered_files_do_not_go_with_blocks() {
-        let e = run(&numbered_start(&["--copy-rows", "8", "--copy-blocks"])).unwrap_err();
-        assert!(e.contains("leave out --copy-blocks"), "{e}");
+    fn numbered_files_go_with_blocks() {
+        let both = |args: &Args| {
+            assert!(model::copy_blocks(&args.backend));
+            copies_numbered(args, &args.backend, None)
+        };
+        let named = numbered_start(&["--copy-rows", "8", "--copy-blocks"]);
+        assert_eq!(both(&named), Ok(true));
+        // The start goes on to the model, which is not there.
+        let e = run(&named).unwrap_err();
+        assert!(e.contains("/nonexistent/model"), "{e}");
 
         // What `--tuned` puts there, with and without the switch among the measured ones.
         let tuned = |switches: &[&'static str], more: &[&str]| {
@@ -1562,31 +1558,30 @@ mod tests {
             args.backend.tuned = Some(profile.to_string());
             args
         };
-        let e = run(&tuned(&["copy_blocks"], &[])).unwrap_err();
-        assert!(e.contains("--copy-blocks") && e.contains("--tuned"), "{e}");
-        let mut other = tuned(&["join"], &[]);
-        other.backend.resolve_profile().unwrap();
-        assert_eq!(copies_numbered(&other, &other.backend, None), Ok(true));
-
-        // A profile of one's own.
-        let mut profile = crate::profile::preset().unwrap();
-        profile["copy_blocks"] = true.into();
-        let file = std::env::temp_dir().join(format!("moe-numbered-{}.json", std::process::id()));
-        std::fs::write(&file, profile.to_string()).unwrap();
-        let said = run(&numbered_start(&[
-            "--device-profile",
-            file.to_str().unwrap(),
-        ]));
-        std::fs::remove_file(&file).unwrap();
-        let e = said.unwrap_err();
-        assert!(
-            e.contains("\"copy_blocks\"") && !e.contains("--tuned"),
-            "{e}"
-        );
+        let mut with = tuned(&["copy_blocks"], &[]);
+        with.backend.resolve_profile().unwrap();
+        assert_eq!(both(&with), Ok(true));
+        let mut without = tuned(&["join"], &[]);
+        without.backend.resolve_profile().unwrap();
+        assert!(!model::copy_blocks(&without.backend));
+        assert_eq!(copies_numbered(&without, &without.backend, None), Ok(true));
 
         // Without copied rows there are no blocks either, and nothing to copy.
         let e = run(&tuned(&["copy_blocks"], &["--copy-rows", "0"])).unwrap_err();
         assert!(e.contains("needs --copy-rows"), "{e}");
+    }
+
+    /// `scripts/serve.sh` asks the help whether this version takes both.
+    #[test]
+    fn the_help_says_that_numbered_files_go_with_blocks() {
+        use clap::CommandFactory;
+        let help = Line::command().render_long_help().to_string();
+        let words: Vec<&str> = help.split_whitespace().collect();
+        assert!(
+            words
+                .join(" ")
+                .contains("Goes together with `--copy-blocks`")
+        );
     }
 
     /// Without drafts no chain is copied. What counts is what the start would use.

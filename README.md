@@ -181,7 +181,7 @@ Parentheses show estimated ranges. “Out of the box” means `moe serve` with t
 | Writing in a conversation of 533,000 tokens | 47 | 50 to 54 | not calculated |
 
 The script and container enable most switches, including ones that can change the answer. The estimate of 191 for file edits
-requires `--copy-blocks`, which cannot be used with `--copy-numbered`. Do not add gains across switches.
+requires `--copy-blocks`, which up to 0.3.2 cannot be used with `--copy-numbered`. Do not add gains across switches.
 
 **Reading 8k tokens, one user, tokens per second.** These are three scenarios. Reading can also get slower. The last row assumes
 independent savings at their upper estimates. None of our three checks against older runs fully confirmed this method.

@@ -36,8 +36,9 @@ Some of them round differently, so single words of an answer can differ from tho
     prefill.even_rows, from scripts/radeon-8060s-close-0.3.2.json. They change no token.
   - With --grow-context all but --copy-blocks are on. It rounds differently; for one user you can
     add it yourself.
-  - With --copy-numbered, --copy-blocks stays off, and naming both is refused. moe has
-    --copy-numbered from 0.3.0 on; 0.2.5 and 0.2.6 do not start with it.
+  - With --copy-numbered, --copy-blocks stays on where moe takes both, which it says in
+    "moe serve --help". Up to 0.3.2 it does not: there --copy-blocks stays off, and naming both is
+    refused. moe has --copy-numbered from 0.3.0 on; 0.2.5 and 0.2.6 do not start with it.
   - --copy-numbered and --first-token-first, both new in 0.3.0, are on only if you name them.
   - All three switches that are new in 0.3.1 are off. --probe-widths is on if you name it; it needs
     --pass-rule cost. compact_experts and direct_kv are settings of a device profile and in none of
@@ -352,7 +353,12 @@ fi
 if has --grow-context && has --copy-blocks && has --users && ! is --users=1 && ! is --copy-rows=0; then
   wrong_call "--copy-blocks does not go with --grow-context for several users"
 fi
-if has --copy-numbered && has --copy-blocks; then
+# Only newer versions take --copy-numbered beside --copy-blocks. Which, the version says itself.
+numbered_and_blocks() {
+  # shellcheck disable=SC2016 # backquotes as the help has them
+  "$moe" serve --help 2>/dev/null | tr -s ' \n' ' ' | grep -F 'Goes together with `--copy-blocks`' >/dev/null
+}
+if has --copy-numbered && has --copy-blocks && ! numbered_and_blocks; then
   wrong_call "--copy-numbered does not go with --copy-blocks"
 fi
 # Without a rule in the call it is cost from below. With --switches-off it is not, and with --tuned
@@ -415,8 +421,9 @@ if [ "$SWITCHES" = 1 ]; then
   has --join-prompts || more+=(--join-prompts 8)
   # The two above change no token. This one does, so it is not added where it was not on before:
   # with --grow-context (with several users moe refuses it there) and --accuracy close.
-  # Nor beside --copy-numbered, which it does not go with.
-  [ "$CLOSE" = 1 ] || has --grow-context || has --copy-blocks || has --copy-rows || has --copy-numbered || more+=(--copy-blocks)
+  # Nor beside --copy-numbered where the version does not take both.
+  [ "$CLOSE" = 1 ] || has --grow-context || has --copy-blocks || has --copy-rows ||
+    { has --copy-numbered && ! numbered_and_blocks; } || more+=(--copy-blocks)
 fi
 
 # Off is off: also what a newer version puts into its profile by itself.

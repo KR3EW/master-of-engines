@@ -1141,6 +1141,8 @@ mod tests {
                     while at < output.len() {
                         s.plan(&cfg, 999, 1.2);
                         seen += usize::from(s.block > 0);
+                        // What is too short for a block takes the write path, which has eight rows.
+                        assert!(s.block > 0 || s.chain.len() < 8, "{} tokens", s.chain.len());
                         // Where the tokens of the run count the source, no chain is left out.
                         let near = (2..BLOCKS[0]).contains(&(output.len() - at));
                         assert!(

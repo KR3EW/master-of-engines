@@ -78,9 +78,11 @@ proposals were wrong than right. The profile has it on.
 
 `--copy-numbered` of `moe serve` is for clients that show the model files with line numbers. An
 answer that writes such a file again leaves the numbers out, so every line used to end the copy.
-With the switch, at least four lines that count up (`12| text`, `12|text` or `12<tab>text`) in a
-message of the user or the result of a tool can be copied without their numbers, as plain text and
-as a string in the arguments of a tool call. Listings within JSON are found where the text is JSON
+With the switch, at least four lines that count up (`12| text`, `12|text`, `12: text`, `12<tab>text`
+or `12→text`) in a message of the user or the result of a tool can be copied without their numbers,
+as plain text and as a string in the arguments of a tool call. Up to 0.3.2 only the forms with a bar
+and a tab are found. Where a file is there in several versions, the newest one is copied. Line ends
+stay as they were shown: where the file came with CRLF and the answer writes LF, less is gained. Listings within JSON are found where the text is JSON
 as a whole, as many tools answer. JSON in the middle of other text, or with text before or behind
 it, is not taken apart. System messages, earlier answers and pictures are left alone.
 
@@ -90,12 +92,19 @@ index has room for 131,072 extra tokens, counting both forms of the files and a 
 It works back from the newest file and stops at the first form that does not fit. A large file can
 therefore leave older files out of the index. None of these limits shortens the prompt.
 
-The prompt stays as it was sent, and every token is verified as before: the output is the same as
-without the switch, with otherwise the same settings (weights, profile, switches) and without
-`--copy-blocks`. With more to copy from, more of an answer would go through blocks, and they can
-change tokens. So the server refuses the two together before it loads the model, also where
-`--tuned` or a profile switches the blocks on. It refuses as well where drafts are off
-(`--draft off`, or `MOE_DRAFT=off` without a profile), because nothing is copied then.
+The prompt stays as it was sent, and every token is verified as before. **Without `--copy-blocks`**
+the output is the same as without the switch, with otherwise the same settings (weights, profile,
+switches).
+
+**With `--copy-blocks`** long passages of such a file are checked in blocks as well. Blocks round
+differently, and now more of an answer goes through them, so single tokens can differ from those with
+`--copy-blocks` alone, as they can differ between that and no blocks. The accuracy of a block is the
+same either way. For a conversation that writes alone and undisturbed, the same request still has its
+blocks in the same places. In a replay without the model, answers that wrote a whole numbered file
+again took far less time with both than with either of the two, and those with nothing to copy took
+the same passes ([expected speed](expected-speed.md#--copy-numbered)). Versions up to 0.3.2 refuse the
+two together. The server refuses the switch where drafts are off (`--draft off`, or `MOE_DRAFT=off`
+without a profile), because nothing is copied then.
 
 The switch helps where whole files are written again, which is rare in most sessions, and has not
 been measured on a device; it is off by default. `text_rows` and `accepted_text_rows` under
