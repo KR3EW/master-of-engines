@@ -1,0 +1,137 @@
+# What a cache hint on the loads of the weights becomes in machine code, with two states of the
+# driver side by side.
+#
+# Built like kernel-code.yml: RADV compiles for a graphics chip that is not there, and nothing
+# runs. Both drivers are Mesa 26.3.2; the second has one change of Mesa's branch main in it,
+# which sets the bit for the memory-side cache as well. The result says which bits are set, not
+# whether anything gets faster.
+#
+# It runs on its own branch only, when this comparison itself changes.
+name: kernel-hint
+
+on:
+  push:
+    branches:
+      - pre/isa-probe
+    paths:
+      - .github/workflows/kernel-hint.yml
+      - .github/kernel-code/hint/**
+
+permissions: {}
+
+concurrency:
+  group: kernel-hint
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  MESA: "26.3.2"
+  MESA_SHA256: a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
+
+jobs:
+  translate:
+    name: machine code (${{ matrix.driver }})
+    runs-on: ubuntu-latest
+    # The same image for both: they differ in the driver alone, not in its libraries.
+    container: registry.fedoraproject.org/fedora:44@sha256:b8670ec4ae7a81d1494fc7e40e1aa8a4fc6b26646441ec48a162857456b90d86
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - driver: plain
+            change: ""
+          - driver: memory-side
+            change: mesa-memory-side-cache.patch
+    permissions:
+      contents: read
+    env:
+      CHANGE: ${{ matrix.change }}
+    steps:
+      - name: Install the tools
+        run: |
+          dnf -y -q install --setopt=install_weak_deps=False \
+            git-core gcc gcc-c++ tar xz patch meson ninja-build bison flex glslang \
+            python3-mako python3-packaging python3-pyyaml python3-ply llvm-devel \
+            vulkan-headers vulkan-loader-devel spirv-tools-devel \
+            libdrm-devel elfutils-libelf-devel expat-devel zlib-devel libzstd-devel systemd-devel
+          rpm -q gcc llvm-libs libdrm vulkan-loader meson
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore the driver
+        id: driver
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/mesa
+          key: mesa-hint-${{ matrix.driver }}-${{ env.MESA }}-${{ hashFiles('.github/kernel-code/mesa-strix-halo.patch', '.github/kernel-code/hint/*.patch') }}
+
+      - name: Build RADV and the device that does nothing
+        if: steps.driver.outputs.cache-hit != 'true'
+        run: |
+          here="$PWD/.github/kernel-code"
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -sSfLO --retry 3 "https://archive.mesa3d.org/mesa-$MESA.tar.xz"
+          echo "$MESA_SHA256  mesa-$MESA.tar.xz" | sha256sum --check
+          tar -xf "mesa-$MESA.tar.xz"
+          cd "mesa-$MESA"
+          patch -p1 < "$here/mesa-strix-halo.patch"
+          if [ -n "$CHANGE" ]; then patch -p1 --fuzz=0 < "$here/hint/$CHANGE"; fi
+          meson setup build --prefix=/opt/mesa --libdir=lib --buildtype=release \
+            -Dvulkan-drivers=amd -Dgallium-drivers= -Dtools=drm-shim -Dplatforms= \
+            -Dllvm=enabled -Dshared-llvm=enabled -Dopengl=false -Dglx=disabled -Degl=disabled \
+            -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled -Dvideo-codecs= -Dvalgrind=disabled
+          ninja -C build install > build.log 2>&1 || { tail -n 80 build.log; exit 1; }
+          find /opt/mesa -name '*.so' -o -name '*icd*.json'
+
+      - name: Translate the modules
+        run: |
+          cc -std=gnu11 -O1 -Wall -Wextra -o "$RUNNER_TEMP/kernel_code" .github/kernel-code/kernel_code.c -lvulkan
+          mkdir "$RUNNER_TEMP/kernels"
+          tar -xJf .github/kernel-code/kernels.tar.xz -C "$RUNNER_TEMP/kernels" --strip-components=1 --no-same-owner
+          cd "$RUNNER_TEMP"
+          shim="$(find /opt/mesa -name 'libamdgpu_noop_drm_shim.so')"
+          icd="$(find /opt/mesa -name 'radeon_icd*.json')"
+          export AMDGPU_GPU_ID=strix_halo VK_DRIVER_FILES="$icd" MESA_SHADER_CACHE_DISABLE=true SHIM="$shim"
+          want="$(find kernels -name '*.spv' | wc -l)"
+          missing=0
+          for size in 32 64; do
+            out="result/$size"
+            mkdir -p "$out"
+            # A process per module: the driver may stop at one it cannot take.
+            find "$PWD/kernels" -name '*.spv' | sort | xargs -P "$(nproc)" -I '{}' \
+              bash -c 'n="$(basename "$1")"; echo "$1 $2" | LD_PRELOAD="$SHIM" ./kernel_code "$3" > "$3/$n.json" 2> "$3/$n.err" || { echo "$n: status $?" >> "$3/$n.err"; rm -f "$3/$n.json"; }' _ '{}' "$size" "$out"
+            find "$out" -name '*.json' -print0 | sort -z | xargs -0 -r cat > "$out/statistics.jsonl"
+            find "$out" -name '*.err' -print0 | xargs -0 -r cat | sort | uniq -c | sort -rn > "$out/messages.txt"
+            find "$out" \( -name '*.json' -o -name '*.err' \) -delete
+            head -n 12 "$out/messages.txt"
+            have="$(wc -l < "$out/statistics.jsonl")"
+            echo "$size: $have of $want modules"
+            [ "$have" -eq "$want" ] || missing=1
+          done
+          grep -q 'device .*STRIX_HALO.*Mesa 26.3.2' result/64/messages.txt
+          for bit in slc dlc; do
+            echo "loads with $bit: $(cat result/64/*.asm | grep -cE "buffer_load.* $bit( |\$)" || true)"
+          done
+          exit "$missing"
+
+      - name: Pack
+        if: ${{ !cancelled() }}
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p result
+          tar -cJf "$GITHUB_WORKSPACE/result.tar.xz" result
+
+      - name: Keep the result
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hint-${{ matrix.driver }}
+          path: result.tar.xz
+          retention-days: 14
