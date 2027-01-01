@@ -90,6 +90,11 @@ case "$1" in
 --version) echo "moe $(cat "$W/version")"; exit ;;
 prepare) exit 0 ;;
 esac
+if [ "$*" = "serve --help" ]; then
+  # Options serve.sh asks for. Newer versions have more of them.
+  [ "$(cat "$W/version")" != 0.9.0 ] || echo "      --ready-switches <READY_SWITCHES>"
+  exit
+fi
 echo "$*" >>"$W/calls"
 env | grep '^MOE_' >>"$W/variables"
 mode="$(cat "$W/behave")"
@@ -324,6 +329,7 @@ echo 0.9.0 >"$W/version"
 call 0 --yes "$M"
 starts 1
 says "no switches for moe 0.9.0"
+holds '[s["name"] for s in d["starts"]] == ["defaults"] and "--ready-switches off" in d["starts"][0]["options"]'
 passed "--only, --plain, --anyway and --out do what they say, and a version without switches has one start"
 
 # The limit for the temperature.

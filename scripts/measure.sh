@@ -166,11 +166,11 @@ describe() {
   if [[ "$line" =~ /(radeon-8060s-all[-0-9.]*\.json)\ --kernel-cache\  ]]; then PROFILE="${BASH_REMATCH[1]}"; fi
   [[ "$OPTIONS" =~ ^[a-z0-9\ .=-]+$ ]] || die "the options of serve.sh are not understood"
 }
-describe defaults
-defaults="$PROFILE $OPTIONS"
 describe switches
 STARTS="defaults switches"
-if [ "$defaults" = "$PROFILE $OPTIONS" ]; then
+# The switches are in a file for each version. The options alone do not tell: --switches-off can name
+# one that is off anyway.
+if [ "$PROFILE" = radeon-8060s ]; then
   [ "$ONLY" != switches ] || die "scripts/serve.sh has no switches for moe $version"
   say "note     scripts/serve.sh has no switches for moe $version, so there is only one start"
   STARTS=defaults
