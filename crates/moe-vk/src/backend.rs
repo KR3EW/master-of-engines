@@ -243,7 +243,9 @@ pub struct VkOptions {
     /// the shared expert and the expert kernels of a MoE sublayer; the
     /// head's kernels). For measurements: the keys of the coarse parts then
     /// hold only what no finer key took. A model with more kinds of stages
-    /// per program than the timestamp queries of a program is refused.
+    /// per program than the timestamp queries of a program is refused. A chain of
+    /// draft steps gets one at every barrier, keyed `draft_step/<number> step <k>: <kernels>`
+    /// (step 0: what the pass before left to copy, and what runs beside it).
     pub gpu_timestamps_fine: bool,
     /// With [`VkOptions::gpu_timestamps`]: write the GPU seconds per part,
     /// summed since the start, and the passes per row stage into this JSON
