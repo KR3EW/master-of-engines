@@ -1032,3 +1032,196 @@ fn what_is_left_of_an_interrupted_conversation_is_not_written_again() {
     assert_eq!(put(&mut s, &long).unwrap(), 2);
     assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100);
 }
+
+/// Written again, but the disk takes nothing more today. What could not be read is then
+/// all there is of the conversation, and the next start could read it.
+#[cfg(unix)]
+#[test]
+fn what_could_not_be_read_survives_a_refused_write() {
+    for how in ["day", "free"] {
+        let dir = Dir::new(&format!("refused-{how}"));
+        let long = text(1, 100);
+        let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+        put(&mut s, &long).unwrap();
+        let head = Unreadable::new(&head_of(&s, &dir.0, &long));
+        drop(s);
+        let mut limits = config(&dir.0, Keep::Restarts);
+        match how {
+            "day" => limits.max_bytes_per_day = 1,
+            _ => limits.keep_free = u64::MAX / 2,
+        }
+        let mut s = Shelf::open(limits).unwrap();
+        assert_eq!(s.unread(), 1);
+        assert!(put(&mut s, &long).is_err(), "{how}: it was written");
+        println!(
+            "{how}: after the refused write unread {} head there {}",
+            s.unread(),
+            head.there()
+        );
+        drop(s);
+        assert!(
+            head.there(),
+            "{how}: thrown away for a write that did not happen"
+        );
+        head.readable_again();
+        let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+        assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100);
+    }
+}
+
+/// Nobody with another key sees it, counts it or removes it.
+#[cfg(unix)]
+#[test]
+fn what_could_not_be_read_belongs_to_its_owner() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = Dir::new("owner");
+    let long = text(1, 100);
+    let store = |s: &mut Shelf, owner: Option<u64>| {
+        let point = s.point_of(owner, &long);
+        for (i, name) in point.pages.iter().enumerate() {
+            s.put_page(name, &rows(&long, i)).unwrap();
+        }
+        s.put_point(&point, &state(&long)).unwrap();
+    };
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    store(&mut s, Some(1));
+    drop(s);
+    let heads: Vec<_> = records(&dir.0)
+        .into_iter()
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("h-"))
+        .collect();
+    assert_eq!(heads.len(), 1);
+    let mode = |m| fs::set_permissions(&heads[0], fs::Permissions::from_mode(m)).unwrap();
+    // A real refusal of the system, not a link.
+    mode(0o000);
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    assert_eq!((s.len(), s.unread()), (0, 1));
+    for owner in [None, Some(1), Some(2)] {
+        assert!(s.best_of(owner, &long, 100).is_none());
+    }
+    for owner in [None, Some(2)] {
+        store(&mut s, owner);
+        assert_eq!(s.unread(), 1, "{owner:?} took it away");
+        assert_eq!(s.best_of(owner, &long, 100).map(|p| p.len), Some(100));
+    }
+    assert!(s.best_of(Some(1), &long, 100).is_none());
+    drop(s);
+    mode(0o600);
+    let s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    assert_eq!((s.len(), s.unread()), (3, 0));
+    for owner in [None, Some(1), Some(2)] {
+        assert_eq!(s.best_of(owner, &long, 100).map(|p| p.len), Some(100));
+    }
+    assert!(s.best_of(Some(3), &long, 100).is_none());
+}
+
+/// Nothing can be read for good, and others write: in the end all of it is free again.
+#[cfg(unix)]
+#[test]
+fn what_can_never_be_read_makes_room_in_the_end() {
+    let dir = Dir::new("freed");
+    let mut limits = config(&dir.0, Keep::Restarts);
+    let mut s = Shelf::open(limits.clone()).unwrap();
+    let old: Vec<_> = (1..7).map(|i| text(i, 100)).collect();
+    old.iter().for_each(|t| _ = put(&mut s, t).unwrap());
+    let all = s.bytes();
+    let heads: Vec<_> = old
+        .iter()
+        .map(|t| Unreadable::new(&head_of(&s, &dir.0, t)))
+        .collect();
+    drop(s);
+    limits.max_bytes = all;
+    let mut s = Shelf::open(limits.clone()).unwrap();
+    assert_eq!(s.unread(), 6);
+    for i in 20..32 {
+        put(&mut s, &text(i, 100)).unwrap();
+        assert_eq!(s.bytes(), bytes_on_disk(&dir.0));
+        assert!(s.bytes() <= all);
+        assert_eq!(take(&mut s, &text(i, 100)).unwrap().unwrap(), 100);
+    }
+    assert_eq!((s.unread(), s.len()), (0, 6));
+    assert!(heads.iter().all(|h| !h.there()));
+    let mut s2 = {
+        drop(s);
+        Shelf::open(limits).unwrap()
+    };
+    assert_eq!((s2.len(), s2.unread()), (6, 0));
+    assert_eq!(take(&mut s2, &text(31, 100)).unwrap().unwrap(), 100);
+}
+
+/// The process ends at once in the middle of writing, as a safety stop does now.
+#[cfg(unix)]
+#[test]
+fn an_end_at_once_while_writing_loses_nothing_whole() {
+    const DIR: &str = "MOE_TEST_SHELF_END_DIR";
+    if let Some(dir) = std::env::var_os(DIR) {
+        let n: u64 = std::env::var("MOE_TEST_SHELF_END_US")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut s = Shelf::open(config(Path::new(&dir), Keep::Restarts)).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_micros(n));
+            // SAFETY: takes a number and does not return.
+            unsafe { libc::_exit(3) }
+        });
+        for i in s.len() as u64..u64::MAX {
+            put(&mut s, &text(i, 400)).unwrap();
+            // What was whole before the end has to be there after it.
+            fs::write(Path::new(&dir).join("whole"), i.to_string()).unwrap();
+        }
+    }
+    let dir = Dir::new("exit");
+    fs::create_dir(&dir.0).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let (mut cut, mut before) = (0, 0);
+    for round in 0..60u64 {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "an_end_at_once_while_writing_loses_nothing_whole",
+            ])
+            .env(DIR, &dir.0)
+            .env(
+                "MOE_TEST_SHELF_END_US",
+                (3000 + round * 137 % 5000).to_string(),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let names = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|f| f.unwrap().file_name());
+        cut += names
+            .filter(|n| n.to_string_lossy().ends_with(".tmp"))
+            .count();
+        let whole = fs::read_to_string(dir.0.join("whole"))
+            .ok()
+            .and_then(|t| t.parse().ok());
+        let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+        assert_eq!((s.unread(), s.bytes()), (0, bytes_on_disk(&dir.0)));
+        assert!(s.written_today() >= before && s.written_today() + 2 * 400 * 8 >= s.bytes());
+        before = s.written_today();
+        let Some(whole) = whole else { continue };
+        let whole: u64 = whole;
+        for i in 0..=whole {
+            assert_eq!(
+                take(&mut s, &text(i, 400)).unwrap().unwrap(),
+                400,
+                "{round} {i}"
+            );
+        }
+    }
+    let s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    println!(
+        "60 ends at once: {} conversations whole, {cut} files cut short",
+        s.len()
+    );
+    assert!(s.len() > 20);
+}

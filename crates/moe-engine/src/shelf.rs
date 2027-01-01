@@ -973,7 +973,8 @@ impl Shelf {
             }
             // The same name without the mark.
             Some(_) => self.remove_state(&point.name),
-            None => self.remove_unread(&point.name),
+            // One that could not be read stays until this one is there.
+            None => {}
         }
         if !point.pages.iter().all(|p| self.pages.contains_key(p)) {
             return Err(ShelfError::Setup("a page of the state is missing".into()));
@@ -993,6 +994,14 @@ impl Shelf {
     /// The state, then its head: a state without one does not count.
     fn put_state(&mut self, point: &Point, body: Vec<u8>) -> Result<(Head, u64)> {
         let (bytes, seal) = self.put('s', &point.name, body)?;
+        // In the place of one that could not be read, whose head goes with it.
+        if let Some((_, before)) = self.unread.remove(&point.name) {
+            self.bytes = self.bytes.saturating_sub(before);
+            self.erase('h', &point.name);
+            if self.unread.is_empty() {
+                self.unsure.clear();
+            }
+        }
         let head = Head {
             point: point.clone(),
             seal,
